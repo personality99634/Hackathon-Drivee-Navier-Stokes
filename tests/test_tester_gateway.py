@@ -1,0 +1,248 @@
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import pytest
+
+from driver_demand.tester_gateway import MAX_BODY, create_gateway
+from test_replay_demo import replay
+
+
+@pytest.fixture
+def config():
+    return {
+        "upstream": "http://127.0.0.1:8000",
+        "upstream_pairing_code": "123456",
+        "control_key": "control-" + "a" * 40,
+        "testers": {
+            "23357": {"code": "first-personal-invite-123"},
+            "23358": {"code": "second-personal-invite-456"},
+        },
+    }
+
+
+def exchange(client, driver="23357", code="first-personal-invite-123"):
+    return client.post(
+        "/demo/connect", json={"driver_id": driver, "pairing_code": code}
+    )
+
+
+def fake_upstream(calls):
+    def fetch(origin, method, path, query, body, headers):
+        calls.append((method, path, query, body, headers))
+        if path == "/demo/connect":
+            driver = json.loads(body)["driver_id"]
+            return (
+                200,
+                json.dumps(
+                    {"driver_id": driver, "access_token": "backend-token-" + driver}
+                ).encode(),
+                {"Content-Type": "application/json"},
+            )
+        return 200, b'{"ok":true}', {"Content-Type": "application/json"}
+
+    return fetch
+
+
+def test_individual_codes_cannot_select_another_driver_or_use_the_local_pairing_code(
+    tmp_path, config
+):
+    calls = []
+    with TestClient(
+        create_gateway(config, tmp_path / "sessions.db", transport=fake_upstream(calls))
+    ) as client:
+        for driver, code in [
+            ("23357", "123456"),
+            ("23358", "first-personal-invite-123"),
+            ("unknown", "first-personal-invite-123"),
+        ]:
+            assert exchange(client, driver, code).status_code == 401
+        assert not calls
+        result = exchange(client)
+        assert result.status_code == 200
+        assert json.loads(calls[0][3]) == {
+            "driver_id": "23357",
+            "pairing_code": "123456",
+        }
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/demo/admin/snapshot",
+        "/demo/admin/shutdown",
+        "/admin/drivers",
+        "/events/orders",
+        "/docs",
+        "/openapi.json",
+        "/me/notifications/stream",
+        "/demo/admin%2fsnapshot",
+    ],
+)
+def test_administrative_and_unlisted_paths_are_never_forwarded(tmp_path, config, path):
+    calls = []
+    with TestClient(
+        create_gateway(config, tmp_path / "sessions.db", transport=fake_upstream(calls))
+    ) as client:
+        for method in ["GET", "POST", "PUT"]:
+            response = client.request(
+                method,
+                path,
+                headers={"X-Admin-Key": "known", "X-Demo-Admin-Key": "known"},
+            )
+            assert response.status_code == 404
+    assert not calls
+
+
+def test_only_gateway_issued_tokens_are_accepted_and_proxy_headers_are_removed(
+    tmp_path, config
+):
+    calls = []
+    with TestClient(
+        create_gateway(config, tmp_path / "sessions.db", transport=fake_upstream(calls))
+    ) as client:
+        assert (
+            client.get(
+                "/demo/session", headers={"Authorization": "Bearer local-driver-token"}
+            ).status_code
+            == 401
+        )
+        token = exchange(client).json()["access_token"]
+        headers = {
+            "Authorization": "Bearer " + token,
+            "X-Demo-Admin-Key": "secret",
+            "X-Admin-Key": "secret",
+            "X-Forwarded-For": "127.0.0.1",
+            "CF-Connecting-IP": "127.0.0.1",
+        }
+        assert client.get("/demo/session", headers=headers).status_code == 200
+        assert calls[-1][4] == {"authorization": "Bearer " + token, "accept": "*/*"}
+
+
+def test_voice_payload_query_and_session_close_work_with_public_credentials(
+    tmp_path, config
+):
+    calls = []
+    with TestClient(
+        create_gateway(config, tmp_path / "sessions.db", transport=fake_upstream(calls))
+    ) as client:
+        token = exchange(client).json()["access_token"]
+        headers = {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/octet-stream",
+        }
+        pcm = b"\x00\x01" * 16000
+        result = client.post(
+            "/me/voice/sessions/abc-123/audio?sequence=4", content=pcm, headers=headers
+        )
+        assert result.status_code == 200
+        assert calls[-1][2] == "sequence=4" and calls[-1][3] == pcm
+        assert (
+            client.delete("/me/voice/sessions/abc-123", headers=headers).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/me/speech", content=b"x" * (MAX_BODY + 1), headers=headers
+            ).status_code
+            == 413
+        )
+
+
+def test_sessions_persist_and_changing_an_invitation_revokes_its_old_tokens(
+    tmp_path, config
+):
+    path = tmp_path / "sessions.db"
+    with TestClient(
+        create_gateway(config, path, transport=fake_upstream([]))
+    ) as client:
+        token = exchange(client).json()["access_token"]
+    with TestClient(
+        create_gateway(config, path, transport=fake_upstream([]))
+    ) as client:
+        assert (
+            client.get(
+                "/demo/session", headers={"Authorization": "Bearer " + token}
+            ).status_code
+            == 200
+        )
+    config["testers"]["23357"]["code"] = "replacement-invitation-789"
+    with TestClient(
+        create_gateway(config, path, transport=fake_upstream([]))
+    ) as client:
+        assert (
+            client.get(
+                "/demo/session", headers={"Authorization": "Bearer " + token}
+            ).status_code
+            == 401
+        )
+
+
+def test_connection_attempts_are_rate_limited_and_do_not_reach_the_model(
+    tmp_path, config
+):
+    calls = []
+    with TestClient(
+        create_gateway(config, tmp_path / "sessions.db", transport=fake_upstream(calls))
+    ) as client:
+        for i in range(30):
+            assert exchange(client, code="wrong").status_code == 401
+        assert exchange(client).status_code == 429
+    assert not calls
+
+
+def test_local_control_needs_a_separate_secret_and_known_local_origin(tmp_path, config):
+    stopped = []
+    app = create_gateway(
+        config,
+        tmp_path / "sessions.db",
+        transport=fake_upstream([]),
+        stop_callback=lambda: stopped.append(True),
+    )
+    with TestClient(app) as client:
+        assert client.post("/__local/stop").status_code == 404
+        assert (
+            client.post(
+                "/__local/stop", headers={"X-Tester-Control": config["control_key"]}
+            ).status_code
+            == 200
+        )
+    assert stopped == [True]
+    with TestClient(app, client=("192.0.2.5", 1234)) as remote:
+        assert (
+            remote.post(
+                "/__local/stop", headers={"X-Tester-Control": config["control_key"]}
+            ).status_code
+            == 404
+        )
+    assert stopped == [True]
+
+
+def test_two_testers_reach_real_backend_as_different_drivers(replay, tmp_path, config):
+    backend = replay["client"]
+
+    def forward(origin, method, path, query, body, headers):
+        result = backend.request(
+            method, path + ("?" + query if query else ""), content=body, headers=headers
+        )
+        return (
+            result.status_code,
+            result.content,
+            {"Content-Type": result.headers["content-type"]},
+        )
+
+    with TestClient(
+        create_gateway(config, tmp_path / "sessions.db", transport=forward)
+    ) as client:
+        token1 = exchange(client).json()["access_token"]
+        token2 = exchange(client, "23358", "second-personal-invite-456").json()[
+            "access_token"
+        ]
+        for driver, token in [("23357", token1), ("23358", token2)]:
+            headers = {"Authorization": "Bearer " + token}
+            assert (
+                client.get("/demo/session", headers=headers).json()["driver_id"]
+                == driver
+            )
+            assert client.get("/demo/orders", headers=headers).status_code == 200
+        assert token1 != token2

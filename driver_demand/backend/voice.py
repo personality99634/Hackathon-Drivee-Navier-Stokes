@@ -1,0 +1,315 @@
+"""Local streaming Russian ASR with an explicit wake-phrase gate.
+
+Audio is PCM16 little endian, mono, 16 kHz. It is consumed in memory and is
+never logged or saved. This module recognizes a command; it does not execute
+any driver action. The caller sends the final command to /me/assistant.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+import uuid
+
+from fastapi import Depends, HTTPException, Query, Request
+
+
+SAMPLE_RATE = 16000
+MAX_CHUNK_BYTES = 64000
+DEFAULT_MODEL = (
+    Path(__file__).resolve().parents[2]
+    / "artifacts"
+    / "voice"
+    / "vosk-model-small-ru-0.22"
+)
+# The brand is out of vocabulary in the Russian model. These narrowly bounded
+# phonetic spellings still require the complete two-word address, including эй.
+WAKE_PATTERN = re.compile(
+    r"(?<!\w)эй\s+(?:драйв\s+и|драйви|драйве|драйв|драйвер|драви)(?!\w)"
+)
+
+
+def normalized(text: str) -> str:
+    return " ".join(re.findall(r"[\w]+", text.lower().replace("ё", "е")))
+
+
+class VoskRecognizerFactory:
+    """One immutable acoustic model shared by per-session recognizers."""
+
+    def __init__(self, model_path=None):
+        self.path = Path(
+            model_path or os.environ.get("DRIVE_VOICE_MODEL", DEFAULT_MODEL)
+        )
+        self.model = None
+        self.lock = threading.Lock()
+
+    def __call__(self):
+        with self.lock:
+            if self.model is None:
+                if not (self.path / "am" / "final.mdl").is_file():
+                    raise HTTPException(
+                        503,
+                        "Модель распознавания речи не установлена. Запустите scripts/setup_voice.py.",
+                    )
+                try:
+                    from vosk import Model, SetLogLevel
+
+                    SetLogLevel(-1)
+                    self.model = Model(str(self.path))
+                except ImportError as exc:
+                    raise HTTPException(
+                        503,
+                        "Не установлена библиотека vosk. Обновите зависимости сервера.",
+                    ) from exc
+                except Exception as exc:
+                    raise HTTPException(
+                        503, "Не удалось загрузить локальную модель распознавания речи."
+                    ) from exc
+            from vosk import KaldiRecognizer
+
+            try:
+                return KaldiRecognizer(self.model, SAMPLE_RATE)
+            except Exception as exc:
+                raise HTTPException(
+                    503, "Не удалось открыть голосовой канал. Повторите позже."
+                ) from exc
+
+
+@dataclass
+class VoiceSession:
+    session_id: str
+    driver: str
+    recognizer: object
+    last_activity: float
+    next_sequence: int = 0
+    audio_seconds: float = 0.0
+    state: str = "waiting_wake"
+    wake_at: float = 0.0
+    wake_audio_at: float = 0.0
+    wake_in_current_utterance: bool = False
+    closed: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    replies: OrderedDict = field(default_factory=OrderedDict)
+
+
+class VoiceSessions:
+    def __init__(
+        self,
+        recognizer_factory,
+        *,
+        clock=time.monotonic,
+        idle_ttl=90.0,
+        max_sessions=16,
+        per_driver=2,
+    ):
+        self.recognizer_factory = recognizer_factory
+        self.clock = clock
+        self.idle_ttl = idle_ttl
+        self.max_sessions = max_sessions
+        self.per_driver = per_driver
+        self.sessions: dict[str, VoiceSession] = {}
+        self.lock = threading.Lock()
+
+    def _cleanup(self, now):
+        for session_id, session in list(self.sessions.items()):
+            if session.closed or now - session.last_activity > self.idle_ttl:
+                del self.sessions[session_id]
+
+    @staticmethod
+    def _response(session, **changes):
+        return {
+            "session_id": session.session_id,
+            "state": session.state,
+            "heard": "",
+            "wake_detected": False,
+            "command": None,
+            "utterance_id": None,
+            "next_sequence": session.next_sequence,
+            **changes,
+        }
+
+    def create(self, driver):
+        now = self.clock()
+        with self.lock:
+            self._cleanup(now)
+            if (
+                sum(item.driver == driver for item in self.sessions.values())
+                >= self.per_driver
+            ):
+                raise HTTPException(
+                    429, "Закройте предыдущую голосовую сессию этого водителя."
+                )
+            if len(self.sessions) >= self.max_sessions:
+                raise HTTPException(
+                    503, "Все голосовые каналы заняты. Повторите позже."
+                )
+            session = VoiceSession(
+                uuid.uuid4().hex, driver, self.recognizer_factory(), now
+            )
+            self.sessions[session.session_id] = session
+        return self._response(
+            session,
+            sample_rate=SAMPLE_RATE,
+            channels=1,
+            format="pcm_s16le",
+            wake_phrase="Эй, драйви",
+        )
+
+    def _get(self, session_id, driver):
+        with self.lock:
+            self._cleanup(self.clock())
+            session = self.sessions.get(session_id)
+            if session is None or session.driver != driver:
+                raise HTTPException(404, "Голосовая сессия не найдена или истекла.")
+            return session
+
+    def close(self, session_id, driver):
+        session = self._get(session_id, driver)
+        with session.lock:
+            session.closed = True
+            session.replies.clear()
+        with self.lock:
+            self.sessions.pop(session_id, None)
+        return {"status": "closed"}
+
+    def _reset_gate(self, session):
+        session.state = "waiting_wake"
+        session.wake_in_current_utterance = False
+        session.wake_at = session.wake_audio_at = 0.0
+
+    def feed(self, session_id, driver, sequence, audio):
+        if not audio or len(audio) > MAX_CHUNK_BYTES or len(audio) % 2:
+            raise HTTPException(
+                422,
+                "Нужен непустой PCM16 mono 16000 Hz, максимум 64000 байт на фрагмент.",
+            )
+        session = self._get(session_id, driver)
+        digest = hashlib.sha256(audio).digest()
+        with session.lock:
+            if session.closed:
+                raise HTTPException(404, "Голосовая сессия закрыта.")
+            session.last_activity = now = self.clock()
+            cached = session.replies.get(sequence)
+            if cached:
+                if cached[0] != digest:
+                    raise HTTPException(
+                        409, "Повторный номер фрагмента содержит другое аудио."
+                    )
+                return dict(cached[1])
+            if sequence != session.next_sequence:
+                raise HTTPException(
+                    409, f"Ожидается фрагмент sequence={session.next_sequence}."
+                )
+
+            reason = None
+            if session.state == "listening" and (
+                now - session.wake_at >= 15.0
+                or session.audio_seconds - session.wake_audio_at >= 12.0
+            ):
+                self._reset_gate(session)
+                session.recognizer.Reset()
+                reason = "timeout"
+
+            session.audio_seconds += len(audio) / (SAMPLE_RATE * 2)
+            try:
+                final = bool(session.recognizer.AcceptWaveform(audio))
+                result = json.loads(
+                    session.recognizer.Result()
+                    if final
+                    else session.recognizer.PartialResult()
+                )
+                heard = normalized(result.get("text" if final else "partial", ""))[:500]
+            except Exception as exc:
+                # A failed decoder may already have consumed bytes. Do not let a
+                # retry append those bytes a second time to an uncertain state.
+                session.closed = True
+                raise HTTPException(
+                    503, "Ошибка распознавания. Создайте новую голосовую сессию."
+                ) from exc
+
+            wake_match = WAKE_PATTERN.search(heard)
+            wake_detected = False
+            command = None
+            utterance_id = None
+            if wake_match is not None:
+                if session.state == "waiting_wake":
+                    session.state = "listening"
+                    session.wake_at = now
+                    session.wake_audio_at = session.audio_seconds
+                    wake_detected = True
+                session.wake_in_current_utterance = True
+
+            if final and session.state == "listening":
+                if wake_match is not None:
+                    command = heard[wake_match.end() :].strip() or None
+                elif not session.wake_in_current_utterance:
+                    command = heard or None
+                else:
+                    self._reset_gate(session)
+                # A partial wake result can be revised by the recognizer. Do
+                # not treat it as a command or leave an unconfirmed gate open.
+                session.wake_in_current_utterance = False
+                if command:
+                    utterance_id = uuid.uuid4().hex
+                    self._reset_gate(session)
+
+            session.next_sequence += 1
+            response = self._response(
+                session,
+                heard=heard,
+                wake_detected=wake_detected,
+                command=command,
+                utterance_id=utterance_id,
+            )
+            if reason:
+                response["reason"] = reason
+            session.replies[sequence] = (digest, response)
+            while len(session.replies) > 8:
+                session.replies.popitem(last=False)
+            return dict(response)
+
+
+def register_voice_routes(app, current_driver, model_path=None, *, manager=None):
+    """Register authenticated routes, lazily loading model at first session."""
+    sessions = manager or VoiceSessions(VoskRecognizerFactory(model_path))
+    app.state.voice_sessions = sessions
+
+    @app.post("/me/voice/sessions")
+    async def create_voice_session(driver=Depends(current_driver)):
+        return await asyncio.to_thread(sessions.create, driver)
+
+    @app.post("/me/voice/sessions/{session_id}/audio")
+    async def voice_audio(
+        session_id: str,
+        request: Request,
+        sequence: int = Query(ge=0),
+        driver=Depends(current_driver),
+    ):
+        content_type = request.headers.get("content-type", "").split(";")[0].lower()
+        if content_type not in ("application/octet-stream", "audio/pcm"):
+            raise HTTPException(
+                415,
+                "Content-Type должен быть application/octet-stream (PCM16 LE mono 16000 Hz).",
+            )
+        audio = bytearray()
+        async for chunk in request.stream():
+            if len(audio) + len(chunk) > MAX_CHUNK_BYTES:
+                raise HTTPException(413, "Аудиофрагмент превышает 64000 байт.")
+            audio.extend(chunk)
+        return await asyncio.to_thread(
+            sessions.feed, session_id, driver, sequence, bytes(audio)
+        )
+
+    @app.delete("/me/voice/sessions/{session_id}")
+    async def delete_voice_session(session_id: str, driver=Depends(current_driver)):
+        return await asyncio.to_thread(sessions.close, session_id, driver)
+
+    return sessions

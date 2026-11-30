@@ -1,0 +1,59 @@
+Standalone native Android UI verification
+
+Build after building the main app:
+  .venv\Scripts\python.exe android\ui-test\build.py
+
+Install both APKs with the same workspace debug key:
+  .tools\android-sdk\platform-tools\adb.exe install -r android\app\build\outputs\apk\debug\app-debug.apk
+  .tools\android-sdk\platform-tools\adb.exe install -r android\ui-test\build\ui-test.apk
+
+Start a separate test server against its own database, not the phone's active session:
+  .venv\Scripts\python.exe -m driver_demand.demo_server --db data/ui-test-server/city-demo.sqlite3 --host 127.0.0.1 --port 8001 --pairing-code 914268
+This copies the source archive on its first run. Reusing that test database keeps
+previous simulated trips; the test compares income to the starting ride count.
+Before instrumentation, use the app against this isolated server to select a
+CSV time and driver district with actionable completed-in-archive orders still
+open after a one-minute step. The initial midnight boundary may have no orders;
+the test needs available AI-priced offers and does not fabricate them.
+
+Run against that isolated server:
+  .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
+
+UI regression checks for APK 1.4:
+  - Measure real TextView line glyph centers and compare them with icon centers
+    for all five navigation items, including Simulation.
+  - Verify the inline AI price remains read-only, with a Propose button to its
+    right; both appear above the adjacent Accept and Custom price buttons.
+    The old separate AI bid calculation button must be absent.
+  - Open/cancel acceptance, open custom price, reject a zero price, request the
+    AI quote through the assistant, and open/cancel AI proposal confirmation
+    from both the feed and the profitable-orders popup.
+  - Propose the displayed AI price from the popup, accept it through the real
+    API, verify the accepted trip retains that price, and complete the trip.
+    Missing AI prices and already accepted orders must not allow an AI proposal.
+  - Toggle notifications both before and during a trip and assert that the
+    independent trip state does not change. The removed top notification banner
+    must remain absent with notifications enabled as well as disabled.
+  - Inspect Simulation date/time pickers, pause playback, change its speed, and
+    advance the CSV clock by one minute. Start with available archive orders,
+    at least one valid actionable AI price, and enough remaining source time
+    in the separate test run. Source data and predictions are not fabricated
+    to satisfy these prerequisites.
+The checks assert rendered views and user actions. They do not parse source text
+or set application state to simulate a successful wake phrase.
+
+Optional playback-control check: add -e audio true.
+The test checks voice controls and the absence of the old question EditText;
+it does not inject microphone audio or claim to test real wake phrase capture.
+Grant RECORD_AUDIO before this unattended UI test to avoid the permission dialog:
+  .tools\android-sdk\platform-tools\adb.exe shell pm grant ru.drive.demo android.permission.RECORD_AUDIO
+Test actual speech separately: say "Эй, драйви, где выгодный район поблизости?",
+wait for the spoken answer, then check pause/resume and background microphone stop.
+
+Collect result.json, screenshots and a text dump if a check failed:
+  .tools\android-sdk\platform-tools\adb.exe pull /sdcard/Android/data/ru.drive.demo/files/ui-smoke runs/android_demo/ui-smoke
+
+This uses platform Instrumentation and UiAutomation only. It has no application
+test hooks, no direct database access and no fake predictions. It signs with the
+same local debug key as the app. Tests accept and complete a simulated order and
+advance the simulation clock, so run against the isolated demo database only.

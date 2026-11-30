@@ -1,0 +1,229 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient
+import pytest
+
+from driver_demand.backend.voice import (
+    VoiceSessions,
+    VoskRecognizerFactory,
+    register_voice_routes,
+)
+
+
+PCM = b"\x00\x00" * 8000
+
+
+class FakeRecognizer:
+    def __init__(self, results):
+        self.results = iter(results)
+        self.current = (False, "")
+        self.calls = 0
+        self.resets = 0
+
+    def AcceptWaveform(self, data):
+        self.calls += 1
+        self.current = next(self.results, (False, ""))
+        return self.current[0]
+
+    def PartialResult(self):
+        return json.dumps({"partial": self.current[1]})
+
+    def Result(self):
+        return json.dumps({"text": self.current[1]})
+
+    def Reset(self):
+        self.resets += 1
+
+
+def session(results, **kwargs):
+    recognizer = FakeRecognizer(results)
+    manager = VoiceSessions(lambda: recognizer, **kwargs)
+    session_id = manager.create("23357")["session_id"]
+    return manager, session_id, recognizer
+
+
+def test_command_requires_wake_and_same_sentence_is_supported():
+    manager, sid, _ = session(
+        [(True, "где выгодный район"), (True, "Эй, драйви, где выгодный район?")]
+    )
+    assert manager.feed(sid, "23357", 0, PCM)["command"] is None
+    result = manager.feed(sid, "23357", 1, PCM)
+    assert result["command"] == "где выгодный район"
+    assert result["wake_detected"] is True
+    assert result["utterance_id"]
+    assert result["state"] == "waiting_wake"
+
+
+def test_partial_wake_then_separate_sentence_returns_only_final_command():
+    manager, sid, _ = session(
+        [
+            (False, "эй драйве"),
+            (True, "эй драйве"),
+            (False, "когда мне"),
+            (True, "когда мне делать перерыв"),
+            (True, "какой район лучше"),
+        ]
+    )
+    result = manager.feed(sid, "23357", 0, PCM)
+    assert result["state"] == "listening" and result["wake_detected"]
+    for seq in (1, 2):
+        result = manager.feed(sid, "23357", seq, PCM)
+        assert result["command"] is None and result["state"] == "listening"
+    assert manager.feed(sid, "23357", 3, PCM)["command"] == "когда мне делать перерыв"
+    assert manager.feed(sid, "23357", 4, PCM)["command"] is None
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "драйви где ждать",
+        "эй водитель где ждать",
+        "драйвер где ждать",
+        "и драйве где ждать",
+        "ней драйв где ждать",
+        "эй драйверский район",
+    ],
+)
+def test_nearby_non_wake_phrases_do_not_trigger(phrase):
+    manager, sid, _ = session([(True, phrase)])
+    result = manager.feed(sid, "23357", 0, PCM)
+    assert result["state"] == "waiting_wake" and result["command"] is None
+
+
+def test_revised_partial_wake_is_not_executed_as_command():
+    manager, sid, _ = session(
+        [(False, "эй драйви"), (True, "эй водитель"), (True, "где ждать заказы")]
+    )
+    manager.feed(sid, "23357", 0, PCM)
+    revised = manager.feed(sid, "23357", 1, PCM)
+    assert revised["command"] is None and revised["state"] == "waiting_wake"
+    assert manager.feed(sid, "23357", 2, PCM)["command"] is None
+
+
+def test_retries_are_idempotent_and_sequence_is_strict():
+    manager, sid, recognizer = session([(True, "эй драйви где ждать")])
+    first = manager.feed(sid, "23357", 0, PCM)
+    assert manager.feed(sid, "23357", 0, PCM) == first
+    assert recognizer.calls == 1
+    for seq, data in ((0, b"\x01\x00"), (2, PCM)):
+        with pytest.raises(HTTPException) as error:
+            manager.feed(sid, "23357", seq, data)
+        assert error.value.status_code == 409
+
+
+def test_concurrent_duplicate_chunks_are_consumed_once():
+    manager, sid, recognizer = session([(True, "эй драйви где ждать")])
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: manager.feed(sid, "23357", 0, PCM), range(4)))
+    assert all(result == results[0] for result in results)
+    assert recognizer.calls == 1
+
+
+def test_wake_expires_in_wall_time():
+    clock = [10.0]
+    manager, sid, recognizer = session(
+        [(True, "эй драйви"), (True, "где ждать")], clock=lambda: clock[0]
+    )
+    manager.feed(sid, "23357", 0, PCM)
+    clock[0] += 16
+    result = manager.feed(sid, "23357", 1, PCM)
+    assert result["state"] == "waiting_wake"
+    assert result["reason"] == "timeout" and result["command"] is None
+    assert recognizer.resets == 1
+
+
+def test_wake_expires_even_when_audio_uploaded_faster_than_real_time():
+    manager, sid, _ = session(
+        [(True, "эй драйви")] + [(False, "")] * 24 + [(True, "где ждать")]
+    )
+    for seq in range(25):
+        manager.feed(sid, "23357", seq, PCM)
+    result = manager.feed(sid, "23357", 25, PCM)
+    assert result["command"] is None and result["reason"] == "timeout"
+
+
+def test_session_ownership_and_idle_cleanup():
+    clock = [0.0]
+    manager, sid, _ = session([], clock=lambda: clock[0], per_driver=1)
+    for operation in (
+        lambda: manager.feed(sid, "other", 0, PCM),
+        lambda: manager.close(sid, "other"),
+    ):
+        with pytest.raises(HTTPException) as error:
+            operation()
+        assert error.value.status_code == 404
+    with pytest.raises(HTTPException) as error:
+        manager.create("23357")
+    assert error.value.status_code == 429
+    clock[0] = 91
+    manager.create("23357")
+    assert sid not in manager.sessions
+
+
+def test_closed_session_cannot_receive_audio():
+    manager, sid, _ = session([])
+    assert manager.close(sid, "23357") == {"status": "closed"}
+    with pytest.raises(HTTPException) as error:
+        manager.feed(sid, "23357", 0, PCM)
+    assert error.value.status_code == 404
+
+
+def test_model_is_lazy_and_missing_weights_have_actionable_error(tmp_path):
+    manager = VoiceSessions(VoskRecognizerFactory(tmp_path))
+    with pytest.raises(HTTPException) as error:
+        manager.create("23357")
+    assert error.value.status_code == 503
+    assert "setup_voice.py" in error.value.detail
+    assert manager.sessions == {}
+
+
+def test_global_capacity_is_bounded():
+    manager = VoiceSessions(lambda: FakeRecognizer([]), max_sessions=1)
+    manager.create("first")
+    with pytest.raises(HTTPException) as error:
+        manager.create("second")
+    assert error.value.status_code == 503
+
+
+def test_failed_decoder_closes_uncertain_session_and_frees_capacity():
+    class BrokenRecognizer(FakeRecognizer):
+        def AcceptWaveform(self, data):
+            raise ValueError("invalid decoder state")
+
+    manager = VoiceSessions(lambda: BrokenRecognizer([]), per_driver=1)
+    sid = manager.create("23357")["session_id"]
+    with pytest.raises(HTTPException) as error:
+        manager.feed(sid, "23357", 0, PCM)
+    assert error.value.status_code == 503
+    replacement = manager.create("23357")["session_id"]
+    assert replacement != sid and sid not in manager.sessions
+
+
+def test_authenticated_http_protocol_and_body_bounds():
+    manager = VoiceSessions(
+        lambda: FakeRecognizer([(True, "эй драйви сколько я заработал")])
+    )
+    app = FastAPI()
+
+    def current_driver(authorization: str = Header(default="")):
+        if authorization != "Bearer test":
+            raise HTTPException(401)
+        return "23357"
+
+    register_voice_routes(app, current_driver, manager=manager)
+    client = TestClient(app)
+    assert client.post("/me/voice/sessions", json={}).status_code == 401
+    client.headers["Authorization"] = "Bearer test"
+    opened = client.post("/me/voice/sessions", json={})
+    assert opened.status_code == 200 and opened.json()["next_sequence"] == 0
+    url = f'/me/voice/sessions/{opened.json()["session_id"]}/audio?sequence=0'
+    assert client.post(url, content=PCM).status_code == 415
+    headers = {"Content-Type": "application/octet-stream"}
+    assert client.post(url, content=b"1", headers=headers).status_code == 422
+    assert client.post(url, content=b"0" * 64002, headers=headers).status_code == 413
+    result = client.post(url, content=PCM, headers=headers)
+    assert result.status_code == 200
+    assert result.json()["command"] == "сколько я заработал"
+    assert client.delete(url.split("/audio")[0]).json() == {"status": "closed"}

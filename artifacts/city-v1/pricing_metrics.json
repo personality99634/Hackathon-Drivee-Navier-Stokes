@@ -1,0 +1,108 @@
+{
+  "history": [
+    {
+      "epoch": 1,
+      "validation_log_loss": 0.46530619263648987
+    },
+    {
+      "epoch": 2,
+      "validation_log_loss": 0.45997801423072815
+    },
+    {
+      "epoch": 3,
+      "validation_log_loss": 0.4571826159954071
+    },
+    {
+      "epoch": 4,
+      "validation_log_loss": 0.455833375453949
+    },
+    {
+      "epoch": 5,
+      "validation_log_loss": 0.4546273946762085
+    },
+    {
+      "epoch": 6,
+      "validation_log_loss": 0.45447129011154175
+    },
+    {
+      "epoch": 7,
+      "validation_log_loss": 0.45460084080696106
+    },
+    {
+      "epoch": 8,
+      "validation_log_loss": 0.4534180462360382
+    },
+    {
+      "epoch": 9,
+      "validation_log_loss": 0.4529827833175659
+    },
+    {
+      "epoch": 10,
+      "validation_log_loss": 0.4531630873680115
+    },
+    {
+      "epoch": 11,
+      "validation_log_loss": 0.45335233211517334
+    },
+    {
+      "epoch": 12,
+      "validation_log_loss": 0.45305460691452026
+    },
+    {
+      "epoch": 13,
+      "validation_log_loss": 0.4518524408340454
+    },
+    {
+      "epoch": 14,
+      "validation_log_loss": 0.45225033164024353
+    },
+    {
+      "epoch": 15,
+      "validation_log_loss": 0.4520137310028076
+    }
+  ],
+  "metrics": {
+    "validation": {
+      "neural": {
+        "log_loss": 0.4518173038959503,
+        "brier": 0.1474340856075287,
+        "observed_acceptance": 0.2824491560459137,
+        "mean_probability": 0.28249844908714294,
+        "examples": 67991
+      },
+      "constant_baseline": {
+        "log_loss": 0.5952846037194913,
+        "brier": 0.20268493698425638,
+        "observed_acceptance": 0.2824491560459137,
+        "mean_probability": 0.2788008153438568,
+        "examples": 67991
+      }
+    },
+    "test": {
+      "neural": {
+        "log_loss": 0.4537670612335205,
+        "brier": 0.14803044497966766,
+        "observed_acceptance": 0.29189804196357727,
+        "mean_probability": 0.2850596606731415,
+        "examples": 67527
+      },
+      "constant_baseline": {
+        "log_loss": 0.6042650135867069,
+        "brier": 0.20686511843598288,
+        "observed_acceptance": 0.29189804196357727,
+        "mean_probability": 0.2788008153438568,
+        "examples": 67527
+      }
+    }
+  },
+  "temperature": 0.9842880964279175,
+  "training_examples": 317248,
+  "unknown_resolution_times": 298839,
+  "passenger_id_in_archive": false,
+  "evaluation": "retrospective chronological split by order creation; some negative resolution times are absent",
+  "limitations": [
+    "Наблюдаемая связь цены и принятия не гарантирует причинный эффект изменения цены",
+    "В исходном архиве нет passenger_id; персональная калибровка начнётся с живых событий",
+    "Для части проигравших ставок нет времени решения; модель разрешена только после конца выгрузки"
+  ]
+}

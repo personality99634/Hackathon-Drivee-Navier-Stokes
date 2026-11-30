@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="ru.drive.demo.uitest">
+    <application android:label="Driver demo UI verification" android:debuggable="true" />
+    <instrumentation android:name="ru.drive.demo.uitest.SmokeInstrumentation"
+        android:targetPackage="ru.drive.demo" android:functionalTest="true"
+        android:label="Native driver UI smoke" />
+</manifest>

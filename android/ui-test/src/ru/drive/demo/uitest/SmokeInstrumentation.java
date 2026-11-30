@@ -1,0 +1,359 @@
+package ru.drive.demo.uitest;
+
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.app.UiAutomation;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Rect;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.text.Layout;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.TextView;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** Runs against the installed APK using only publicly visible Android accessibility UI. */
+public final class SmokeInstrumentation extends Instrumentation {
+    private Bundle arguments;
+    private UiAutomation automation;
+    private Activity activity;
+    private File directory;
+    private final JSONArray checks = new JSONArray();
+    private final JSONArray screenshots = new JSONArray();
+    private long started;
+    private int screenshotIndex;
+
+    @Override public void onCreate(Bundle args) { super.onCreate(args); arguments = args == null ? new Bundle() : args; start(); }
+    @Override public void onStart() {
+        started = SystemClock.elapsedRealtime();
+        Bundle output = new Bundle();
+        JSONObject report = new JSONObject();
+        boolean success = false;
+        try {
+            String server = arguments.getString("server", "http://10.0.2.2:8000");
+            String pairing = arguments.getString("pairingcode", "");
+            String driver = arguments.getString("driver", "23357");
+            if (pairing.isEmpty()) throw new IllegalArgumentException("Supply -e pairingcode with the server pairing code");
+            directory = new File(getTargetContext().getExternalFilesDir(null), "ui-smoke");
+            if (!directory.exists() && !directory.mkdirs()) throw new IllegalStateException("Cannot create screenshot directory");
+            automation = getUiAutomation();
+            AccessibilityServiceInfo service = automation.getServiceInfo();
+            service.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+            automation.setServiceInfo(service);
+            Intent launch = new Intent().setClassName("ru.drive.demo", "ru.drive.demo.MainActivity")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            activity = startActivitySync(launch);
+            pause(800);
+            if (findId("server_input") == null) {
+                clickId("settings_button"); clickText("Подключение к компьютеру", true);
+            }
+            setText("server_input", server); setText("pairing_input", pairing); setText("driver_input", driver);
+            clickId("connect_button");
+            await(() -> findId("orders_tab") != null && findId("server_input") == null && !textOfId("demo_status").contains("Нет соединения")
+                    && findText("Доступные заказы", false) != null, 45000, "Connection failed");
+            pass("paired_real_server"); screenshot("orders");
+            assertNavigationCentered(); pass("orders_navigation_glyphs_centered");
+            assertNotificationSwitch(); pass("notification_toggle_independent_from_trip");
+            testSimulationControls();
+            confirmAIPriceWithoutAccepting(); pass("feed_ai_offer_confirmation");
+
+            clickId("income_tab"); await(() -> rideCount() >= 0, 10000, "Income summary not visible");
+            int originalRides = rideCount(); assertNavigationCentered(); pass("income_navigation_glyphs_centered");
+            pass("income_screen"); screenshot("income"); clickId("orders_tab");
+
+            clickId("menu_button"); await(() -> findId("drawer") != null, 10000, "Driver drawer did not open");
+            screenshot("driver_profile_drawer"); clickText("Стать пассажиром", true); pause(500);
+            assertTrue(findId("drawer") != null, "Passenger placeholder changed navigation");
+            pass("passenger_button_is_inert"); back();
+
+            clickId("assistant_button");
+            assertTrue(findId("assistant_input") == null, "Old text question input is still visible");
+            assertTrue(findId("voice_panel_status") != null && findId("voice_toggle") != null, "Voice controls missing");
+            pass("voice_panel_replaces_text_input");
+            clickText("Где ждать поблизости", true);
+            awaitResult("Где ждать заказ"); assertTrue(findText("Район ", true) != null, "No zone recommendation");
+            pass("quick_waiting_zone"); screenshot("assistant_nearby_zone");
+            if ("true".equals(arguments.getString("audio", "false"))) testAudio();
+            back();
+
+            quick("Когда выйти и закончить", "План смены", "shift_plan");
+            clickId("assistant_button"); clickText("Выгодные заказы", true); awaitResult("Выгодные заказы");
+            assertOfferActions(); pass("profitable_order_action_layout"); screenshot("profitable_order_actions");
+            confirmAIPriceWithoutAccepting(); pass("profitable_order_ai_offer_confirmation");
+            clickId("order_actions_accept");
+            await(() -> findText("Принять заказ?", false) != null, 10000, "Accept action did not open confirmation");
+            clickText("Отмена", false); pass("profitable_order_accept_confirmation");
+            clickId("order_actions_custom");
+            await(() -> findId("custom_price_input") != null, 10000, "Custom price entry is missing");
+            setText("custom_price_input", "0"); clickId("custom_price_submit"); pause(500);
+            assertTrue(findId("custom_price_input") != null, "Invalid zero price was accepted");
+            screenshot("custom_price_validation"); clickText("Отмена", false); pass("custom_price_entry_rejects_zero");
+
+            back(); clickId("assistant_button"); clickText("Какую ставку предложить", true);
+            await(() -> findText("Для какого заказа?", false) != null, 10000, "Bid order selector missing");
+            AccessibilityNodeInfo firstOrder = find(automation.getRootInActiveWindow(), "android:id/text1", null, false);
+            assertTrue(firstOrder != null, "No available order for spoken bid function"); click(firstOrder);
+            awaitResult("Рекомендуемая ставка");
+            assertTrue(findText("Экономический минимум", false) != null, "Missing economic bid threshold");
+            pass("neural_bid_quote"); screenshot("assistant_bid"); back();
+
+            clickId("assistant_button"); clickText("Выгодные заказы", true); awaitResult("Выгодные заказы");
+            AccessibilityNodeInfo aiOffer = availableAIProposal();
+            String acceptedAIPrice = aiPriceFor(aiOffer);
+            click(aiOffer); await(() -> findText("Предложить ставку AI?", false) != null, 10000, "AI offer confirmation missing");
+            clickText("Предложить", false);
+            await(() -> findId("trip_status") != null, 45000, "Order did not enter active trip state");
+            assertTrue(findText(acceptedAIPrice, false) != null, "Accepted trip did not retain the displayed AI price");
+            AccessibilityNodeInfo unavailableProposal = findId("order_actions_ai_propose");
+            if (unavailableProposal != null) assertTrue(!unavailableProposal.isEnabled(), "Accepted order still allows another AI offer");
+            assertNotificationSwitch(); pass("notification_toggle_during_trip");
+            pass("accept_order_at_displayed_ai_price"); screenshot("active_trip");
+            clickText("После высадки", true); awaitResult("После высадки"); pass("after_dropoff_forecast"); screenshot("assistant_after_dropoff"); back();
+            clickText("Завершить", true); clickText("Завершить", false);
+            await(() -> findId("assistant_result") != null || findId("trip_status") == null, 45000, "Trip did not complete");
+            pause(500); if (findId("assistant_result") != null) back();
+            clickId("income_tab"); await(() -> rideCount() == originalRides + 1, 45000, "Income ride count did not increment");
+            pass("complete_trip_and_income_increment"); screenshot("income_after_completed_trip");
+            clickText("Итог дня с помощником", true); awaitResult("Итог дня");
+            pass("daily_report"); screenshot("assistant_daily_report"); back();
+
+            clickId("assistant_button"); clickText("Пора ли сделать перерыв", true); awaitResult("Ритм работы");
+            pass("break_recommendation"); screenshot("assistant_break"); back();
+            clickId("simulation_tab"); final String beforeAdvance = textOfId("simulation_current_time");
+            clickId("simulation_advance_1");
+            await(() -> !textOfId("simulation_current_time").equals(beforeAdvance), 45000, "CSV playback time did not advance");
+            pass("csv_playback_advance"); screenshot("simulation_after_advance");
+            clickId("priority_tab"); assertTrue(findText("Этот раздел показан", true) != null, "Priority placeholder missing");
+            clickId("payment_tab"); assertTrue(findText("Этот раздел показан", true) != null, "Payment placeholder missing");
+            pass("remaining_tabs_are_placeholders"); clickId("orders_tab"); screenshot("orders_final");
+            success = true;
+        } catch (Throwable error) {
+            try { report.put("error", error.getClass().getSimpleName() + ": " + error.getMessage()); screenshot("failure"); dumpTree(); }
+            catch (Exception ignored) { }
+        } finally {
+            try {
+                report.put("success", success).put("checks", checks).put("screenshots", screenshots)
+                        .put("elapsed_ms", SystemClock.elapsedRealtime() - started)
+                        .put("method", "Android Instrumentation + UiAutomation, actual APK and real local model API")
+                        .put("screenshots_directory", directory == null ? JSONObject.NULL : directory.getAbsolutePath());
+                if (directory != null) write(new File(directory, "result.json"), report.toString(2));
+                output.putString("result_json", report.toString());
+                output.putString("stream", "\n" + (success ? "PASS " : "FAIL ") + checks.length() + " UI checks. " + report.optString("error") + "\n");
+            } catch (Exception error) { output.putString("stream", error.toString()); }
+            finish(success ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+        }
+    }
+
+    private void quick(String action, String title, String name) throws Exception {
+        clickId("assistant_button"); clickText(action, true); awaitResult(title); pass(name); screenshot("assistant_" + name); back();
+    }
+    /** Measure the actual Android text layout, rather than merely comparing full-width view bounds. */
+    private void assertNavigationCentered() throws Exception {
+        final Throwable[] failure = new Throwable[1];
+        runOnMainSync(() -> {
+            try {
+                for (String id : new String[]{"orders_tab", "income_tab", "priority_tab", "payment_tab", "simulation_tab"}) {
+                    int resource = activity.getResources().getIdentifier(id, "id", "ru.drive.demo");
+                    ViewGroup item = (ViewGroup) activity.findViewById(resource);
+                    assertTrue(item != null && item.getChildCount() == 2, "Missing icon/label pair: " + id);
+                    View icon = item.getChildAt(0);
+                    assertTrue(item.getChildAt(1) instanceof TextView, "Navigation label is not text: " + id);
+                    TextView label = (TextView) item.getChildAt(1);
+                    Layout layout = label.getLayout();
+                    assertTrue(layout != null && layout.getLineCount() == 1, "Navigation label did not fit one line: " + id);
+                    int[] iconPosition = new int[2], labelPosition = new int[2];
+                    icon.getLocationOnScreen(iconPosition); label.getLocationOnScreen(labelPosition);
+                    float iconCenter = iconPosition[0] + icon.getWidth() / 2f;
+                    float glyphCenter = labelPosition[0] + label.getCompoundPaddingLeft() - label.getScrollX()
+                            + (layout.getLineLeft(0) + layout.getLineRight(0)) / 2f;
+                    float tolerance = 1.5f * activity.getResources().getDisplayMetrics().density;
+                    assertTrue(Math.abs(iconCenter - glyphCenter) <= tolerance,
+                            "Navigation text center differs from icon for " + id + ": " + glyphCenter + " / " + iconCenter);
+                    assertTrue(labelPosition[1] >= iconPosition[1] + icon.getHeight(), "Navigation label overlaps icon: " + id);
+                    assertTrue(layout.getEllipsisCount(0) == 0, "Navigation label is truncated: " + id);
+                }
+            } catch (Throwable error) { failure[0] = error; }
+        });
+        if (failure[0] != null) throw new IllegalStateException(failure[0].getMessage(), failure[0]);
+    }
+    private void assertOfferActions() throws Exception {
+        await(() -> findId("order_ai_price") != null && findId("order_actions_ai_propose") != null && findId("order_actions_accept") != null
+                && findId("order_actions_custom") != null, 10000, "Profitable order controls are missing");
+        Rect ai = new Rect(), proposal = new Rect(), accept = new Rect(), custom = new Rect();
+        AccessibilityNodeInfo aiNode = findId("order_ai_price"), proposalNode = findId("order_actions_ai_propose"), acceptNode = findId("order_actions_accept"), customNode = findId("order_actions_custom");
+        aiNode.getBoundsInScreen(ai); proposalNode.getBoundsInScreen(proposal); acceptNode.getBoundsInScreen(accept); customNode.getBoundsInScreen(custom);
+        assertTrue(!aiNode.isClickable() && findId("order_actions_ai_bid") == null, "AI price must be a read-only row, not a button");
+        assertTrue(aiNode.getText() != null && aiNode.getText().toString().startsWith("AI ставка: "), "Missing inline AI price");
+        assertTrue(acceptNode.isEnabled() && customNode.isEnabled(), "Available order controls are disabled");
+        assertTrue(ai.bottom <= accept.top && ai.bottom <= custom.top, "AI bid must appear above both offer buttons");
+        assertTrue(ai.right <= proposal.left && Math.abs(ai.exactCenterY() - proposal.exactCenterY()) <= 2,
+                "Propose action must sit to the right of the AI price");
+        assertTrue(proposal.bottom <= accept.top && proposal.bottom <= custom.top, "AI proposal must appear above accept and custom-price controls");
+        if (aiNode.getText().toString().contains("Нет оценки")) assertTrue(!proposalNode.isEnabled(), "Unknown AI price must not be actionable");
+        assertTrue(accept.right <= custom.left && Math.abs(accept.top - custom.top) <= 2,
+                "Accept and custom-price controls must be side by side");
+        assertTrue(ai.left <= accept.left && proposal.right >= custom.right, "AI price row must span the offer controls");
+    }
+
+    private AccessibilityNodeInfo availableAIProposal() throws Exception {
+        AccessibilityNodeInfo proposal = findEnabledId("order_actions_ai_propose");
+        for (int i = 0; proposal == null && i < 12; i++) { scrollForward(); pause(200); proposal = findEnabledId("order_actions_ai_propose"); }
+        assertTrue(proposal != null, "Test fixture needs an open order with a valid AI price");
+        return proposal;
+    }
+    private String aiPriceFor(AccessibilityNodeInfo proposal) {
+        AccessibilityNodeInfo price = find(proposal.getParent(), "ru.drive.demo:id/order_ai_price", null, false);
+        assertTrue(price != null && price.getText() != null, "AI offer has no matching displayed price");
+        String value = price.getText().toString().replace("AI ставка: ", "");
+        assertTrue(!value.contains("Нет оценки") && value.contains("₽"), "AI offer price is unavailable");
+        return value;
+    }
+    private void confirmAIPriceWithoutAccepting() throws Exception {
+        AccessibilityNodeInfo proposal = availableAIProposal(); aiPriceFor(proposal); click(proposal);
+        await(() -> findText("Предложить ставку AI?", false) != null, 10000, "AI offer did not open the real confirmation");
+        clickText("Отмена", false);
+    }
+    private AccessibilityNodeInfo findEnabledId(String id) {
+        return findEnabled(automation.getRootInActiveWindow(), "ru.drive.demo:id/" + id);
+    }
+    private AccessibilityNodeInfo findEnabled(AccessibilityNodeInfo node, String id) {
+        if (node == null) return null;
+        if (node.isVisibleToUser() && node.isEnabled() && id.equals(node.getViewIdResourceName())) return node;
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i), found = findEnabled(child, id);
+            if (found != null) return found;
+            if (child != null) child.recycle();
+        }
+        return null;
+    }
+
+    private void assertNotificationSwitch() throws Exception {
+        AccessibilityNodeInfo control = findId("status_button");
+        assertTrue(control != null && control.isCheckable(), "Notification control is not a switch");
+        assertTrue(findId("notification_banner") == null, "Removed notification banner is visible");
+        boolean before = control.isChecked(), wasOnTrip = findId("trip_status") != null;
+        clickId("status_button");
+        await(() -> findId("status_button") != null && findId("status_button").isEnabled()
+                && findId("status_button").isChecked() != before, 45000, "Notification switch state did not change");
+        assertTrue((findId("trip_status") != null) == wasOnTrip, "Notification toggle changed the trip state");
+        assertTrue(findId("notification_banner") == null, "Removed notification banner returned after toggling");
+        clickId("status_button");
+        await(() -> findId("status_button") != null && findId("status_button").isEnabled()
+                && findId("status_button").isChecked() == before, 45000, "Notification preference did not restore");
+    }
+
+    private void testSimulationControls() throws Exception {
+        clickId("simulation_tab"); assertNavigationCentered();
+        await(() -> findId("simulation_play") != null, 10000, "Simulation controls missing");
+        if (textOfId("simulation_play").equals("Пауза")) {
+            clickId("simulation_play"); await(() -> textOfId("simulation_play").equals("Запустить"), 45000, "Simulation did not pause");
+        }
+        screenshot("simulation_paused");
+        clickId("simulation_speed_10");
+        await(() -> findId("simulation_speed_1") != null && findId("simulation_speed_1").isEnabled(), 45000, "Simulation speed request did not finish");
+        clickId("simulation_speed_1");
+        await(() -> findId("simulation_play") != null && findId("simulation_play").isEnabled(), 45000, "Simulation controls remained disabled");
+        for (int i = 0; findId("simulation_date") == null && i < 6; i++) { scrollForward(); pause(200); }
+        clickId("simulation_date"); back();
+        clickId("simulation_time"); back();
+        pass("csv_simulation_date_time_speed_pause_controls"); clickId("orders_tab");
+    }
+    private void testAudio() throws Exception {
+        clickText("▶  Прослушать ответ", true); pause(500);
+        await(() -> findText("■  Остановить", false) != null || findText("▶  Прослушать ответ", false) != null,
+                45000, "Voice response failed or timed out");
+        assertTrue(findText("Не удалось выполнить действие", false) == null, "Audio error dialog visible");
+        pass("server_wav_playback_requested");
+    }
+    private void awaitResult(String title) throws Exception {
+        await(() -> findId("assistant_result") != null && findText(title, false) != null, 45000, "Assistant result missing: " + title);
+        pause(350);
+    }
+    private int rideCount() {
+        StringBuilder text = new StringBuilder(); collectText(automation.getRootInActiveWindow(), text);
+        Matcher matcher = Pattern.compile("(\\d+) завершённых поездок").matcher(text);
+        return matcher.find() ? Integer.parseInt(matcher.group(1)) : -1;
+    }
+    private void collectText(AccessibilityNodeInfo node, StringBuilder output) {
+        if (node == null) return;
+        if (node.getText() != null && !node.isPassword()) output.append(node.getText()).append('\n');
+        for (int i = 0; i < node.getChildCount(); i++) { AccessibilityNodeInfo child = node.getChild(i); collectText(child, output); if (child != null) child.recycle(); }
+    }
+    private String textOfId(String id) { AccessibilityNodeInfo node = findId(id); return node == null || node.getText() == null ? "" : node.getText().toString(); }
+    private AccessibilityNodeInfo findId(String id) { return find(automation == null ? null : automation.getRootInActiveWindow(), "ru.drive.demo:id/" + id, null, false); }
+    private AccessibilityNodeInfo findText(String text, boolean prefix) { return find(automation == null ? null : automation.getRootInActiveWindow(), null, text, prefix); }
+    private AccessibilityNodeInfo find(AccessibilityNodeInfo node, String id, String text, boolean prefix) {
+        if (node == null) return null;
+        boolean match = id != null ? id.equals(node.getViewIdResourceName()) : node.getText() != null &&
+                (prefix ? node.getText().toString().startsWith(text) : node.getText().toString().equals(text));
+        if (node.isVisibleToUser() && match) return node;
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i), found = find(child, id, text, prefix);
+            if (found != null) return found;
+            if (child != null) child.recycle();
+        }
+        return null;
+    }
+    private void setText(String id, String value) throws Exception {
+        await(() -> findId(id) != null, 10000, "Input missing: " + id);
+        AccessibilityNodeInfo field = findId(id); Bundle bundle = new Bundle();
+        bundle.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value);
+        assertTrue(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle), "Could not set input " + id);
+        pause(180);
+    }
+    private void clickId(String id) throws Exception {
+        await(() -> findId(id) != null, 10000, "View missing: " + id); click(findId(id)); pause(300);
+    }
+    private void clickText(String text, boolean scroll) throws Exception {
+        AccessibilityNodeInfo node = findText(text, false);
+        for (int i = 0; node == null && scroll && i < 8; i++) { scrollForward(); pause(250); node = findText(text, false); }
+        if (node == null) { await(() -> findText(text, false) != null, 10000, "Text missing: " + text); node = findText(text, false); }
+        click(node); pause(300);
+    }
+    private void click(AccessibilityNodeInfo node) throws Exception {
+        for (AccessibilityNodeInfo current = node; current != null; current = current.getParent()) {
+            if (current.isClickable() && current.isEnabled()) { assertTrue(current.performAction(AccessibilityNodeInfo.ACTION_CLICK), "Click failed"); return; }
+        }
+        throw new IllegalStateException("No clickable ancestor");
+    }
+    private void scrollForward() {
+        AccessibilityNodeInfo scroll = scrollable(automation.getRootInActiveWindow());
+        if (scroll != null) scroll.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+    }
+    private AccessibilityNodeInfo scrollable(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        // Prefer the deepest visible scroll container (e.g. the drawer over the order list).
+        for (int i = node.getChildCount() - 1; i >= 0; i--) { AccessibilityNodeInfo child = node.getChild(i), found = scrollable(child); if (found != null) return found; if (child != null) child.recycle(); }
+        return node.isVisibleToUser() && node.isScrollable() ? node : null;
+    }
+    private void back() { automation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK); pause(400); }
+    private interface Condition { boolean ready(); }
+    private void await(Condition condition, long timeout, String error) throws Exception {
+        long end = SystemClock.elapsedRealtime() + timeout;
+        while (SystemClock.elapsedRealtime() < end) { if (condition.ready()) return; pause(200); }
+        throw new IllegalStateException(error);
+    }
+    private void assertTrue(boolean condition, String error) { if (!condition) throw new IllegalStateException(error); }
+    private void pass(String name) throws Exception { checks.put(new JSONObject().put("name", name).put("status", "passed").put("elapsed_ms", SystemClock.elapsedRealtime() - started)); Bundle status = new Bundle(); status.putString("stream", "PASS " + name + "\n"); sendStatus(0, status); }
+    private void pause(long millis) { SystemClock.sleep(millis); }
+    private void screenshot(String name) throws Exception {
+        if (directory == null || automation == null) return;
+        pause(200); Bitmap bitmap = automation.takeScreenshot();
+        if (bitmap == null) throw new IllegalStateException("Screenshot unavailable");
+        String filename = String.format(java.util.Locale.US, "%02d_%s.png", ++screenshotIndex, name);
+        try (FileOutputStream output = new FileOutputStream(new File(directory, filename))) { bitmap.compress(Bitmap.CompressFormat.PNG, 100, output); }
+        bitmap.recycle(); screenshots.put(filename);
+    }
+    private void dumpTree() throws Exception { StringBuilder text = new StringBuilder(); collectText(automation.getRootInActiveWindow(), text); write(new File(directory, "failure_visible_text.txt"), text.toString()); }
+    private void write(File file, String value) throws Exception { try (FileOutputStream output = new FileOutputStream(file)) { output.write(value.getBytes(StandardCharsets.UTF_8)); } }
+}

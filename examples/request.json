@@ -1,0 +1,19 @@
+{
+  "text": "Где ожидается спрос на ближайшие 30 минут?",
+  "as_of": "2026-11-05 00:00:00",
+  "driver_id": "1",
+  "top_k": 3,
+  "observations": {
+    "orders": [
+      {"order_id": 100, "created_ts": "2026-11-04 23:50:00", "from_zone": 1},
+      {"order_id": 101, "created_ts": "2026-11-04 23:51:00", "from_zone": 2}
+    ],
+    "feed_snapshots": [
+      {"driver_id": 1, "ts": "2026-11-04 23:55:00", "driver_zone": 1, "radius_m": 4000, "order_ids": "100;101"}
+    ],
+    "smart_notifications": [
+      {"driver_id": 1, "sent_ts": "2026-11-04 23:56:00", "order_id": 100, "driver_zone": 1}
+    ]
+  }
+}
+

@@ -1,0 +1,1298 @@
+package ru.drive.demo;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Dialog;
+import android.app.DatePickerDialog;
+import android.app.TimePickerDialog;
+import android.content.SharedPreferences;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.MediaPlayer;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.animation.AlphaAnimation;
+import android.view.animation.Animation;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+import java.util.Calendar;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** Native driver-facing demonstration. Data and predictions always come from the paired server. */
+public final class MainActivity extends Activity {
+    private static final int BG = Color.rgb(53,58,67), CARD = Color.rgb(37,41,48), SURFACE = Color.rgb(69,76,88);
+    private static final int TEXT = Color.rgb(246,248,250), MUTED = Color.rgb(174,182,193), CYAN = Color.rgb(40,182,237);
+    private static final int LIME = Color.rgb(173,226,94), ROSE = Color.rgb(241,108,133);
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService executor = Executors.newFixedThreadPool(3);
+    private SharedPreferences preferences;
+    private ApiClient api, connectionClient;
+    private FrameLayout root, bodyFrame, drawer;
+    private LinearLayout screen, header, content, bottom;
+    private ScrollView contentScroll;
+    private TextView demoStatus;
+    private TextView microphoneStatus, voicePanelStatus, voiceTranscript, voiceToggle;
+    private VoiceIndicator mainVoiceIndicator, sheetVoiceIndicator;
+    private JSONObject session = new JSONObject(), income = new JSONObject(), simulation = new JSONObject();
+    private JSONArray orders = new JSONArray();
+    private Dialog currentSheet, connectionDialog, orderDialog;
+    private MediaPlayer player;
+    private File audioFile;
+    private VoiceController voice;
+    private volatile boolean visible;
+    private boolean refreshing, connected, polling;
+    private boolean notificationsUpdating, simulationUpdating, simulationTimeEdited;
+    private LocalDateTime selectedSimulationTime;
+    private int renderedTab = -1;
+    private static final DateTimeFormatter SERVER_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private boolean voiceEnabled, voiceBusy, audioPending, permissionPrompted, listeningForQuestion;
+    private int voiceFailures, audioGeneration;
+    private long voiceAcknowledgedUntil;
+    private String voiceState = "Голосовой помощник выключен", heardText = "";
+    private static final int MICROPHONE_PERMISSION = 42;
+    private volatile int generation = 0;
+    private int stateRevision;
+    private int tab = 0;
+    private long lastNotification = 0;
+    private String errorText = "", selectedOrder = "";
+    private static final Locale RU = new Locale("ru", "RU");
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        preferences = getSharedPreferences("driver_demo_connection", MODE_PRIVATE);
+        voiceEnabled = preferences.getBoolean("voice_enabled", true);
+        voice = new VoiceController(this, handler, new VoiceController.Listener() {
+            @Override public void onState(String state, String heard, boolean wakeDetected) {
+                boolean wasListening = listeningForQuestion;
+                listeningForQuestion = state.equals("listening");
+                if (listeningForQuestion && !wasListening) heardText = "";
+                voiceState = state.equals("connecting") ? "Подключаем микрофон к серверу…"
+                        : state.equals("listening") ? "Слушаю вопрос…"
+                        : state.equals("timeout") ? "Не услышал вопрос. Скажите «Эй, драйви» ещё раз" : "Скажите «Эй, драйви»";
+                // Incidental speech before the wake phrase is not presented as a user's question.
+                if (state.equals("listening") && !heard.isEmpty()) heardText = heard;
+                updateVoiceViews();
+                if (listeningForQuestion && !wasListening) {
+                    View indicator = sheetVoiceIndicator != null ? sheetVoiceIndicator : mainVoiceIndicator;
+                    if (indicator != null) {
+                        indicator.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                        indicator.announceForAccessibility("Драйви активирован. Слушаю ваш вопрос.");
+                    }
+                }
+            }
+            @Override public void onCommand(String command) {
+                boolean wasListening = listeningForQuestion;
+                listeningForQuestion = false;
+                voiceFailures = 0;
+                heardText = command;
+                voiceState = "Запрос распознан. Рассчитываем ответ…";
+                voiceAcknowledgedUntil = SystemClock.uptimeMillis() + 1800;
+                handler.removeCallbacks(voiceAckReset); handler.postDelayed(voiceAckReset, 1800);
+                updateVoiceViews();
+                View indicator = sheetVoiceIndicator != null ? sheetVoiceIndicator : mainVoiceIndicator;
+                if (indicator != null) {
+                    // A complete wake phrase + question can arrive without a listening-state callback.
+                    if (!wasListening) indicator.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    indicator.announceForAccessibility("Запрос принят. Рассчитываю ответ.");
+                }
+                ask("auto", command, voiceOrderContext());
+            }
+            @Override public void onError(Exception error) {
+                listeningForQuestion = false;
+                voiceState = "Микрофон приостановлен: " + readable(error);
+                updateVoiceViews();
+                voiceFailures++;
+                int status = error instanceof ApiClient.ApiException ? ((ApiClient.ApiException)error).status : 0;
+                boolean retryable = !(error instanceof SecurityException)
+                        && (status == 0 || status == 404 || status == 409 || status == 429 || status >= 500);
+                if (retryable && voiceFailures <= 3 && visible && voiceEnabled) {
+                    handler.removeCallbacks(voiceRetry);
+                    handler.postDelayed(voiceRetry, Math.min(12000, 3000L * voiceFailures));
+                }
+            }
+        });
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(BG);
+        // Android 15 enforces edge-to-edge. Respect system bars and the IME on every supported version.
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            return insets;
+        });
+        setContentView(root);
+        if (state != null) tab = state.getInt("tab", 0);
+        String token = preferences.getString("token", "");
+        if (!token.isEmpty()) api = new ApiClient(preferences.getString("server", "http://10.0.2.2:8000"), token);
+        render();
+        if (api == null) handler.post(() -> showConnection(false));
+    }
+
+    @Override protected void onStart() {
+        super.onStart(); visible = true;
+        if (api != null) refresh();
+        handler.postDelayed(pollTask, 4000);
+    }
+    @Override protected void onStop() {
+        visible = false;
+        handler.removeCallbacks(voiceRetry);
+        handler.removeCallbacks(voiceAckReset); voiceAcknowledgedUntil = 0;
+        voice.stop();
+        voiceBusy = false; listeningForQuestion = false;
+        updateVoiceViews();
+        generation++;
+        refreshing = false; polling = false; notificationsUpdating = false; simulationUpdating = false;
+        handler.removeCallbacks(pollTask);
+        if (api != null) api.cancelAll();
+        if (connectionClient != null) connectionClient.cancelAll();
+        stopSpeechPlayback();
+        if (currentSheet != null) currentSheet.dismiss();
+        if (connectionDialog != null) connectionDialog.dismiss();
+        if (orderDialog != null) orderDialog.dismiss();
+        super.onStop();
+    }
+    @Override protected void onDestroy() { voice.close(); executor.shutdownNow(); super.onDestroy(); }
+    @Override protected void onSaveInstanceState(Bundle state) { state.putInt("tab", tab); super.onSaveInstanceState(state); }
+    @Override public void onBackPressed() {
+        if (drawer != null) { root.removeView(drawer); drawer = null; return; }
+        if (tab != 0) { tab = 0; render(); return; }
+        super.onBackPressed();
+    }
+
+    private interface Done<T> { void accept(T result); }
+    private <T> void work(Callable<T> task, Done<T> done, Done<Exception> failure) {
+        final int current = generation;
+        executor.submit(() -> {
+            if (!visible || current != generation) return;
+            try {
+                T result = task.call();
+                handler.post(() -> { if (visible && !isFinishing() && current == generation) done.accept(result); });
+            } catch (Exception error) {
+                handler.post(() -> { if (visible && !isFinishing() && current == generation) failure.accept(error); });
+            }
+        });
+    }
+
+    private void refresh() {
+        if (api == null || refreshing || notificationsUpdating || simulationUpdating) return;
+        refreshing = true;
+        final int revision = stateRevision;
+        ApiClient client = api;
+        work(() -> new JSONObject[]{client.get("/demo/session"), client.get("/demo/orders"), client.get("/demo/income"), client.get("/demo/simulation")}, result -> {
+            if (revision != stateRevision) { refreshing = false; refresh(); return; }
+            refreshing = false; connected = true; errorText = "";
+            session = result[0]; orders = result[1].optJSONArray("orders"); income = result[2]; simulation = result[3];
+            if (!simulationTimeEdited) selectedSimulationTime = parseSimulationTime(simulation.optString("simulated_at"));
+            if (orders == null) orders = new JSONArray();
+            if (drawer == null) render();
+            ensureVoiceStarted(true);
+        }, error -> {
+            if (revision != stateRevision) { refreshing = false; refresh(); return; }
+            refreshing = false; connected = false; errorText = readable(error); voice.stop(); render();
+        });
+    }
+
+    private final Runnable pollTask = new Runnable() {
+        @Override public void run() {
+            if (!visible) return;
+            if (api != null && connected && !polling && notificationsEnabled() && !notificationsUpdating) {
+                polling = true;
+                final int revision = stateRevision;
+                ApiClient client = api;
+                work(() -> client.get("/me/notifications?after_id=" + lastNotification), result -> {
+                    polling = false;
+                    if (revision != stateRevision) return;
+                    JSONArray items = result.optJSONArray("notifications");
+                    if (items != null && items.length() > 0) {
+                        JSONObject item = items.optJSONObject(items.length() - 1);
+                        if (item != null) {
+                            lastNotification = item.optLong("id", lastNotification);
+                        }
+                    }
+                }, error -> {
+                    if (revision != stateRevision) { polling = false; return; }
+                    polling = false; connected = false; errorText = readable(error); voice.stop(); render();
+                });
+            }
+            if (api != null && !notificationsUpdating && !simulationUpdating) refresh();
+            handler.postDelayed(this, 6000);
+        }
+    };
+
+    private void render() {
+        int previousScroll = renderedTab == tab && contentScroll != null ? contentScroll.getScrollY() : 0;
+        renderedTab = tab;
+        if (drawer != null) { root.removeView(drawer); drawer = null; }
+        if (screen != null) root.removeView(screen);
+        screen = column();
+        root.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+        header = row(); header.setPadding(dp(8), dp(3), dp(8), dp(3));
+        screen.addView(header, new LinearLayout.LayoutParams(-1, dp(62)));
+        header.addView(iconButton("menu", "Открыть профиль", R.id.menu_button, v -> showDrawer()), new LinearLayout.LayoutParams(dp(48), -1));
+        if (tab == 0) {
+            NotificationSwitch notificationSwitch = new NotificationSwitch(notificationsEnabled());
+            notificationSwitch.setId(R.id.status_button); notificationSwitch.setEnabled(connected && !notificationsUpdating);
+            notificationSwitch.setAlpha(notificationsUpdating ? .6f : 1f);
+            LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(0, dp(42), 1); statusParams.setMargins(dp(16), 0, dp(16), 0);
+            header.addView(notificationSwitch, statusParams); notificationSwitch.setOnClickListener(v -> toggleNotifications());
+        } else {
+            TextView title = text(tab == 1 ? "Доходы" : tab == 2 ? "Приоритет" : tab == 3 ? "Оплата" : "Симуляция", 24, TEXT, true);
+            header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        header.addView(iconButton("settings", "Настройки демонстрации", R.id.settings_button, v -> showSettings()), new LinearLayout.LayoutParams(dp(48), -1));
+        demoStatus = text(connected ? "ДЕМО  •  " + compactDate(session.optString("simulated_at")) + "  •  район " + session.optString("zone", "—") : "ДЕМО  •  " + (refreshing ? "Подключение…" : "Нет соединения"), 11, connected ? MUTED : ROSE, false);
+        demoStatus.setId(R.id.demo_status); demoStatus.setPadding(dp(16), dp(2), dp(8), dp(8));
+        screen.addView(demoStatus);
+        if (mainVoiceIndicator != null) mainVoiceIndicator.stopPulse();
+        mainVoiceIndicator = new VoiceIndicator(false);
+        microphoneStatus = mainVoiceIndicator.status; microphoneStatus.setId(R.id.voice_status);
+        mainVoiceIndicator.setOnClickListener(v -> { if (requireConnection()) showAssistant(null); });
+        LinearLayout.LayoutParams voiceParams = new LinearLayout.LayoutParams(-1, -2);
+        voiceParams.setMargins(dp(10), 0, dp(10), dp(8));
+        screen.addView(mainVoiceIndicator, voiceParams); updateVoiceViews();
+        bodyFrame = new FrameLayout(this); screen.addView(bodyFrame, new LinearLayout.LayoutParams(-1, 0, 1));
+        ScrollView scroll = new ScrollView(this); contentScroll = scroll; scroll.setFillViewport(true); scroll.setClipToPadding(false);
+        content = column(); content.setId(R.id.orders_list); content.setPadding(dp(10), dp(2), dp(10), dp(100));
+        scroll.addView(content); bodyFrame.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+        if (!connected) disconnected();
+        else if (tab == 0) showOrders();
+        else if (tab == 1) showIncome();
+        else if (tab == 4) showSimulation();
+        else placeholder(tab == 2 ? "Приоритет" : "Оплата", "Этот раздел показан для знакомства с интерфейсом. В демонстрации он не подключён.");
+        if (tab < 2) {
+            LinearLayout assistant = row(); assistant.setGravity(Gravity.CENTER); assistant.setPadding(dp(18), 0, dp(22), 0);
+            assistant.setBackground(background(SURFACE, 32, 0)); assistant.setElevation(dp(6));
+            assistant.setId(R.id.assistant_button); assistant.setContentDescription("Голосовой помощник Эй, драйви");
+            assistant.addView(new Icon("microphone", CYAN), new LinearLayout.LayoutParams(dp(30), dp(30)));
+            TextView label = text("Эй, драйви", 19, TEXT, true); label.setPadding(dp(10), 0, 0, 0); assistant.addView(label);
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, dp(56), Gravity.END | Gravity.BOTTOM); params.setMargins(dp(14), 0, dp(14), dp(16));
+            bodyFrame.addView(assistant, params); assistant.setOnClickListener(v -> { if (requireConnection()) showAssistant(null); });
+        }
+        bottom = row(); bottom.setBackgroundColor(BG); bottom.setElevation(dp(5));
+        screen.addView(bottom, new LinearLayout.LayoutParams(-1, dp(68)));
+        nav("orders", "Заказы", 0, R.id.orders_tab); nav("income", "Доходы", 1, R.id.income_tab);
+        nav("star", "Приоритет", 2, R.id.priority_tab); nav("wallet", "Оплата", 3, R.id.payment_tab);
+        nav("clock", "Симуляция", 4, R.id.simulation_tab);
+        if (previousScroll > 0) scroll.post(() -> scroll.scrollTo(0, previousScroll));
+    }
+
+    private void nav(String icon, String title, int index, int id) {
+        LinearLayout item = column(); item.setGravity(Gravity.CENTER); item.setId(id); item.setContentDescription(title);
+        item.setFocusable(true); item.setSelected(tab == index);
+        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(25), dp(25));
+        iconParams.gravity = Gravity.CENTER_HORIZONTAL;
+        item.addView(new Icon(icon, tab == index ? CYAN : MUTED), iconParams);
+        TextView label = text(title, 10, tab == index ? CYAN : MUTED, tab == index);
+        label.setPadding(0, dp(4), 0, 0); label.setGravity(Gravity.CENTER);
+        label.setTextAlignment(View.TEXT_ALIGNMENT_CENTER); label.setMaxLines(1);
+        item.addView(label, new LinearLayout.LayoutParams(-1, -2));
+        bottom.addView(item, new LinearLayout.LayoutParams(0, -1, 1)); item.setOnClickListener(v -> { tab = index; render(); });
+    }
+
+    private void disconnected() {
+        LinearLayout panel = card(content);
+        panel.addView(text(refreshing ? "Подключаемся к серверу" : "Сервер пока недоступен", 22, TEXT, true));
+        paragraph(panel, errorText.isEmpty() ? "Подключите этот телефон к компьютеру с моделью, чтобы увидеть заказы и получить рекомендации." : errorText, MUTED);
+        TextView retry = button("Повторить", CYAN, CARD, v -> { if (api == null) showConnection(false); else refresh(); });
+        retry.setId(R.id.refresh_button); panel.addView(retry);
+        panel.addView(button("Настроить подключение", SURFACE, TEXT, v -> showConnection(true)));
+    }
+    private void placeholder(String title, String description) {
+        LinearLayout panel = card(content); panel.addView(text(title, 22, TEXT, true)); paragraph(panel, description, MUTED);
+    }
+
+    private void showOrders() {
+        if ("on_trip".equals(session.optString("status"))) {
+            TextView trip = text("Текущая поездка выполняется", 13, ROSE, true);
+            trip.setId(R.id.trip_status); trip.setPadding(dp(4), dp(6), dp(4), dp(6)); content.addView(trip);
+        }
+        LinearLayout label = row(); label.setPadding(dp(4), dp(6), dp(4), dp(10));
+        label.addView(text("Доступные заказы", 15, MUTED, false), new LinearLayout.LayoutParams(0, -2, 1));
+        View refresh = iconButton("refresh", "Обновить заказы", R.id.refresh_button, v -> refresh()); label.addView(refresh, new LinearLayout.LayoutParams(dp(42), dp(36))); content.addView(label);
+        if (orders.length() == 0) {
+            placeholder("Пока нет заказов", "Помощник подскажет район ожидания или подходящее время для смены."); return;
+        }
+        for (int i = 0; i < orders.length(); i++) {
+            JSONObject order = orders.optJSONObject(i); if (order != null) orderCard(content, order);
+        }
+        TextView note = text("Выгода рассчитана по заданным расходам", 11, MUTED, false); note.setGravity(Gravity.CENTER); content.addView(note);
+    }
+    private void orderCard(LinearLayout parent, JSONObject order) {
+        LinearLayout card = card(parent); card.setContentDescription("Заказ " + order.optString("order_id"));
+        boolean accepted = "accepted".equals(order.optString("status"));
+        LinearLayout headline = row();
+        boolean archived = "csv_replay".equals(order.optString("source_kind"));
+        TextView avatar = text(archived ? "№" : initials(order.optString("passenger_name", "Пассажир")), 17, CYAN, true); avatar.setGravity(Gravity.CENTER); avatar.setBackground(background(BG, 24, 0));
+        headline.addView(avatar, new LinearLayout.LayoutParams(dp(42), dp(42)));
+        LinearLayout person = column(); person.setPadding(dp(10), 0, 0, 0);
+        person.addView(text(archived ? "Заказ из архива" : order.optString("passenger_name", "Пассажир"), 15, TEXT, true));
+        if (order.has("rating") && !order.isNull("rating"))
+            person.addView(text("★ " + number(order.optDouble("rating"), 1)
+                    + (order.has("rating_count") && !order.isNull("rating_count") ? " (" + order.optInt("rating_count") + ")" : ""), 12, LIME, false));
+        else if (archived) person.addView(text("№ " + order.optString("source_order_id"), 12, MUTED, false));
+        headline.addView(person, new LinearLayout.LayoutParams(0, -2, 1));
+        if (accepted || order.optBoolean("profitable")) headline.addView(chip(accepted ? "В поездке" : "Выгодный", accepted ? ROSE : LIME, CARD));
+        card.addView(headline); space(card, 12);
+        route(card, "А", order.optString("from_label", "Район " + order.optString("from_zone")), CYAN);
+        route(card, "Б", order.optString("to_label", "Район " + order.optString("to_zone")), LIME);
+        LinearLayout fare = row(); fare.setPadding(0, dp(6), 0, dp(4));
+        fare.addView(text(money(order.optDouble("offered_price")), 23, order.optBoolean("profitable") ? LIME : TEXT, false));
+        TextView pickup = text("  •  " + number(order.optDouble("pickup_km"), 1) + " км до подачи", 12, MUTED, false); fare.addView(pickup);
+        card.addView(fare);
+        card.addView(text(accepted ? "Принятая цена" : "Цена пассажира", 11, MUTED, false));
+        priceComparison(card, order);
+        LinearLayout badges = row();
+        if (order.has("payment") && !order.isNull("payment") && !order.optString("payment").isEmpty()) badges.addView(chip(order.optString("payment"), SURFACE, TEXT));
+        if (order.has("service") && !order.isNull("service") && !order.optString("service").isEmpty()) {
+            View service = chip(order.optString("service"), CYAN, CARD); LinearLayout.LayoutParams badgesParams = new LinearLayout.LayoutParams(-2, -2); badgesParams.setMargins(dp(6), 0, 0, 0); badges.addView(service, badgesParams);
+        }
+        if (badges.getChildCount() > 0) card.addView(badges);
+        String comment = order.optString("comment"); if (!comment.isEmpty()) paragraph(card, comment, TEXT);
+        TextView estimate = text("≈ " + money(order.optDouble("estimated_net")) + " после расходов  •  " + Math.round(order.optDouble("trip_minutes")) + " мин в пути", 12, MUTED, false);
+        estimate.setPadding(0, dp(10), 0, dp(4)); card.addView(estimate);
+        if (accepted) {
+            LinearLayout actions = row();
+            addEqual(actions, button("После высадки", SURFACE, TEXT, v -> askAfterDropoff(order)));
+            addEqual(actions, button("Завершить", LIME, CARD, v -> complete(order)));
+            card.addView(actions);
+        } else {
+            orderActions(card, order);
+        }
+    }
+
+    private void showIncome() {
+        LinearLayout daily = row(); daily.setPadding(dp(6), dp(12), dp(6), dp(16));
+        daily.addView(text(dayLabel(income.optString("date")), 21, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+        daily.addView(text(money(income.optDouble("gross_revenue")), 23, TEXT, true)); content.addView(daily);
+        LinearLayout summary = card(content);
+        summary.addView(text(income.optInt("completed_rides") + " завершённых поездок", 15, TEXT, true));
+        paragraph(summary, "После заданных расходов: " + optionalMoney(income, "estimated_net"), MUTED);
+        summary.addView(button("Итог дня с помощником", SURFACE, CYAN, v -> ask("daily_report", "Подведи итог дня", null)));
+        JSONArray trips = income.optJSONArray("trips");
+        if (trips == null || trips.length() == 0) { placeholder("Начало новой смены", "Завершённые демонстрационные поездки появятся здесь."); return; }
+        for (int i = 0; i < trips.length(); i++) {
+            JSONObject trip = trips.optJSONObject(i); if (trip == null) continue;
+            LinearLayout panel = card(content); LinearLayout top = row();
+            top.addView(text(time(trip.optString("done_ts")), 14, MUTED, false), new LinearLayout.LayoutParams(0, -2, 1));
+            top.addView(text("Выполнено", 14, LIME, false)); panel.addView(top); space(panel, 9);
+            route(panel, "А", trip.optString("from_label", "Место подачи"), CYAN);
+            route(panel, "Б", trip.optString("to_label", "Место назначения"), LIME);
+            LinearLayout price = row(); price.addView(text(money(trip.optDouble("fare")) + "  ", 22, TEXT, false));
+            if (trip.has("service") && !trip.isNull("service") && !trip.optString("service").isEmpty())
+                price.addView(chip(trip.optString("service"), CYAN, CARD));
+            panel.addView(price);
+            paragraph(panel, "Комиссия по настройкам: " + money(trip.optDouble("commission")) + "\nПосле расходов: " + optionalMoney(trip, "estimated_net"), MUTED);
+        }
+    }
+
+    private void showState() {
+        if (!requireConnection()) return;
+        if ("on_trip".equals(session.optString("status"))) { toast("Сначала завершите текущую поездку в ленте"); return; }
+        new AlertDialog.Builder(this).setTitle("Состояние водителя")
+                .setItems(new String[]{"На линии", "Перерыв", "Не на линии"}, (dialog, which) -> {
+                    String[] states = {"available", "break", "offline"}; mutate("/demo/state", obj("status", states[which]), value -> refresh());
+                }).setNegativeButton("Отмена", null).show();
+    }
+
+    private boolean notificationsEnabled() { return session.optBoolean("notifications_enabled", true); }
+
+    private void toggleNotifications() {
+        if (!requireConnection() || notificationsUpdating) return;
+        boolean enabled = !notificationsEnabled();
+        stateRevision++;
+        notificationsUpdating = true;
+        render();
+        ApiClient client = api;
+        work(() -> client.post("/demo/notifications", obj("enabled", enabled)), result -> {
+            notificationsUpdating = false;
+            put(session, "notifications_enabled", result.optBoolean("notifications_enabled", enabled));
+            render(); refresh();
+            toast(enabled ? "Уведомления включены" : "Уведомления выключены");
+        }, error -> { notificationsUpdating = false; render(); showError(readable(error)); });
+    }
+
+    /** The two-position control affects notifications, never the current trip state. */
+    private final class NotificationSwitch extends FrameLayout {
+        private final boolean checked;
+        private final TextView thumb;
+        NotificationSwitch(boolean enabled) {
+            super(MainActivity.this); checked = enabled;
+            setBackground(background(BG, 25, enabled ? LIME : ROSE));
+            setFocusable(true); setClickable(true);
+            setContentDescription(enabled ? "Свободен. Уведомления включены" : "Занят. Уведомления выключены");
+            thumb = text(enabled ? "Свободен" : "Занят", 16, CARD, false);
+            thumb.setGravity(Gravity.CENTER); thumb.setBackground(background(enabled ? LIME : ROSE, 23, 0));
+            thumb.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(0, -1, enabled ? Gravity.RIGHT : Gravity.LEFT);
+            position.setMargins(dp(3), dp(3), dp(3), dp(3)); addView(thumb, position);
+        }
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            FrameLayout.LayoutParams position = (FrameLayout.LayoutParams) thumb.getLayoutParams();
+            int width = Math.max(dp(80), MeasureSpec.getSize(widthSpec) / 2 - dp(3));
+            if (position.width != width) { position.width = width; thumb.setLayoutParams(position); }
+            super.onMeasure(widthSpec, heightSpec);
+        }
+        @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(info); info.setClassName("android.widget.Switch");
+            info.setCheckable(true); info.setChecked(checked);
+        }
+    }
+
+    private LocalDateTime parseSimulationTime(String value) {
+        try { return LocalDateTime.parse(value.replace('T', ' ').substring(0, 19), SERVER_TIME); }
+        catch (Exception ignored) { return null; }
+    }
+
+    private void showSimulation() {
+        LinearLayout state = card(content);
+        TextView now = text(compactDate(simulation.optString("simulated_at", session.optString("simulated_at"))), 23, TEXT, true);
+        now.setId(R.id.simulation_current_time); state.addView(now);
+        paragraph(state, "Время Якутска • " + (simulation.optBoolean("running") ? "Воспроизведение идёт" : "На паузе"), simulation.optBoolean("running") ? LIME : MUTED);
+        paragraph(state, "Город воспроизводится по CSV. Исходные файлы остаются без изменений.", MUTED);
+        TextView play = button(simulation.optBoolean("running") ? "Пауза" : "Запустить", CYAN, CARD,
+                v -> changeSimulation(obj("running", !simulation.optBoolean("running")), false));
+        play.setId(R.id.simulation_play); play.setEnabled(!simulationUpdating); state.addView(play);
+        LinearLayout speeds = row();
+        for (int speed : new int[]{1, 10, 60}) {
+            TextView choice = button(speed + "×", simulation.optInt("speed", 1) == speed ? CYAN : SURFACE,
+                    simulation.optInt("speed", 1) == speed ? CARD : TEXT,
+                    v -> changeSimulation(obj("speed", speed), false));
+            choice.setId(speed == 1 ? R.id.simulation_speed_1 : speed == 10 ? R.id.simulation_speed_10 : R.id.simulation_speed_60);
+            choice.setEnabled(!simulationUpdating); addEqual(speeds, choice);
+        }
+        state.addView(speeds);
+        LinearLayout advance = row();
+        TextView minute = button("+1 минута", SURFACE, TEXT, v -> changeSimulation(obj("advance_seconds", 60), false));
+        TextView fiveMinutes = button("+5 минут", SURFACE, TEXT, v -> changeSimulation(obj("advance_seconds", 300), false));
+        minute.setId(R.id.simulation_advance_1); fiveMinutes.setId(R.id.simulation_advance_5);
+        minute.setEnabled(!simulationUpdating); fiveMinutes.setEnabled(!simulationUpdating);
+        addEqual(advance, minute); addEqual(advance, fiveMinutes); state.addView(advance);
+
+        LinearLayout timeline = card(content); timeline.addView(text("Выбрать день и время", 19, TEXT, true));
+        paragraph(timeline, "Архив: " + compactDate(simulation.optString("source_start")) + " — " + compactDate(simulation.optString("source_end")), MUTED);
+        if (selectedSimulationTime == null) selectedSimulationTime = parseSimulationTime(simulation.optString("simulated_at"));
+        if (selectedSimulationTime != null) {
+            LinearLayout selection = row();
+            TextView date = button(selectedSimulationTime.format(DateTimeFormatter.ofPattern("dd.MM.yyyy")), SURFACE, TEXT, v -> chooseSimulationDate());
+            TextView time = button(selectedSimulationTime.format(DateTimeFormatter.ofPattern("HH:mm")), SURFACE, TEXT, v -> chooseSimulationTime());
+            date.setId(R.id.simulation_date); time.setId(R.id.simulation_time);
+            date.setEnabled(!simulationUpdating); time.setEnabled(!simulationUpdating);
+            addEqual(selection, date); addEqual(selection, time); timeline.addView(selection);
+            paragraph(timeline, "Новый прогон с выбранного времени. Предыдущий прогон сохранится.", MUTED);
+            TextView apply = button("Начать с выбранного времени", LIME, CARD, v -> applySimulationTime());
+            apply.setId(R.id.simulation_apply); apply.setEnabled(!simulationUpdating); timeline.addView(apply);
+        }
+
+        JSONObject stats = simulation.optJSONObject("stats");
+        if (stats != null) {
+            LinearLayout summary = card(content); summary.addView(text("Сейчас в городе", 19, TEXT, true));
+            String[][] labels = {{"current_open_orders", "Доступно заказов"}, {"available_drivers", "Свободных водителей"},
+                    {"active_trips", "В пути по известным событиям"}, {"taken_by_other_drivers", "Принято другими водителями"}, {"taken_by_user", "Принято вами"},
+                    {"excluded_unknown_lifecycle", "Неполные события • вне ленты"}, {"excluded_cancelled", "Отменённые заказы • вне ленты"}};
+            for (String[] label : labels) if (stats.has(label[0]))
+                metric(summary, label[1], stats.isNull(label[0]) ? "Нет данных" : stats.optString(label[0]));
+        }
+        JSONArray displaced = simulation.optJSONArray("displaced_drivers");
+        if (displaced != null && displaced.length() > 0) {
+            LinearLayout affected = card(content); affected.addView(text("Водители после перехвата", 19, TEXT, true));
+            for (int i = 0; i < Math.min(displaced.length(), 8); i++) {
+                JSONObject driver = displaced.optJSONObject(i); if (driver == null) continue;
+                String status = driver.optString("status");
+                String label = status.equals("idle") ? "Простаивает" : status.equals("available") ? "Свободен"
+                        : status.equals("on_trip") ? "В поездке" : status.equals("offline") ? "Не на линии" : "Состояние неизвестно";
+                paragraph(affected, "Водитель " + driver.optString("driver_id") + " • " + label
+                        + "\nПерехвачен заказ " + driver.optString("suppressed_order_id")
+                        + "\nСледующая архивная ставка: " + (driver.isNull("next_archive_bid_at") || driver.optString("next_archive_bid_at").isEmpty()
+                            ? "нет данных" : compactDate(driver.optString("next_archive_bid_at"))), status.equals("idle") ? LIME : TEXT);
+            }
+        }
+        JSONArray limitations = simulation.optJSONArray("limitations");
+        if (limitations != null && limitations.length() > 0) {
+            LinearLayout note = card(content); paragraph(note, limitations.optString(0), MUTED);
+        }
+        paragraph(content, "Ответы AI здесь — ретроспективная демонстрация на архивных датах.", MUTED);
+        LinearLayout journal = card(content); journal.addView(text("События города", 19, TEXT, true));
+        journal.setId(R.id.simulation_events);
+        JSONArray events = simulation.optJSONArray("events");
+        if (events == null || events.length() == 0) paragraph(journal, "На этом времени событий пока нет. Запустите воспроизведение или продвиньте время.", MUTED);
+        else for (int i = 0; i < Math.min(events.length(), 30); i++) {
+            JSONObject event = events.optJSONObject(i); if (event == null) continue;
+            String description = event.optString("description", "Событие архива");
+            paragraph(journal, time(event.optString("at")) + "  " + description, TEXT);
+        }
+    }
+
+    private void chooseSimulationDate() {
+        if (selectedSimulationTime == null) return;
+        LocalDateTime selected = selectedSimulationTime;
+        DatePickerDialog dialog = new DatePickerDialog(this, (picker, year, month, day) -> {
+            selectedSimulationTime = selectedSimulationTime.withYear(year).withMonth(month + 1).withDayOfMonth(1).withDayOfMonth(day);
+            simulationTimeEdited = true; render();
+        }, selected.getYear(), selected.getMonthValue() - 1, selected.getDayOfMonth());
+        LocalDateTime first = parseSimulationTime(simulation.optString("source_start")), last = parseSimulationTime(simulation.optString("source_end"));
+        Calendar date = Calendar.getInstance();
+        if (first != null) { date.clear(); date.set(first.getYear(), first.getMonthValue() - 1, first.getDayOfMonth()); dialog.getDatePicker().setMinDate(date.getTimeInMillis()); }
+        if (last != null) { date.clear(); date.set(last.getYear(), last.getMonthValue() - 1, last.getDayOfMonth(), 23, 59, 59); dialog.getDatePicker().setMaxDate(date.getTimeInMillis()); }
+        dialog.show();
+    }
+
+    private void chooseSimulationTime() {
+        if (selectedSimulationTime == null) return;
+        new TimePickerDialog(this, (picker, hour, minute) -> {
+            selectedSimulationTime = selectedSimulationTime.withHour(hour).withMinute(minute).withSecond(0).withNano(0);
+            simulationTimeEdited = true; render();
+        }, selectedSimulationTime.getHour(), selectedSimulationTime.getMinute(), true).show();
+    }
+
+    private void applySimulationTime() {
+        if (selectedSimulationTime == null || simulationUpdating) return;
+        LocalDateTime first = parseSimulationTime(simulation.optString("source_start")), last = parseSimulationTime(simulation.optString("source_end"));
+        if ((first != null && selectedSimulationTime.isBefore(first)) || (last != null && selectedSimulationTime.isAfter(last))) {
+            toast("Выберите время внутри диапазона архива"); return;
+        }
+        String at = selectedSimulationTime.format(SERVER_TIME);
+        new AlertDialog.Builder(this).setTitle("Начать новый прогон?")
+                .setMessage("Город начнёт воспроизведение с " + compactDate(at)
+                        + ". Текущая виртуальная поездка останется в прежнем прогоне и не перенесётся в новый. История сохранится; CSV не изменятся.")
+                .setNegativeButton("Отмена", null).setPositiveButton("Начать", (dialog, which) -> changeSimulation(obj("at", at), true)).show();
+    }
+
+    private void changeSimulation(JSONObject change, boolean reset) {
+        if (!requireConnection() || simulationUpdating) return;
+        stateRevision++;
+        simulationUpdating = true; render();
+        ApiClient client = api;
+        work(() -> client.post("/demo/simulation", change), result -> {
+            simulationUpdating = false; simulation = result;
+            if (reset) { simulationTimeEdited = false; selectedOrder = ""; lastNotification = 0; }
+            if (!simulationTimeEdited) selectedSimulationTime = parseSimulationTime(result.optString("simulated_at"));
+            render(); refresh();
+        }, error -> { simulationUpdating = false; render(); showError(readable(error)); });
+    }
+
+    private void confirmAccept(JSONObject order, Double price) {
+        if (price != null && !validOfferPrice(price)) { toast("Для этого заказа нет доступной ставки AI"); return; }
+        if (!requireOrderAvailable(order)) return;
+        stopSpeechPlayback(); holdVoice("Подтвердите заказ • микрофон на паузе");
+        selectedOrder = order.optString("order_id");
+        LinearLayout panel = column(); panel.setPadding(dp(22), dp(8), dp(22), dp(16));
+        paragraph(panel, orderRoute(order) + "\n\n" + money(price == null ? order.optDouble("offered_price") : price)
+                + "\nПоездка и принятие предложения моделируются.", TEXT);
+        TextView message = text("", 13, ROSE, false); panel.addView(message);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(price == null ? "Принять заказ?" : "Предложить ставку AI?")
+                .setView(panel).setNegativeButton("Отмена", null).setPositiveButton(price == null ? "Принять" : "Предложить", null).create();
+        showOrderDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> submitOrder(order, price, dialog, message));
+    }
+    private void proposePrice(JSONObject order) {
+        if (!requireOrderAvailable(order)) return;
+        stopSpeechPlayback(); holdVoice("Введите свою ставку • микрофон на паузе");
+        selectedOrder = order.optString("order_id");
+        LinearLayout panel = column(); panel.setPadding(dp(22), dp(8), dp(22), dp(16));
+        paragraph(panel, orderRoute(order) + "\nЦена пассажира: " + money(order.optDouble("offered_price")), TEXT);
+        EditText amount = input("Ваша ставка, ₽", ""); amount.setId(R.id.custom_price_input);
+        amount.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL); panel.addView(amount);
+        paragraph(panel, "В демонстрации принятие вашего предложения моделируется.", MUTED);
+        TextView message = text("", 13, ROSE, false); panel.addView(message);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Предложить свою цену")
+                .setView(panel).setNegativeButton("Отмена", null).setPositiveButton("Предложить", null).create();
+        showOrderDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setId(R.id.custom_price_submit);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            double value;
+            try { value = Double.parseDouble(amount.getText().toString().trim().replace(',', '.')); }
+            catch (NumberFormatException error) { amount.setError("Введите цену числом"); return; }
+            if (!Double.isFinite(value) || value <= 0 || value > 100000) {
+                amount.setError("Цена должна быть больше 0 и не больше 100 000 ₽"); return;
+            }
+            if (Math.abs(value * 100 - Math.rint(value * 100)) > .00001) {
+                amount.setError("Укажите не больше двух знаков после запятой"); return;
+            }
+            amount.setError(null); submitOrder(order, value, dialog, message);
+        });
+        amount.requestFocus();
+        if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+    }
+    private void showOrderDialog(AlertDialog dialog) {
+        if (orderDialog != null) orderDialog.dismiss();
+        orderDialog = dialog;
+        dialog.setOnDismissListener(closed -> { if (orderDialog == dialog) { orderDialog = null; resumeVoice(); } });
+        dialog.show();
+        if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+    }
+    private void submitOrder(JSONObject order, Double price, AlertDialog dialog, TextView message) {
+        if (!dialog.isShowing() || !requireConnection()) return;
+        stateRevision++;
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false); dialog.setCancelable(false);
+        message.setTextColor(MUTED); message.setText("Отправляем предложение…");
+        ApiClient client = api;
+        work(() -> client.post("/demo/orders/" + order.optString("order_id") + "/accept", price == null ? new JSONObject() : obj("price", price)), result -> {
+            dialog.dismiss(); closeSheet(); toast(price == null ? "Заказ принят в демонстрации" : "Ваша ставка принята в демонстрации"); refresh();
+        }, error -> {
+            if (!dialog.isShowing()) return;
+            if (error instanceof ApiClient.ApiException && ((ApiClient.ApiException)error).status == 409) {
+                dialog.dismiss(); closeSheet(); refresh(); showError(readable(error)); return;
+            }
+            message.setTextColor(ROSE); message.setText(readable(error));
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true); dialog.setCancelable(true);
+        });
+    }
+    private String orderRoute(JSONObject order) {
+        return order.optString("from_label", "Район " + order.optString("from_zone")) + "\n→ "
+                + order.optString("to_label", "Район " + order.optString("to_zone"));
+    }
+    private String orderUnavailableReason(JSONObject order, boolean accepting) {
+        if (order == null || order.optString("order_id").isEmpty()) return "Заказ недоступен. Обновите ленту.";
+        String status = order.optString("status", "open");
+        if (!status.equals("open")) return status.equals("accepted") ? "Заказ уже принят" : "Заказ больше недоступен";
+        String expires = order.optString("expires_ts", "").replace('T', ' ');
+        String now = session.optString("simulated_at", "").replace('T', ' ');
+        if (expires.length() >= 19 && now.length() >= 19 && expires.substring(0, 19).compareTo(now.substring(0, 19)) <= 0) return "Время предложения истекло. Обновите ленту.";
+        if (session.optString("status").equals("on_trip")) return "Сначала завершите текущую поездку";
+        if (accepting && !session.optString("status").equals("available")) return "Для принятия заказа нужен статус «Свободен»";
+        return "";
+    }
+    private boolean requireOrderAvailable(JSONObject order) {
+        if (!requireConnection()) return false;
+        JSONObject latest = order == null ? null : findOrder(order.optString("order_id"));
+        String reason = orderUnavailableReason(latest != null ? latest : order, true);
+        if (!reason.isEmpty()) { toast(reason); return false; }
+        return true;
+    }
+    private boolean requireQuoteAvailable(JSONObject order) {
+        if (!requireConnection()) return false;
+        JSONObject latest = order == null ? null : findOrder(order.optString("order_id"));
+        String reason = orderUnavailableReason(latest != null ? latest : order, false);
+        if (!reason.isEmpty()) { toast(reason); return false; }
+        return true;
+    }
+    private void orderActions(LinearLayout parent, JSONObject order) {
+        LinearLayout actions = row();
+        TextView accept = button("Принять за\n" + money(order.optDouble("offered_price")), CYAN, CARD, v -> confirmAccept(order, null));
+        TextView custom = button("Своя цена", SURFACE, TEXT, v -> proposePrice(order));
+        accept.setMinHeight(dp(64)); custom.setMinHeight(dp(64));
+        accept.setId(R.id.order_actions_accept); custom.setId(R.id.order_actions_custom);
+        accept.setContentDescription("Принять заказ " + order.optString("order_id") + " за " + money(order.optDouble("offered_price")));
+        custom.setContentDescription("Предложить свою цену для заказа " + order.optString("order_id"));
+        addEqual(actions, accept); addEqual(actions, custom); parent.addView(actions);
+        String reason = orderUnavailableReason(order, true);
+        if (!reason.isEmpty()) {
+            accept.setEnabled(false); custom.setEnabled(false);
+            accept.setAlpha(.45f); custom.setAlpha(.45f);
+            paragraph(parent, reason, MUTED);
+        }
+    }
+    private void priceComparison(LinearLayout parent, JSONObject order) {
+        LinearLayout priceRow = row(); priceRow.setBaselineAligned(false);
+        TextView quote = text("AI ставка: " + optionalMoney(order, "ai_recommended_price"), 16, CYAN, true);
+        quote.setId(R.id.order_ai_price); quote.setPadding(0, dp(8), 0, dp(4));
+        quote.setClickable(false); quote.setFocusable(false);
+        priceRow.addView(quote, new LinearLayout.LayoutParams(0, -2, 1));
+        double aiPrice = order.optDouble("ai_recommended_price", Double.NaN);
+        TextView propose = button("Предложить", SURFACE, CYAN, v -> confirmAccept(order, aiPrice));
+        propose.setId(R.id.order_actions_ai_propose);
+        propose.setTextSize(14);
+        LinearLayout.LayoutParams proposeParams = new LinearLayout.LayoutParams(-2, -2);
+        proposeParams.leftMargin = dp(8); priceRow.addView(propose, proposeParams);
+        boolean available = validOfferPrice(aiPrice) && orderUnavailableReason(order, true).isEmpty();
+        propose.setContentDescription(available ? "Предложить ставку AI " + money(aiPrice) + " для заказа " + order.optString("order_id")
+                : "Предложение ставки AI недоступно для заказа " + order.optString("order_id"));
+        propose.setEnabled(available); propose.setAlpha(available ? 1f : .45f);
+        parent.addView(priceRow, new LinearLayout.LayoutParams(-1, -2));
+        if (order.has("ai_recommended_price")) {
+            double delta = order.optDouble("ai_price_delta", Double.NaN);
+            if (Double.isFinite(delta) && Math.abs(delta) >= .01)
+                parent.addView(text((delta > 0 ? "+" : "−") + money(Math.abs(delta)) + " к цене пассажира", 12, delta > 0 ? CYAN : MUTED, false));
+        }
+        if ("csv_replay".equals(order.optString("source_kind"))) {
+            TextView source = text("Из архива · заказ " + order.optString("source_order_id"), 11, MUTED, false);
+            source.setPadding(0, dp(8), 0, dp(8)); parent.addView(source);
+        }
+    }
+    private static boolean validOfferPrice(double price) {
+        return Double.isFinite(price) && price > 0 && price <= 100000
+                && Math.abs(price * 100 - Math.rint(price * 100)) <= .00001;
+    }
+    private void complete(JSONObject order) {
+        new AlertDialog.Builder(this).setTitle("Завершить поездку?")
+                .setMessage("Демонстрационное время продвинется до высадки. Заказ появится в доходах.")
+                .setNegativeButton("Отмена", null).setPositiveButton("Завершить", (dialog, which) ->
+                    mutate("/demo/orders/" + order.optString("order_id") + "/complete", new JSONObject(), result -> {
+                        refresh(); JSONObject recommendation = result.optJSONObject("recommendation");
+                        if (recommendation != null) showResult(recommendation, obj("action", "after_dropoff", "dropoff_zone", order.optString("to_zone"), "dropoff_ts", recommendation.optString("available_from")));
+                        else toast("Поездка завершена");
+                    })).show();
+    }
+    private void mutate(String path, JSONObject body, Done<JSONObject> done) {
+        if (!requireConnection()) return;
+        stateRevision++;
+        ApiClient client = api;
+        work(() -> client.post(path, body), done, error -> showError(readable(error)));
+    }
+
+    private void showConnection(boolean cancellable) {
+        if (connectionDialog != null && connectionDialog.isShowing()) return;
+        LinearLayout panel = column(); panel.setPadding(dp(22), dp(18), dp(22), dp(12));
+        paragraph(panel, "Компьютер и телефон должны быть в одной сети Wi-Fi. Адрес и код появятся при запуске демосервера.", MUTED);
+        EditText server = input("Адрес сервера", preferences.getString("server", "http://10.0.2.2:8000")); server.setId(R.id.server_input); server.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI); panel.addView(server);
+        EditText code = input("Код подключения", ""); code.setId(R.id.pairing_input); code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD); panel.addView(code);
+        EditText driver = input("Номер водителя", preferences.getString("driver", "23357")); driver.setId(R.id.driver_input); driver.setInputType(InputType.TYPE_CLASS_NUMBER); panel.addView(driver);
+        TextView message = text("Для эмулятора: 10.0.2.2. Для телефона: IP компьютера.", 12, MUTED, false); message.setPadding(0, dp(10), 0, dp(10)); panel.addView(message);
+        ScrollView connectionScroll = new ScrollView(this); connectionScroll.addView(panel);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Подключить к серверу").setView(connectionScroll)
+                .setPositiveButton("Подключить", null).setNegativeButton("Позже", (d, w) -> { }).create();
+        connectionDialog = dialog; dialog.setCancelable(cancellable); dialog.show();
+        if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setId(R.id.connect_button);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String base;
+            try { base = ApiClient.normalizedUrl(server.getText().toString()); } catch (Exception error) { message.setText(error.getMessage()); message.setTextColor(ROSE); return; }
+            String pairing = code.getText().toString().trim(), driverId = driver.getText().toString().trim();
+            if (pairing.isEmpty() || driverId.isEmpty()) { message.setText("Введите код подключения и номер водителя"); message.setTextColor(ROSE); return; }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false); message.setText("Подключение…"); message.setTextColor(CYAN);
+            ApiClient client = new ApiClient(base, ""); connectionClient = client;
+            work(() -> client.post("/demo/connect", obj("driver_id", driverId, "pairing_code", pairing)), result -> {
+                String token = result.optString("access_token");
+                if (token.isEmpty()) { message.setText("Сервер не выдал токен"); dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true); return; }
+                generation++; lastNotification = 0; refreshing = false; polling = false;
+                simulationTimeEdited = false; selectedSimulationTime = null;
+                voice.stop(); stopSpeechPlayback(); voiceBusy = false;
+                preferences.edit().putString("server", base).putString("driver", driverId).putString("token", token).apply();
+                api = new ApiClient(base, token); dialog.dismiss(); refresh();
+            }, error -> { message.setText(readable(error)); message.setTextColor(ROSE); dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true); });
+        });
+    }
+
+    private void showSettings() {
+        LinearLayout panel = column(); panel.setPadding(dp(20), dp(6), dp(20), dp(10));
+        paragraph(panel, "День, время и скорость воспроизведения CSV доступны во вкладке «Симуляция».", MUTED);
+        ScrollView settingsScroll = new ScrollView(this); settingsScroll.addView(panel);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Настройки демонстрации").setView(settingsScroll).setNegativeButton("Закрыть", null).create();
+        panel.addView(button("Открыть симуляцию", SURFACE, CYAN, v -> { dialog.dismiss(); tab = 4; render(); }));
+        panel.addView(button("Состояние смены", SURFACE, TEXT, v -> { dialog.dismiss(); showState(); }));
+        EditText zone = input("Текущий район (1–57)", session.optString("zone", "1")); zone.setInputType(InputType.TYPE_CLASS_NUMBER); panel.addView(zone);
+        panel.addView(button("Изменить район", SURFACE, CYAN, v -> {
+            String value = zone.getText().toString().trim();
+            try { int id = Integer.parseInt(value); if (id < 1 || id > 57) throw new NumberFormatException(); } catch (Exception error) { zone.setError("Район от 1 до 57"); return; }
+            if ("on_trip".equals(session.optString("status"))) { toast("Завершите поездку перед сменой района"); return; }
+            dialog.dismiss(); mutate("/demo/state", obj("status", session.optString("status", "available"), "zone", value), result -> refresh());
+        }));
+        panel.addView(button("Подключение к компьютеру", CARD, TEXT, v -> { dialog.dismiss(); showConnection(true); }));
+        dialog.show();
+        if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+    }
+
+    private void showDrawer() {
+        if (drawer != null) return;
+        drawer = new FrameLayout(this); drawer.setId(R.id.drawer); drawer.setBackgroundColor(0xAA000000);
+        root.addView(drawer, new FrameLayout.LayoutParams(-1, -1));
+        FrameLayout overlay = drawer; overlay.setOnClickListener(v -> { root.removeView(overlay); drawer = null; });
+        ScrollView scroll = new ScrollView(this); scroll.setBackgroundColor(BG); scroll.setOnClickListener(v -> { });
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams((int)(getResources().getDisplayMetrics().widthPixels * .84), -1, Gravity.START);
+        overlay.addView(scroll, lp);
+        LinearLayout menu = column(); menu.setPadding(dp(16), dp(18), dp(16), dp(20)); scroll.addView(menu);
+        LinearLayout identity = row(); identity.setPadding(0, 0, 0, dp(12));
+        TextView avatar = text(initials(session.optString("display_name", "Водитель")), 24, TEXT, true); avatar.setGravity(Gravity.CENTER); avatar.setBackground(background(SURFACE, 35, 0)); identity.addView(avatar, new LinearLayout.LayoutParams(dp(56), dp(56)));
+        LinearLayout details = column(); details.setPadding(dp(14), 0, 0, 0);
+        details.addView(text(session.optString("display_name", "Водитель " + preferences.getString("driver", "23357")), 23, TEXT, false));
+        details.addView(text("★★★★★ " + number(session.optDouble("rating", 5), 1) + " (" + session.optInt("rating_count", 84) + ")", 15, Color.rgb(246,220,74), false));
+        identity.addView(details, new LinearLayout.LayoutParams(0, -2, 1)); menu.addView(identity);
+        menu.addView(chip(session.optString("role", "Водитель / курьер"), CYAN, CARD)); space(menu, 18);
+        String[] titles = {"Заказы", "Мой кабинет", "Межгород", "Разрешение на такси", "Безопасность", "Настройки", "Помощь", "Служба поддержки", "Онлайн-регистрация"};
+        String[] icons = {"car", "person", "globe", "document", "shield", "settings", "info", "chat", "edit"};
+        for (int i = 0; i < titles.length; i++) {
+            LinearLayout item = row(); item.setMinimumHeight(dp(55)); item.setPadding(dp(2), 0, dp(2), 0);
+            item.addView(new Icon(icons[i], MUTED), new LinearLayout.LayoutParams(dp(25), dp(25)));
+            TextView label = text(titles[i], 19, MUTED, false); label.setPadding(dp(18), 0, 0, 0); item.addView(label);
+            item.setContentDescription(titles[i] + ", демонстрационная кнопка"); item.setOnClickListener(v -> toast("Демонстрационная кнопка")); menu.addView(item);
+        }
+        space(menu, 14); menu.addView(button("Стать пассажиром", LIME, CARD, v -> toast("Демонстрационная кнопка. Приложение остаётся для водителя.")));
+        paragraph(menu, "Демо-профиль водителя\nКнопки этого меню — образец интерфейса.", MUTED);
+        LinearLayout social = row(); social.setGravity(Gravity.CENTER); social.addView(button("VK", SURFACE, CYAN, v -> toast("Демонстрационная кнопка"))); social.addView(button("Telegram", SURFACE, CYAN, v -> toast("Демонстрационная кнопка"))); menu.addView(social);
+    }
+
+    private final Runnable voiceRetry = () -> ensureVoiceStarted(false);
+    private final Runnable voiceAckReset = () -> { voiceAcknowledgedUntil = 0; updateVoiceViews(); };
+
+    private void updateVoiceViews() {
+        String message = !connected ? "Голосовой помощник: подключитесь к серверу"
+                : !voiceEnabled ? "Микрофон выключен • нажмите «Эй, драйви»" : voiceState;
+        boolean active = visible && connected && voiceEnabled && listeningForQuestion && !voiceBusy;
+        boolean acknowledged = visible && connected && !active && SystemClock.uptimeMillis() < voiceAcknowledgedUntil;
+        if (mainVoiceIndicator != null) mainVoiceIndicator.update(active, acknowledged, message);
+        if (sheetVoiceIndicator != null) sheetVoiceIndicator.update(active, acknowledged, message);
+        if (voicePanelStatus != null) voicePanelStatus.setText(message);
+        if (voiceTranscript != null) voiceTranscript.setText(heardText.isEmpty() ? "Здесь появится распознанный вопрос" : "Вы сказали: «" + heardText + "»");
+        if (voiceToggle != null) {
+            voiceToggle.setText(voiceEnabled ? "Выключить микрофон" : "Включить голосовое управление");
+            voiceToggle.setContentDescription(voiceToggle.getText());
+        }
+    }
+
+    private void ensureVoiceStarted(boolean allowInitialPermission) {
+        if (!visible || !connected || api == null || !voiceEnabled || voiceBusy || audioPending || player != null || orderDialog != null) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            voiceState = "Для «Эй, драйви» нужен доступ к микрофону";
+            updateVoiceViews();
+            if (allowInitialPermission && !permissionPrompted && !preferences.getBoolean("microphone_requested", false)) requestMicrophone();
+            return;
+        }
+        voice.start(api);
+    }
+
+    private void requestMicrophone() {
+        permissionPrompted = true;
+        preferences.edit().putBoolean("microphone_requested", true).apply();
+        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MICROPHONE_PERMISSION);
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code != MICROPHONE_PERMISSION) return;
+        boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+        voiceEnabled = granted;
+        preferences.edit().putBoolean("voice_enabled", granted).apply();
+        if (granted) { voiceFailures = 0; ensureVoiceStarted(false); }
+        else { voice.stop(); voiceState = "Доступ к микрофону не разрешён. Быстрые действия доступны."; toast(voiceState); }
+        updateVoiceViews();
+    }
+
+    private void enableVoice() {
+        if (!requireConnection()) return;
+        voiceEnabled = true; voiceFailures = 0;
+        preferences.edit().putBoolean("voice_enabled", true).apply();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            ensureVoiceStarted(false);
+        } else if (preferences.getBoolean("microphone_requested", false)
+                && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+            voiceState = "Разрешите микрофон в настройках Android";
+            new AlertDialog.Builder(this).setTitle("Доступ к микрофону")
+                    .setMessage("Чтобы слышать «Эй, драйви», включите разрешение «Микрофон» для приложения. Пока доступны быстрые действия.")
+                    .setPositiveButton("Открыть настройки", (dialog, which) -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))))
+                    .setNegativeButton("Позже", null).show();
+        } else requestMicrophone();
+        updateVoiceViews();
+    }
+
+    private void holdVoice(String message) {
+        handler.removeCallbacks(voiceRetry);
+        voice.stop(); listeningForQuestion = false; voiceBusy = true; voiceState = message; updateVoiceViews();
+    }
+
+    private void resumeVoice() {
+        if (orderDialog != null && orderDialog.isShowing()) return;
+        voiceBusy = false;
+        listeningForQuestion = false;
+        handler.removeCallbacks(voiceAckReset); voiceAcknowledgedUntil = 0;
+        if (!visible || !voiceEnabled) return;
+        voiceState = "Возвращаемся к «Эй, драйви»…"; updateVoiceViews();
+        handler.removeCallbacks(voiceRetry); handler.postDelayed(voiceRetry, 650);
+    }
+
+    /** Only an accepted trip or a deliberately selected order is context for a spoken question. */
+    private JSONObject voiceOrderContext() {
+        for (int i = 0; i < orders.length(); i++) {
+            JSONObject item = orders.optJSONObject(i);
+            if (item != null && "accepted".equals(item.optString("status"))) return item;
+        }
+        return selectedOrder.isEmpty() ? null : findOrder(selectedOrder);
+    }
+
+    private void showAssistant(JSONObject selected) {
+        LinearLayout panel = column(); panel.setPadding(dp(22), dp(18), dp(22), dp(24));
+        sheetHeading(panel, "Эй, драйви", "Скажите ключевую фразу, затем задайте вопрос. Например: «Эй, драйви, где выгодный район поблизости?»");
+        if (selected != null) selectedOrder = selected.optString("order_id");
+        voicePanelStatus = text("", 19, CYAN, true); voicePanelStatus.setId(R.id.voice_panel_status);
+        voicePanelStatus.setPadding(0, dp(12), 0, dp(12)); panel.addView(voicePanelStatus);
+        voiceTranscript = text("", 15, TEXT, false); voiceTranscript.setId(R.id.voice_transcript);
+        voiceTranscript.setPadding(0, dp(4), 0, dp(12)); panel.addView(voiceTranscript);
+        paragraph(panel, "Микрофон работает только пока приложение открыто. Звук передаётся вашему компьютеру. Во время голосового ответа прослушивание приостанавливается.", MUTED);
+        voiceToggle = button("", SURFACE, TEXT, v -> {
+            if (voiceEnabled) {
+                voiceEnabled = false; preferences.edit().putBoolean("voice_enabled", false).apply();
+                handler.removeCallbacks(voiceRetry); voice.stop(); updateVoiceViews();
+            } else enableVoice();
+        }); voiceToggle.setId(R.id.voice_toggle); panel.addView(voiceToggle);
+        TextView retry = button("Повторить подключение микрофона", CARD, CYAN, v -> {
+            voice.stop(); stopSpeechPlayback(); voiceBusy = false; enableVoice();
+        }); retry.setId(R.id.voice_retry); panel.addView(retry);
+        paragraph(panel, "Или выберите действие", MUTED);
+        String[] labels = {"Где ждать поблизости", "Когда выйти и закончить", "Выгодные заказы", "Какую ставку предложить", "Куда после высадки", "Пора ли сделать перерыв", "Итог дня"};
+        String[] actions = {"waiting_zone", "shift_plan", "orders", "bid", "after_dropoff", "break", "daily_report"};
+        for (int i = 0; i < labels.length; i++) {
+            final int index = i;
+            panel.addView(button(labels[i], SURFACE, TEXT, v -> {
+                JSONObject order = selected != null ? selected : selectedOrFirst();
+                if (actions[index].equals("after_dropoff")) askAfterDropoff(order);
+                else if (actions[index].equals("bid") && order == null) toast("Для ставки нужен доступный заказ");
+                else if (actions[index].equals("bid") && selected == null) chooseBidOrder();
+                else ask(actions[index], labels[index], order);
+            }));
+        }
+        openSheet(panel); voiceBusy = false; updateVoiceViews(); ensureVoiceStarted(false);
+    }
+    private JSONObject selectedOrFirst() {
+        JSONObject fallback = null;
+        for (int i = 0; i < orders.length(); i++) { JSONObject item = orders.optJSONObject(i); if (item == null) continue; if (fallback == null) fallback = item;
+            if (item.optString("order_id").equals(selectedOrder) || item.optString("status").equals("accepted")) return item; }
+        return fallback;
+    }
+    private void chooseBidOrder() {
+        holdVoice("Выберите заказ для ставки");
+        JSONArray available = new JSONArray();
+        for (int i = 0; i < orders.length(); i++) { JSONObject item = orders.optJSONObject(i); if (item != null && "open".equals(item.optString("status", "open"))) available.put(item); }
+        if (available.length() == 0) { toast("Нет доступного заказа для ставки"); resumeVoice(); return; }
+        String[] labels = new String[available.length()];
+        for (int i = 0; i < labels.length; i++) { JSONObject item = available.optJSONObject(i); labels[i] = money(item.optDouble("offered_price")) + " • " + item.optString("from_label"); }
+        new AlertDialog.Builder(this).setTitle("Для какого заказа?").setItems(labels, (dialog, which) -> ask("bid", "Какую цену предложить?", available.optJSONObject(which)))
+                .setNegativeButton("Отмена", (dialog, which) -> resumeVoice()).setOnCancelListener(dialog -> resumeVoice()).show();
+    }
+    private void chooseDropoff() {
+        holdVoice("Уточните место высадки");
+        JSONObject context = voiceOrderContext();
+        if (context != null && "accepted".equals(context.optString("status"))) { askAfterDropoff(context); return; }
+        String[] labels = new String[orders.length() + 1];
+        labels[0] = "Уже высадил в текущем районе " + session.optString("zone", "1");
+        for (int i = 0; i < orders.length(); i++) {
+            JSONObject item = orders.optJSONObject(i);
+            labels[i + 1] = item == null ? "Заказ" : "После поездки до «" + item.optString("to_label") + "»";
+        }
+        new AlertDialog.Builder(this).setTitle("Где планируется высадка?")
+                .setItems(labels, (dialog, which) -> {
+                    if (which == 0) requestAdvice(obj("action", "after_dropoff", "text", "Куда поехать после высадки?",
+                            "dropoff_zone", session.optString("zone", "1"), "dropoff_ts", session.optString("simulated_at"), "max_travel_minutes", 15));
+                    else askAfterDropoff(orders.optJSONObject(which - 1));
+                }).setNegativeButton("Отмена", (dialog, which) -> resumeVoice()).setOnCancelListener(dialog -> resumeVoice()).show();
+    }
+    private void ask(String action, String text, JSONObject order) {
+        if (!requireConnection()) return;
+        JSONObject body = obj("action", action, "text", text);
+        if (order != null) { put(body, "order_id", order.optString("order_id")); selectedOrder = order.optString("order_id"); }
+        if (action.equals("auto") && order != null && "accepted".equals(order.optString("status"))) {
+            JSONObject destination = dropoffRequest(order);
+            put(body, "dropoff_zone", destination.optString("dropoff_zone"));
+            put(body, "dropoff_ts", destination.optString("dropoff_ts"));
+        }
+        if (action.equals("waiting_zone")) put(body, "max_travel_minutes", 15);
+        requestAdvice(body);
+    }
+    private void askAfterDropoff(JSONObject order) {
+        requestAdvice(dropoffRequest(order));
+    }
+    private JSONObject dropoffRequest(JSONObject order) {
+        String zone = order != null ? order.optString("to_zone", session.optString("zone", "1")) : session.optString("last_dropoff_zone", session.optString("zone", "1"));
+        if (zone.equals("null") || zone.isEmpty()) zone = session.optString("zone", "1");
+        String at = session.optString("simulated_at");
+        try { LocalDateTime parsed = LocalDateTime.parse(at.substring(0,19).replace(' ', 'T'));
+            double pickup = order == null ? 0 : order.optDouble("pickup_minutes", order.optDouble("pickup_km", 0) / 25.0 * 60.0);
+            long minutes = order == null ? 0 : (long)Math.ceil(order.optDouble("trip_minutes", 15) + pickup);
+            at = parsed.plusMinutes(minutes).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")); }
+        catch (Exception ignored) { }
+        String exact = order == null ? "" : order.optString("estimated_dropoff_ts", "");
+        if (!exact.isEmpty() && !exact.equals("null")) at = exact;
+        return obj("action", "after_dropoff", "text", "Куда поехать после высадки?", "dropoff_zone", zone, "dropoff_ts", at, "max_travel_minutes", 15);
+    }
+    private void requestAdvice(JSONObject body) {
+        if (!requireConnection()) return;
+        holdVoice("Рассчитываем рекомендацию • микрофон на паузе");
+        LinearLayout loading = column(); loading.setPadding(dp(24), dp(30), dp(24), dp(30));
+        sheetHeading(loading, "Рассчитываем рекомендацию", "Учитываем спрос, район и ваши условия"); openSheet(loading);
+        Dialog pending = currentSheet; ApiClient client = api;
+        work(() -> client.post("/me/assistant", body), result -> { if (pending.isShowing()) showResult(result, body); }, error -> {
+            if (!pending.isShowing()) return;
+            LinearLayout failed = column(); failed.setPadding(dp(24), dp(24), dp(24), dp(24));
+            sheetHeading(failed, "Не удалось получить ответ", readable(error));
+            failed.addView(button("Повторить", CYAN, CARD, v -> requestAdvice(body))); failed.addView(button("Другой вопрос", SURFACE, TEXT, v -> showAssistant(null))); openSheet(failed); resumeVoice();
+        });
+    }
+
+    private void showResult(JSONObject result, JSONObject request) {
+        holdVoice("Готовим голосовой ответ • микрофон на паузе");
+        LinearLayout panel = column(); panel.setId(R.id.assistant_result); panel.setPadding(dp(22), dp(20), dp(22), dp(24));
+        String action = result.optString("action", request.optString("action"));
+        String title = action.equals("clarify") ? "Уточните запрос" : action.equals("shift_plan") ? "План смены" : action.equals("break") ? "Ритм работы" : action.equals("daily_report") ? "Итог дня" : action.equals("orders") ? "Выгодные заказы" : result.has("recommended_price") ? "Рекомендуемая ставка" : action.equals("after_dropoff") ? "После высадки" : "Где ждать заказ";
+        sheetHeading(panel, title, result.optString("speech_text", "Рекомендация рассчитана"));
+        if ("auto".equals(request.optString("action"))) paragraph(panel, "Ваш вопрос: «" + request.optString("text") + "»", MUTED);
+        if (action.equals("clarify")) {
+            JSONObject routing = result.optJSONObject("routing");
+            JSONArray candidates = routing == null ? null : routing.optJSONArray("candidates");
+            if (candidates != null) for (int i = 0; i < Math.min(3, candidates.length()); i++) {
+                JSONObject candidate = candidates.optJSONObject(i); if (candidate == null) continue;
+                String proposed = candidate.optString("action"), label = candidate.optString("label", "Выбрать действие");
+                panel.addView(button(label, SURFACE, CYAN, v -> {
+                    stopSpeechPlayback();
+                    if (proposed.equals("bid")) { holdVoice("Выберите заказ для ставки"); chooseBidOrder(); }
+                    else if (proposed.equals("after_dropoff")) { closeSheet(); chooseDropoff(); }
+                    else ask(proposed, label, voiceOrderContext());
+                }));
+            }
+            panel.addView(button("Все действия помощника", SURFACE, TEXT, v -> showAssistant(null)));
+            paragraph(panel, "Можно задать новый вопрос после слов «Эй, драйви».", MUTED);
+        } else if (result.has("recommended_zone")) {
+            JSONArray options = result.optJSONArray("alternatives");
+            if (options != null) for (int i = 0; i < Math.min(4, options.length()); i++) {
+                JSONObject option = options.optJSONObject(i); if (option == null) continue;
+                LinearLayout card = card(panel); LinearLayout top = row();
+                top.addView(text("Район " + option.optString("zone"), 20, i == 0 ? CYAN : TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+                top.addView(text("≈ " + money(option.optDouble("estimated_net_next_hour")), 20, i == 0 ? LIME : TEXT, true)); card.addView(top);
+                paragraph(card, option.optDouble("travel_minutes") == 0 ? "Остаться здесь • за следующий час" : Math.round(option.optDouble("travel_minutes")) + " мин переезда • за следующий час", MUTED);
+            }
+        } else if (action.equals("shift_plan")) {
+            LinearLayout card = card(panel); metric(card, "Начало", compactDate(result.optString("suggested_start"))); metric(card, "Окончание", compactDate(result.optString("suggested_finish")));
+            metric(card, "Начать в районе", result.optString("starting_zone")); metric(card, "Расчётный доход", money(result.optDouble("estimated_net")));
+            JSONArray breaks = result.optJSONArray("breaks"); if (breaks != null) for (int i = 0; i < breaks.length(); i++) { JSONObject pause = breaks.optJSONObject(i); metric(card, "Перерыв", time(pause.optString("start")) + "–" + time(pause.optString("end"))); }
+        } else if (result.has("recommended_price")) {
+            LinearLayout card = card(panel);
+            JSONObject pricedOrder = findOrder(request.optString("order_id"));
+            if (pricedOrder != null) metric(card, "Цена пассажира", money(pricedOrder.optDouble("offered_price")));
+            metric(card, "Ставка AI", optionalMoney(result, "recommended_price"));
+            metric(card, "Экономический минимум", money(result.optDouble("minimum_economic_price")));
+            JSONObject recommended = result.optJSONObject("recommended");
+            if (recommended != null) { metric(card, "Оценка принятия", Math.round(recommended.optDouble("acceptance_probability") * 100) + "%"); metric(card, "Доход при завершении", money(recommended.optDouble("net_if_completed"))); }
+            JSONObject passenger = result.optJSONObject("passenger_context");
+            if (passenger != null) paragraph(card, passenger.optInt("resolved_bids") >= 8 ? "Учтена накопленная история пассажира" : "Пока используется общая модель пассажиров", MUTED);
+            if (!result.isNull("recommended_price") && result.has("recommended_price")) {
+                JSONObject order = findOrder(request.optString("order_id"));
+                if (order != null) panel.addView(button("Предложить " + money(result.optDouble("recommended_price")), CYAN, CARD, v -> { closeSheet(); confirmAccept(order, result.optDouble("recommended_price")); }));
+            }
+            paragraph(panel, "Вероятность — оценка модели. В демонстрации принятие предложения моделируется.", MUTED);
+        } else if (action.equals("break")) {
+            JSONObject activity = result.optJSONObject("activity"); LinearLayout card = card(panel);
+            if (activity != null) { metric(card, "Активная работа", duration(activity.optDouble("active_minutes"))); metric(card, "Без перерыва", duration(activity.optDouble("continuous_active_minutes"))); }
+            metric(card, "Длительность перерыва", result.optInt("break_minutes", 30) + " мин");
+            if (!"on_trip".equals(session.optString("status"))) panel.addView(button("Начать перерыв", SURFACE, CYAN, v -> { closeSheet(); mutate("/demo/state", obj("status", "break"), value -> refresh()); }));
+        } else if (action.equals("daily_report")) {
+            LinearLayout card = card(panel); metric(card, "Поездок", result.optString("completed_rides")); metric(card, "Выручка", money(result.optDouble("gross_revenue")));
+            metric(card, "После заданных расходов", optionalMoney(result, "estimated_net_after_configured_costs"));
+            metric(card, "Расчётная возможность", optionalMoney(result, "modeled_extra_opportunity_vs_staying"));
+            paragraph(panel, "Расчётная возможность сравнивает сценарии ожидания и переезда. Реальная прибавка заработка без контрольного сравнения неизвестна.", MUTED);
+        } else if (action.equals("orders")) {
+            JSONArray offers = result.optJSONArray("orders");
+            if (offers != null) for (int i = 0; i < Math.min(5, offers.length()); i++) {
+                JSONObject offer = offers.optJSONObject(i); if (offer == null) continue;
+                JSONObject matchingOrder = findOrder(offer.optString("order_id"));
+                JSONObject order = offer.has("ai_recommended_price") ? offer : matchingOrder != null ? matchingOrder : offer;
+                LinearLayout card = card(panel); card.setContentDescription("Выгодный заказ " + offer.optString("order_id"));
+                route(card, "А", order.optString("from_label", "Район " + offer.optString("from_zone")), CYAN);
+                route(card, "Б", order.optString("to_label", "Район " + offer.optString("to_zone")), LIME);
+                metric(card, "Цена пассажира", money(offer.optDouble("offered_price")));
+                priceComparison(card, order);
+                metric(card, "После расходов", money(offer.optDouble("estimated_net"))); metric(card, "На занятый час", money(offer.optDouble("estimated_net_per_busy_hour")));
+                card.addView(text(offer.optBoolean("profitable") ? "Выгодный по вашим условиям" : "Ниже заданного порога", 13, offer.optBoolean("profitable") ? LIME : MUTED, false));
+                orderActions(card, order);
+            }
+        }
+        if (!action.equals("clarify")) paragraph(panel, "Расчёт по заданным расходам. Доход не гарантирован.", MUTED);
+        TextView audio = button("▶  Прослушать ответ", SURFACE, CYAN, null);
+        audio.setId(R.id.audio_play);
+        JSONObject speech = obj("text", result.optString("speech_text", "Рекомендация рассчитана"));
+        audio.setOnClickListener(v -> playAudio(speech, audio)); panel.addView(audio);
+        if (result.has("recommendation_id")) panel.addView(button("Учесть рекомендацию", CYAN, CARD, v -> {
+            mutate("/me/recommendations/" + result.optString("recommendation_id") + "/feedback", obj("decision", "accepted"), value -> { v.setEnabled(false); ((TextView)v).setText("Рекомендация отмечена"); });
+        }));
+        TextView details = text("", 12, MUTED, false); details.setVisibility(View.GONE); details.setPadding(0, dp(10), 0, dp(10));
+        StringBuilder all = new StringBuilder();
+        for (String key : new String[]{"warnings", "assumptions", "limitations"}) { JSONArray values = result.optJSONArray(key); if (values != null) for (int i = 0; i < values.length(); i++) all.append("• ").append(values.optString(i)).append("\n\n"); }
+        String warning = session.optString("model_warning"); if (!warning.isEmpty() && !warning.equals("null")) all.append(warning);
+        if (all.length() == 0) all.append("Прогноз основан на исторических данных и текущем состоянии. Указанные расходы пока условные.");
+        details.setText(all.toString()); panel.addView(button("Как рассчитано и ограничения", CARD, MUTED, v -> details.setVisibility(details.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE))); panel.addView(details);
+        panel.addView(button("Готово", SURFACE, TEXT, v -> closeSheet())); openSheet(panel); playAudio(speech, audio);
+    }
+
+    private JSONObject findOrder(String id) { for (int i = 0; i < orders.length(); i++) { JSONObject item = orders.optJSONObject(i); if (item != null && item.optString("order_id").equals(id)) return item; } return null; }
+    private void playAudio(JSONObject request, TextView button) {
+        if (player != null || audioPending) { stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Прослушать ответ"); resumeVoice(); return; }
+        holdVoice("Голосовой ответ • микрофон на паузе");
+        audioPending = true;
+        final int attempt = ++audioGeneration;
+        button.setEnabled(false); button.setText("Готовим голосовой ответ…"); ApiClient client = api; Dialog sheet = currentSheet;
+        work(() -> client.audio(request), wav -> {
+            if (attempt != audioGeneration || sheet != currentSheet || !sheet.isShowing()) return;
+            try {
+                releaseAudio(); File file = File.createTempFile("assistant-", ".wav", getCacheDir()); audioFile = file;
+                try (FileOutputStream stream = new FileOutputStream(file)) { stream.write(wav); }
+                player = new MediaPlayer(); player.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+                player.setDataSource(file.getAbsolutePath());
+                player.setOnPreparedListener(media -> { if (player == media && attempt == audioGeneration) { audioPending = false; media.start(); button.setEnabled(true); button.setText("■  Остановить"); } });
+                player.setOnCompletionListener(media -> { if (player != media) return; stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Прослушать ответ"); resumeVoice(); });
+                player.setOnErrorListener((media, what, extra) -> { if (player != media) return true; stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Повторить озвучивание"); toast("Не удалось воспроизвести звук"); resumeVoice(); return true; });
+                player.prepareAsync();
+            } catch (Exception error) { stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Повторить озвучивание"); toast(readable(error)); resumeVoice(); }
+        }, error -> {
+            if (attempt != audioGeneration || sheet != currentSheet || !sheet.isShowing()) return;
+            stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Повторить озвучивание");
+            toast("Озвучивание недоступно: " + readable(error)); resumeVoice();
+        });
+    }
+    private void releaseAudio() { if (player != null) { player.release(); player = null; } if (audioFile != null) { audioFile.delete(); audioFile = null; } }
+    private void stopSpeechPlayback() { audioGeneration++; audioPending = false; releaseAudio(); }
+    private void closeSheet() { dismissSheet(); resumeVoice(); }
+    private void dismissSheet() {
+        Dialog previous = currentSheet; currentSheet = null;
+        if (sheetVoiceIndicator != null) { sheetVoiceIndicator.stopPulse(); sheetVoiceIndicator = null; }
+        if (previous != null) previous.dismiss();
+        stopSpeechPlayback();
+    }
+    private void openSheet(LinearLayout panel) {
+        dismissSheet(); Dialog dialog = new Dialog(this); dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout wrapper = column(); wrapper.setBackground(background(BG, 22, 0)); wrapper.setPadding(dp(8), dp(8), dp(8), 0);
+        sheetVoiceIndicator = new VoiceIndicator(true);
+        wrapper.addView(sheetVoiceIndicator, new LinearLayout.LayoutParams(-1, -2));
+        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(false); scroll.addView(panel);
+        wrapper.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1)); dialog.setContentView(wrapper);
+        Window window = dialog.getWindow(); if (window != null) { window.setBackgroundDrawableResource(android.R.color.transparent); window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND); window.setDimAmount(.55f); window.setGravity(Gravity.BOTTOM); window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE); }
+        currentSheet = dialog; dialog.setOnDismissListener(d -> {
+            if (currentSheet != dialog) return;
+            currentSheet = null;
+            if (sheetVoiceIndicator != null) { sheetVoiceIndicator.stopPulse(); sheetVoiceIndicator = null; }
+            stopSpeechPlayback(); resumeVoice();
+        }); dialog.show();
+        if (window != null) { int height = Math.min(dp(720), (int)(getResources().getDisplayMetrics().heightPixels * .88)); window.setLayout(-1, height); }
+        updateVoiceViews();
+    }
+    private void sheetHeading(LinearLayout parent, String title, String subtitle) {
+        View handle = new View(this); handle.setBackground(background(MUTED, 2, 0)); LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(dp(38), dp(4)); hp.gravity = Gravity.CENTER_HORIZONTAL; hp.bottomMargin = dp(20); parent.addView(handle, hp);
+        parent.addView(text(title, 25, TEXT, true)); paragraph(parent, subtitle, TEXT);
+    }
+
+    private boolean requireConnection() { if (connected && api != null) return true; showConnection(true); return false; }
+    private String readable(Exception error) {
+        if (error instanceof ApiClient.ApiException) return error.getMessage();
+        if (error instanceof java.net.SocketTimeoutException) return "Сервер отвечает слишком долго. Проверьте соединение и повторите запрос.";
+        if (error instanceof java.net.ConnectException || error instanceof java.net.UnknownHostException || error instanceof java.net.NoRouteToHostException) return "Не удалось связаться с компьютером. Проверьте IP, общую Wi-Fi сеть и запущенный демосервер.";
+        return error.getMessage() == null ? "Ошибка соединения с сервером" : error.getMessage();
+    }
+    private void showError(String message) { new AlertDialog.Builder(this).setTitle("Не удалось выполнить действие").setMessage(message).setPositiveButton("Понятно", null).show(); }
+    private void toast(String message) { Toast.makeText(this, message, Toast.LENGTH_SHORT).show(); }
+    private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+    private LinearLayout column() { LinearLayout view = new LinearLayout(this); view.setOrientation(LinearLayout.VERTICAL); return view; }
+    private LinearLayout row() { LinearLayout view = new LinearLayout(this); view.setOrientation(LinearLayout.HORIZONTAL); view.setGravity(Gravity.CENTER_VERTICAL); return view; }
+    private TextView text(String value, int size, int color, boolean bold) { TextView view = new TextView(this); view.setText(value); view.setTextSize(size); view.setTextColor(color); view.setIncludeFontPadding(false); if (bold) view.setTypeface(Typeface.DEFAULT, Typeface.BOLD); return view; }
+    private GradientDrawable background(int color, int radius, int stroke) { GradientDrawable shape = new GradientDrawable(); shape.setColor(color); shape.setCornerRadius(dp(radius)); if (stroke != 0) shape.setStroke(dp(1), stroke); return shape; }
+    private TextView button(String label, int background, int foreground, View.OnClickListener listener) { TextView button = text(label, 14, foreground, true); button.setGravity(Gravity.CENTER); button.setPadding(dp(12), dp(13), dp(12), dp(13)); button.setMinHeight(dp(48)); button.setBackground(background(background, 12, 0)); button.setClickable(true); button.setFocusable(true); button.setContentDescription(label); if (listener != null) button.setOnClickListener(listener); LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.setMargins(0, dp(6), 0, dp(2)); button.setLayoutParams(lp); return button; }
+    private TextView chip(String label, int color, int foreground) { TextView chip = text(label, 11, foreground, true); chip.setPadding(dp(7), dp(4), dp(7), dp(4)); chip.setBackground(background(color, 3, 0)); return chip; }
+    private EditText input(String hint, String value) { EditText field = new EditText(this); field.setTextColor(TEXT); field.setHintTextColor(MUTED); field.setTextSize(16); field.setSingleLine(true); field.setHint(hint); field.setContentDescription(hint); field.setText(value); field.setPadding(dp(12), dp(12), dp(12), dp(12)); field.setBackground(background(CARD, 10, SURFACE)); LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.setMargins(0, dp(8), 0, dp(4)); field.setLayoutParams(lp); return field; }
+    private LinearLayout card(LinearLayout parent) { LinearLayout card = column(); card.setPadding(dp(14), dp(14), dp(14), dp(12)); card.setBackground(background(CARD, 12, 0)); LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.setMargins(0, 0, 0, dp(10)); parent.addView(card, lp); return card; }
+    private void paragraph(LinearLayout parent, String value, int color) { TextView view = text(value, 14, color, false); view.setLineSpacing(dp(3), 1); view.setPadding(0, dp(10), 0, dp(12)); parent.addView(view); }
+    private void space(LinearLayout parent, int height) { parent.addView(new View(this), new LinearLayout.LayoutParams(1, dp(height))); }
+    private void addEqual(LinearLayout row, View child) { LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1); lp.setMargins(dp(3), dp(8), dp(3), 0); row.addView(child, lp); }
+    private void route(LinearLayout parent, String letter, String address, int color) { LinearLayout row = row(); row.setPadding(0, dp(3), 0, dp(3)); TextView marker = text(letter, 13, CARD, true); marker.setGravity(Gravity.CENTER); marker.setBackground(background(color, 12, 0)); row.addView(marker, new LinearLayout.LayoutParams(dp(21), dp(21))); TextView label = text(address, 16, TEXT, false); label.setPadding(dp(8), 0, 0, 0); label.setMaxLines(2); row.addView(label, new LinearLayout.LayoutParams(0, -2, 1)); parent.addView(row); }
+    private void metric(LinearLayout parent, String label, String value) { LinearLayout row = row(); row.setPadding(0, dp(8), 0, dp(8)); row.addView(text(label, 13, MUTED, false), new LinearLayout.LayoutParams(0, -2, 1)); TextView right = text(value, 15, TEXT, true); right.setGravity(Gravity.END); row.addView(right, new LinearLayout.LayoutParams(0, -2, 1)); parent.addView(row); }
+    private View iconButton(String symbol, String description, int id, View.OnClickListener listener) { FrameLayout button = new FrameLayout(this); button.setId(id); button.setContentDescription(description); button.setFocusable(true); Icon icon = new Icon(symbol, TEXT); button.addView(icon, new FrameLayout.LayoutParams(dp(27), dp(27), Gravity.CENTER)); button.setOnClickListener(listener); return button; }
+    private static JSONObject obj(Object... values) { JSONObject object = new JSONObject(); for (int i = 0; i < values.length; i += 2) put(object, (String)values[i], values[i + 1]); return object; }
+    private static void put(JSONObject object, String key, Object value) { try { object.put(key, value); } catch (Exception error) { throw new IllegalArgumentException(error); } }
+    private static String money(double value) {
+        if (Double.isNaN(value) || Double.isInfinite(value)) return "—";
+        BigDecimal rounded = BigDecimal.valueOf(value).setScale(2, RoundingMode.HALF_UP);
+        return String.format(RU, rounded.stripTrailingZeros().scale() <= 0 ? "%,.0f ₽" : "%,.2f ₽", rounded);
+    }
+    private static String optionalMoney(JSONObject object, String key) { return !object.has(key) || object.isNull(key) ? "Нет оценки" : money(object.optDouble(key)); }
+    private static String number(double value, int decimals) { if (Double.isNaN(value)) return "—"; return String.format(RU, "%." + decimals + "f", value); }
+    private static String duration(double minutes) { return ((int)minutes / 60) + " ч " + ((int)minutes % 60) + " мин"; }
+    private static String time(String value) { return value.length() >= 16 ? value.substring(11,16) : value; }
+    private static String compactDate(String value) { if (value.length() < 16) return value; return value.substring(8,10) + "." + value.substring(5,7) + "  " + value.substring(11,16); }
+    private static String dayLabel(String value) { try { return java.time.LocalDate.parse(value.substring(0,10)).format(DateTimeFormatter.ofPattern("d MMM", RU)); } catch (Exception error) { return "Сегодня"; } }
+    private static String initials(String value) { String[] names = value.trim().split("\\s+"); if (names.length == 0 || names[0].isEmpty()) return "В"; String first = names[0].substring(0,1); return (first + (names.length > 1 ? names[1].substring(0,1) : "")).toUpperCase(RU); }
+
+    /** Wake feedback stays visible even when a result sheet is scrolled or another tab is open. */
+    private final class VoiceIndicator extends LinearLayout {
+        final Icon microphone;
+        final TextView heading, status;
+        boolean pulsing;
+        VoiceIndicator(boolean inSheet) {
+            super(MainActivity.this); setOrientation(HORIZONTAL); setGravity(Gravity.CENTER_VERTICAL);
+            setPadding(dp(12), dp(10), dp(12), dp(10));
+            setId(inSheet ? R.id.voice_sheet_indicator : R.id.voice_activation_indicator);
+            microphone = new Icon("microphone", CYAN);
+            addView(microphone, new LinearLayout.LayoutParams(dp(32), dp(32)));
+            LinearLayout labels = column(); labels.setPadding(dp(12), 0, 0, 0);
+            heading = text("Эй, драйви", 14, CYAN, true); labels.addView(heading);
+            status = text("", 12, MUTED, false); status.setPadding(0, dp(4), 0, 0); status.setMaxLines(2); labels.addView(status);
+            addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+            setFocusable(true); setContentDescription("Голосовой помощник");
+        }
+        void update(boolean active, boolean acknowledged, String message) {
+            boolean highlighted = active || acknowledged;
+            setBackground(background(active ? LIME : acknowledged ? CYAN : CARD, 14, active ? LIME : 0));
+            heading.setText(active ? "СЛУШАЮ ВАС" : acknowledged ? "ЗАПРОС ПРИНЯТ" : "Эй, драйви"); heading.setTextSize(highlighted ? 20 : 14);
+            heading.setTextColor(highlighted ? CARD : CYAN);
+            status.setText(active ? "Говорите вопрос сейчас" : acknowledged ? "Обрабатываю запрос • микрофон на паузе" : message);
+            status.setTextColor(highlighted ? CARD : MUTED);
+            microphone.setColor(highlighted ? CARD : CYAN);
+            LinearLayout.LayoutParams size = (LinearLayout.LayoutParams)microphone.getLayoutParams();
+            int side = dp(active ? 48 : 32);
+            if (size.width != side) { size.width = side; size.height = side; microphone.setLayoutParams(size); }
+            setContentDescription(active ? "Драйви активирован. Слушаю ваш вопрос" : acknowledged ? "Запрос принят. Микрофон на паузе" : message);
+            if (active && !pulsing) {
+                AlphaAnimation pulse = new AlphaAnimation(.35f, 1f); pulse.setDuration(650);
+                pulse.setRepeatMode(Animation.REVERSE); pulse.setRepeatCount(Animation.INFINITE);
+                microphone.startAnimation(pulse); pulsing = true;
+            } else if (!active) stopPulse();
+        }
+        void stopPulse() { microphone.clearAnimation(); microphone.setAlpha(1f); pulsing = false; }
+    }
+
+    /** Small vector icons drawn with platform Canvas; no font/icon or image dependency. */
+    private final class Icon extends View {
+        private final String kind; private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Icon(String kind, int color) { super(MainActivity.this); this.kind = kind; p.setColor(color); p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(1.8f); p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND); setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO); }
+        void setColor(int color) { if (p.getColor() != color) { p.setColor(color); invalidate(); } }
+        @Override protected void onDraw(Canvas c) { super.onDraw(c); c.save(); c.scale(getWidth()/28f, getHeight()/28f); c.translate(2,2);
+            if (kind.equals("menu") || kind.equals("orders")) { for (int i=0;i<3;i++) { float y=5+i*7; c.drawLine(kind.equals("orders")?7:2,y,22,y,p); if(kind.equals("orders"))c.drawCircle(2,y,1,p); } }
+            else if (kind.equals("assistant")) { path(c,12,1,15,8,22,11,15,14,12,21,9,14,2,11,9,8,12,1); c.drawLine(21,1,21,5,p);c.drawLine(19,3,23,3,p); }
+            else if (kind.equals("microphone")) { c.drawRoundRect(8,1,16,15,4,4,p); c.drawArc(4,6,20,21,0,180,false,p); c.drawLine(12,21,12,24,p); c.drawLine(8,24,16,24,p); }
+            else if (kind.equals("income") || kind.equals("wallet")) { c.drawRoundRect(2,5,22,20,2,2,p); c.drawLine(4,2,19,2,p); if(kind.equals("wallet")){c.drawRoundRect(15,10,23,16,1,1,p);c.drawCircle(18,13,.5f,p);}else{c.drawCircle(12,12.5f,4,p);c.drawLine(5,9,5,16,p);c.drawLine(19,9,19,16,p);} }
+            else if (kind.equals("star")) { path(c,12,1,15,8,23,9,17,15,18,23,12,19,5,23,7,15,1,9,9,8,12,1); }
+            else if (kind.equals("settings")) { c.drawCircle(12,12,4,p); for(int i=0;i<8;i++){double a=i*Math.PI/4;float x=(float)Math.cos(a),y=(float)Math.sin(a);c.drawLine(12+8*x,12+8*y,12+11*x,12+11*y,p);} c.drawCircle(12,12,8,p); }
+            else if(kind.equals("refresh")){c.drawArc(3,3,21,21,45,290,false,p);path(c,16,2,21,3,22,8);}
+            else if(kind.equals("clock")){c.drawCircle(12,12,10,p);path(c,12,5,12,12,17,15);}
+            else if(kind.equals("person")){c.drawCircle(12,6,4,p);c.drawArc(3,13,21,31,180,180,false,p);}
+            else if(kind.equals("car")){path(c,2,17,2,11,5,5,18,5,22,11,22,17,2,17);c.drawLine(3,11,21,11,p);c.drawCircle(6,18,2,p);c.drawCircle(18,18,2,p);}
+            else if(kind.equals("globe")){c.drawCircle(12,12,10,p);c.drawOval(7,2,17,22,p);c.drawLine(2,12,22,12,p);}
+            else if(kind.equals("shield")){path(c,12,1,21,5,20,15,17,20,12,23,7,20,4,15,3,5,12,1);path(c,7,12,10,15,17,8);}
+            else if(kind.equals("info")){c.drawCircle(12,12,10,p);c.drawCircle(12,7,.5f,p);c.drawLine(12,11,12,17,p);}
+            else if(kind.equals("chat")){path(c,2,3,22,3,22,18,10,18,5,23,5,18,2,18,2,3);for(int i=0;i<3;i++)c.drawCircle(7+i*5,10,.6f,p);}
+            else if(kind.equals("edit")){path(c,3,5,3,22,20,22,20,14);path(c,9,15,10,10,20,1,24,5,14,15,9,15);}
+            else {c.drawRoundRect(5,2,20,23,3,3,p);path(c,9,12,12,15,17,9);}
+            c.restore(); }
+        private void path(Canvas c,float... points){Path path=new Path();path.moveTo(points[0],points[1]);for(int i=2;i<points.length;i+=2)path.lineTo(points[i],points[i+1]);c.drawPath(path,p);}
+    }
+}
