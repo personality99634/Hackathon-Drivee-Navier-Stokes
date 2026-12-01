@@ -79,10 +79,11 @@ public final class SmokeInstrumentation extends Instrumentation {
             assertTrue(findId("drawer") != null, "Passenger placeholder changed navigation");
             pass("passenger_button_is_inert"); back();
 
-            clickId("assistant_button");
+            assertTrue(findId("assistant_button") == null, "Removed floating assistant button is still visible");
+            clickId("voice_activation_indicator");
             assertTrue(findId("assistant_input") == null, "Old text question input is still visible");
             assertTrue(findId("voice_panel_status") != null && findId("voice_toggle") != null, "Voice controls missing");
-            pass("voice_panel_replaces_text_input");
+            pass("voice_panel_opens_from_top_indicator_without_floating_button");
             clickText("Где ждать поблизости", true);
             awaitResult("Где ждать заказ"); assertTrue(findText("Район ", true) != null, "No zone recommendation");
             pass("quick_waiting_zone"); screenshot("assistant_nearby_zone");
@@ -90,7 +91,7 @@ public final class SmokeInstrumentation extends Instrumentation {
             back();
 
             quick("Когда выйти и закончить", "План смены", "shift_plan");
-            clickId("assistant_button"); clickText("Выгодные заказы", true); awaitResult("Выгодные заказы");
+            clickId("voice_activation_indicator"); clickText("Выгодные заказы", true); awaitResult("Выгодные заказы");
             assertOfferActions(); pass("profitable_order_action_layout"); screenshot("profitable_order_actions");
             confirmAIPriceWithoutAccepting(); pass("profitable_order_ai_offer_confirmation");
             clickId("order_actions_accept");
@@ -102,7 +103,7 @@ public final class SmokeInstrumentation extends Instrumentation {
             assertTrue(findId("custom_price_input") != null, "Invalid zero price was accepted");
             screenshot("custom_price_validation"); clickText("Отмена", false); pass("custom_price_entry_rejects_zero");
 
-            back(); clickId("assistant_button"); clickText("Какую ставку предложить", true);
+            back(); clickId("voice_activation_indicator"); clickText("Какую ставку предложить", true);
             await(() -> findText("Для какого заказа?", false) != null, 10000, "Bid order selector missing");
             AccessibilityNodeInfo firstOrder = find(automation.getRootInActiveWindow(), "android:id/text1", null, false);
             assertTrue(firstOrder != null, "No available order for spoken bid function"); click(firstOrder);
@@ -110,7 +111,7 @@ public final class SmokeInstrumentation extends Instrumentation {
             assertTrue(findText("Экономический минимум", false) != null, "Missing economic bid threshold");
             pass("neural_bid_quote"); screenshot("assistant_bid"); back();
 
-            clickId("assistant_button"); clickText("Выгодные заказы", true); awaitResult("Выгодные заказы");
+            clickId("voice_activation_indicator"); clickText("Выгодные заказы", true); awaitResult("Выгодные заказы");
             AccessibilityNodeInfo aiOffer = availableAIProposal();
             String acceptedAIPrice = aiPriceFor(aiOffer);
             click(aiOffer); await(() -> findText("Предложить ставку AI?", false) != null, 10000, "AI offer confirmation missing");
@@ -137,7 +138,7 @@ public final class SmokeInstrumentation extends Instrumentation {
             clickText("Итог дня с помощником", true); awaitResult("Итог дня");
             pass("daily_report"); screenshot("assistant_daily_report"); back();
 
-            clickId("assistant_button"); clickText("Пора ли сделать перерыв", true); awaitResult("Ритм работы");
+            clickId("voice_activation_indicator"); clickText("Пора ли сделать перерыв", true); awaitResult("Ритм работы");
             pass("break_recommendation"); screenshot("assistant_break"); back();
             clickId("priority_tab"); assertTrue(findText("Этот раздел показан", true) != null, "Priority placeholder missing");
             clickId("payment_tab"); assertTrue(findText("Этот раздел показан", true) != null, "Payment placeholder missing");
@@ -161,7 +162,7 @@ public final class SmokeInstrumentation extends Instrumentation {
     }
 
     private void quick(String action, String title, String name) throws Exception {
-        clickId("assistant_button"); clickText(action, true); awaitResult(title); pass(name); screenshot("assistant_" + name); back();
+        clickId("voice_activation_indicator"); clickText(action, true); awaitResult(title); pass(name); screenshot("assistant_" + name); back();
     }
     private void assertOrderFeed(boolean onTrip) throws Exception {
         final Throwable[] failure = new Throwable[1];
@@ -185,10 +186,12 @@ public final class SmokeInstrumentation extends Instrumentation {
                     TextView pickup = (TextView) card.findViewById(resource("order_pickup"));
                     assertTrue(pickup != null, "Pickup distance missing");
                     String distance = pickup.getText().toString();
-                    if (distance.equals("Расстояние до подачи неизвестно")) unknownSeen = true;
+                    if (distance.equals("Расстояние до подачи неизвестно") || distance.equals("— км")) unknownSeen = true;
                     else {
                         assertTrue(!unknownSeen, "Known pickup distance appears after an unknown one");
-                        double current = Double.parseDouble(distance.split(" ")[0].replace(',', '.'));
+                        Matcher km = Pattern.compile("[0-9]+(?:[,.][0-9]+)?").matcher(distance);
+                        assertTrue(km.find(), "Pickup distance is not readable: " + distance);
+                        double current = Double.parseDouble(km.group().replace(',', '.'));
                         assertTrue(Double.isFinite(current) && current >= previous, "Pickup distances not ordered nearest first");
                         previous = current;
                     }

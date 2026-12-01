@@ -95,9 +95,9 @@ def main() -> None:
         "--target-sdk-version",
         "35",
         "--version-code",
-        "11",
+        "12",
         "--version-name",
-        "1.10-demo",
+        "1.11-demo",
         WORK / "compiled.zip",
     )
     sources = sorted((source / "java").rglob("*.java")) + sorted(

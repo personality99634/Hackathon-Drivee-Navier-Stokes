@@ -22,6 +22,9 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
@@ -52,9 +55,12 @@ import java.util.concurrent.Executors;
 
 /** Native driver-facing demonstration. Data and predictions always come from the paired server. */
 public final class MainActivity extends Activity {
-    private static final int BG = Color.rgb(53,58,67), CARD = Color.rgb(37,41,48), SURFACE = Color.rgb(69,76,88);
+    private static final int BG = Color.rgb(56,61,73), CARD = Color.rgb(37,41,48), SURFACE = Color.rgb(69,76,88);
     private static final int TEXT = Color.rgb(246,248,250), MUTED = Color.rgb(174,182,193), CYAN = Color.rgb(40,182,237);
     private static final int LIME = Color.rgb(173,226,94), ROSE = Color.rgb(241,108,133);
+    private static final int ORDER_CARD = Color.rgb(70,80,94), ORDER_DOTS = Color.rgb(104,122,137);
+    private static final int ORDER_FARE = Color.rgb(180,236,89), ORDER_STARS = Color.rgb(255,218,74);
+    private static final int FREE_SWITCH = Color.rgb(156,235,39), BUSY_SWITCH = Color.rgb(241,103,119);
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newFixedThreadPool(3);
     private SharedPreferences preferences;
@@ -67,6 +73,7 @@ public final class MainActivity extends Activity {
     private VoiceIndicator mainVoiceIndicator, sheetVoiceIndicator;
     private JSONObject session = new JSONObject(), income = new JSONObject();
     private JSONArray orders = new JSONArray();
+    private String ordersSimulatedAt = "";
     private Dialog currentSheet, connectionDialog, orderDialog, orderDetailsDialog;
     private String detailOrderId = "", detailRunId = "", orderDialogRunId = "", mapError = "";
     private LinearLayout detailContent, detailActions;
@@ -266,6 +273,7 @@ public final class MainActivity extends Activity {
             refreshing = false; connected = true; errorText = "";
             String previousRun = session.optString("run_id");
             session = result[0]; orders = result[1].optJSONArray("orders"); income = result[2];
+            ordersSimulatedAt = result[1].optString("simulated_at", session.optString("simulated_at"));
             if (!previousRun.equals(session.optString("run_id")) || session.isNull("queued_order_id")) queuedOrder = null;
             if (smartOffer != null && (!smartOffer.optString("run_id").equals(session.optString("run_id"))
                     || !notificationsEnabled())) closeSmartOffer();
@@ -576,22 +584,13 @@ public final class MainActivity extends Activity {
         screen.addView(mainVoiceIndicator, voiceParams); updateVoiceViews();
         bodyFrame = new FrameLayout(this); screen.addView(bodyFrame, new LinearLayout.LayoutParams(-1, 0, 1));
         ScrollView scroll = new ScrollView(this); contentScroll = scroll; scroll.setFillViewport(true); scroll.setClipToPadding(false);
-        content = column(); content.setId(R.id.orders_list); content.setPadding(dp(10), dp(2), dp(10), dp(100));
+        content = column(); content.setId(R.id.orders_list); content.setPadding(dp(10), dp(2), dp(10), dp(16));
         scroll.addView(content); bodyFrame.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         if (!connected) disconnected();
         else if (tab == 0) showOrders();
         else if (tab == 1) showIncome();
         else if (tab == 4) showDistrict();
         else placeholder(tab == 2 ? "Приоритет" : "Оплата", "Этот раздел показан для знакомства с интерфейсом. В демонстрации он не подключён.");
-        if (tab < 2) {
-            LinearLayout assistant = row(); assistant.setGravity(Gravity.CENTER); assistant.setPadding(dp(18), 0, dp(22), 0);
-            assistant.setBackground(background(SURFACE, 32, 0)); assistant.setElevation(dp(6));
-            assistant.setId(R.id.assistant_button); assistant.setContentDescription("Голосовой помощник Эй, драйви");
-            assistant.addView(new Icon("microphone", CYAN), new LinearLayout.LayoutParams(dp(30), dp(30)));
-            TextView label = text("Эй, драйви", 19, TEXT, true); label.setPadding(dp(10), 0, 0, 0); assistant.addView(label);
-            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, dp(56), Gravity.END | Gravity.BOTTOM); params.setMargins(dp(14), 0, dp(14), dp(16));
-            bodyFrame.addView(assistant, params); assistant.setOnClickListener(v -> { if (requireConnection()) showAssistant(null); });
-        }
         bottom = row(); bottom.setBackgroundColor(BG); bottom.setElevation(dp(5));
         screen.addView(bottom, new LinearLayout.LayoutParams(-1, dp(68)));
         nav("orders", "Заказы", 0, R.id.orders_tab); nav("income", "Доходы", 1, R.id.income_tab);
@@ -661,44 +660,112 @@ public final class MainActivity extends Activity {
         TextView note = text("Выгода рассчитана по заданным расходам", 11, MUTED, false); note.setGravity(Gravity.CENTER); content.addView(note);
     }
     private void orderCard(LinearLayout parent, JSONObject order) {
-        LinearLayout card = card(parent); card.setContentDescription("Заказ " + order.optString("order_id"));
+        LinearLayout card = row(); card.setGravity(Gravity.TOP);
+        card.setPadding(dp(9), dp(12), dp(5), dp(12)); card.setBackground(background(ORDER_CARD, 13, 0));
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(-1, -2);
+        cardParams.bottomMargin = dp(10); parent.addView(card, cardParams);
+        card.setContentDescription("Заказ " + order.optString("order_id") + ". Нажмите, чтобы открыть подробности и карту");
         card.setId(R.id.order_card);
         card.setClickable(true); card.setFocusable(true);
         card.setOnClickListener(v -> showOrderDetails(order.optString("order_id")));
         boolean accepted = "accepted".equals(order.optString("status"));
-        LinearLayout headline = row();
-        boolean archived = "csv_replay".equals(order.optString("source_kind"))
-                || "csv_timeline".equals(order.optString("source_kind"));
-        TextView avatar = text(archived ? "№" : initials(order.optString("passenger_name", "Пассажир")), 17, CYAN, true); avatar.setGravity(Gravity.CENTER); avatar.setBackground(background(BG, 24, 0));
-        headline.addView(avatar, new LinearLayout.LayoutParams(dp(42), dp(42)));
-        LinearLayout person = column(); person.setPadding(dp(10), 0, 0, 0);
-        person.addView(text(archived ? "Заказ из архива" : order.optString("passenger_name", "Пассажир"), 15, TEXT, true));
-        if (order.has("rating") && !order.isNull("rating"))
-            person.addView(text("★ " + number(order.optDouble("rating"), 1)
-                    + (order.has("rating_count") && !order.isNull("rating_count") ? " (" + order.optInt("rating_count") + ")" : ""), 12, LIME, false));
-        else if (archived) person.addView(text("№ " + order.optString("source_order_id"), 12, MUTED, false));
-        headline.addView(person, new LinearLayout.LayoutParams(0, -2, 1));
-        if (accepted || order.optBoolean("profitable")) headline.addView(chip(accepted ? "В поездке" : "Выгодный", accepted ? ROSE : LIME, CARD));
-        card.addView(headline); space(card, 12);
-        route(card, "А", order.optString("from_label", "Район " + order.optString("from_zone")), CYAN);
-        route(card, "Б", order.optString("to_label", "Район " + order.optString("to_zone")), LIME);
-        LinearLayout fare = row(); fare.setPadding(0, dp(6), 0, dp(4));
-        fare.addView(text(money(order.optDouble("offered_price")), 23, order.optBoolean("profitable") ? LIME : TEXT, false));
-        card.addView(fare);
-        double pickupKm = order.optDouble("pickup_km", Double.NaN);
-        TextView pickup = text(Double.isFinite(pickupKm) ? number(pickupKm, 1) + " км до подачи"
-                : "Расстояние до подачи неизвестно", 12, MUTED, false);
-        pickup.setId(R.id.order_pickup); card.addView(pickup);
-        card.addView(text(accepted ? "Принятая цена" : "Цена пассажира", 11, MUTED, false));
-        LinearLayout badges = row();
-        if (order.has("payment") && !order.isNull("payment") && !order.optString("payment").isEmpty()) badges.addView(chip(order.optString("payment"), SURFACE, TEXT));
-        if (order.has("service") && !order.isNull("service") && !order.optString("service").isEmpty()) {
-            View service = chip(order.optString("service"), CYAN, CARD); LinearLayout.LayoutParams badgesParams = new LinearLayout.LayoutParams(-2, -2); badgesParams.setMargins(dp(6), 0, 0, 0); badges.addView(service, badgesParams);
+        LinearLayout person = column(); person.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.addView(person, new LinearLayout.LayoutParams(dp(72), -2));
+        person.addView(new PassengerAvatar(), new LinearLayout.LayoutParams(dp(58), dp(58)));
+        boolean hasPassenger = order.has("passenger_id") && !order.isNull("passenger_id") && !order.optString("passenger_id").trim().isEmpty();
+        String identity = hasPassenger ? order.optString("passenger_id") : order.optString("source_order_id", order.optString("order_id"));
+        if (identity.isEmpty() || identity.equals("null")) identity = order.optString("order_id", "—");
+        TextView identifier = text("№ " + identity, 12, TEXT, false);
+        identifier.setGravity(Gravity.CENTER); identifier.setPadding(0, dp(7), 0, dp(4));
+        identifier.setContentDescription((hasPassenger ? "Номер пассажира " : "Номер заказа из CSV ") + identity);
+        person.addView(identifier, new LinearLayout.LayoutParams(-1, -2));
+        TextView stars = text("★★★★★", 13, ORDER_STARS, false); stars.setGravity(Gravity.CENTER);
+        stars.setContentDescription("Демонстрационный рейтинг: 5 из 5"); person.addView(stars);
+        TextView rating = text("5,0", 12, ORDER_STARS, true); rating.setGravity(Gravity.CENTER);
+        rating.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO); person.addView(rating);
+        String age = orderAge(order);
+        TextView ageView = text(age, 12, MUTED, false); ageView.setGravity(Gravity.CENTER);
+        ageView.setPadding(0, dp(6), 0, 0); ageView.setContentDescription("Возраст заказа по времени симуляции: " + age);
+        person.addView(ageView, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout details = column(); details.setPadding(dp(10), 0, dp(3), 0);
+        card.addView(details, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout routeHeader = row(); routeHeader.setGravity(Gravity.TOP);
+        float screenDp = getResources().getDisplayMetrics().widthPixels / getResources().getDisplayMetrics().density;
+        boolean stackedHeader = screenDp < 340 || getResources().getConfiguration().fontScale > 1.3f;
+        if (stackedHeader) routeHeader.setOrientation(LinearLayout.VERTICAL);
+        TextView pickupAddress = text(order.optString("from_label", "Район " + order.optString("from_zone")), 17, TEXT, true);
+        pickupAddress.setContentDescription("Точка А: " + pickupAddress.getText()); pickupAddress.setLineSpacing(dp(2), 1);
+        routeHeader.addView(pickupAddress, new LinearLayout.LayoutParams(stackedHeader ? -1 : 0, -2, stackedHeader ? 0 : 1));
+        if (accepted || order.optBoolean("profitable")) {
+            TextView badge = text(accepted ? "В поездке" : "Выгодный", 11, CARD, true);
+            badge.setPadding(dp(8), dp(5), dp(8), dp(5)); badge.setBackground(background(accepted ? BUSY_SWITCH : FREE_SWITCH, 6, 0));
+            LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(-2, -2);
+            badgeParams.gravity = stackedHeader ? Gravity.END : Gravity.TOP;
+            badgeParams.leftMargin = stackedHeader ? 0 : dp(6); badgeParams.topMargin = stackedHeader ? dp(6) : 0;
+            routeHeader.addView(badge, badgeParams);
         }
-        if (badges.getChildCount() > 0) card.addView(badges);
-        String comment = order.optString("comment"); if (!comment.isEmpty()) paragraph(card, comment, TEXT);
-        TextView hint = text("Нажмите, чтобы открыть заказ и карту  ›", 11, MUTED, false);
-        hint.setPadding(0, dp(8), 0, 0); card.addView(hint);
+        details.addView(routeHeader, new LinearLayout.LayoutParams(-1, -2));
+        TextView dropoffAddress = text(order.optString("to_label", "Район " + order.optString("to_zone")), 16, TEXT, false);
+        dropoffAddress.setPadding(0, dp(6), 0, 0); dropoffAddress.setLineSpacing(dp(2), 1);
+        dropoffAddress.setContentDescription("Точка Б: " + dropoffAddress.getText()); details.addView(dropoffAddress, new LinearLayout.LayoutParams(-1, -2));
+        String comment = order.optString("comment");
+        if (!comment.isEmpty()) {
+            TextView note = text(comment, 14, TEXT, false); note.setPadding(0, dp(7), 0, 0); note.setLineSpacing(dp(2), 1);
+            details.addView(note, new LinearLayout.LayoutParams(-1, -2));
+        }
+        LinearLayout fare = row(); fare.setPadding(0, dp(10), 0, 0);
+        String price = money(order.optDouble("offered_price"));
+        TextView amount = text(price, 26, ORDER_FARE, true);
+        SpannableString fareText = new SpannableString(price);
+        int ruble = price.indexOf('₽');
+        if (ruble >= 0) fareText.setSpan(new ForegroundColorSpan(Color.WHITE), ruble, ruble + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        amount.setText(fareText); amount.setContentDescription((accepted ? "Принятая цена " : "Цена пассажира ") + price);
+        fare.addView(amount, new LinearLayout.LayoutParams(-2, -2));
+        double pickupKm = order.optDouble("pickup_km", Double.NaN);
+        TextView pickup = text(Double.isFinite(pickupKm) ? "≈ " + number(pickupKm, 1) + " км" : "— км", 14, MUTED, false);
+        pickup.setId(R.id.order_pickup);
+        pickup.setContentDescription(Double.isFinite(pickupKm) ? "До подачи примерно " + number(pickupKm, 1) + " километра" : "Расстояние до подачи неизвестно");
+        boolean stackedFare = screenDp < 360 || getResources().getConfiguration().fontScale > 1.15f || price.length() > 10;
+        if (stackedFare) { fare.setOrientation(LinearLayout.VERTICAL); fare.setGravity(Gravity.START); pickup.setPadding(0, dp(3), 0, 0); }
+        else pickup.setPadding(dp(10), 0, 0, 0);
+        fare.addView(pickup, new LinearLayout.LayoutParams(stackedFare ? -1 : 0, -2, stackedFare ? 0 : 1));
+        details.addView(fare);
+        Icon more = new Icon("more", ORDER_DOTS);
+        LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(dp(16), dp(30)); moreParams.gravity = Gravity.CENTER_VERTICAL;
+        card.addView(more, moreParams);
+    }
+
+    /** Displayed age comes from the shared simulation clock, never from the phone clock. */
+    private String orderAge(JSONObject order) {
+        String created = order.optString("created_ts");
+        if ((created.isEmpty() || created.equals("null")) && "csv_timeline".equals(order.optString("source_kind")))
+            created = order.optString("source_created_ts");
+        try {
+            LocalDateTime start = LocalDateTime.parse(created.replace(' ', 'T'), DateTimeFormatter.ISO_DATE_TIME);
+            LocalDateTime now = LocalDateTime.parse(ordersSimulatedAt.replace(' ', 'T'), DateTimeFormatter.ISO_DATE_TIME);
+            long seconds = Math.max(0, java.time.Duration.between(start, now).getSeconds());
+            if (seconds < 60) return seconds + " сек.";
+            if (seconds < 3600) return (seconds / 60) + " мин.";
+            if (seconds < 86400) return (seconds / 3600) + " ч " + (seconds % 3600 / 60) + " мин.";
+            return (seconds / 86400) + " д " + (seconds % 86400 / 3600) + " ч";
+        } catch (Exception ignored) { return "—"; }
+    }
+
+    /** Neutral vector avatar for demonstration: no invented passenger photograph. */
+    private final class PassengerAvatar extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        PassengerAvatar() { super(MainActivity.this); setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO); }
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float cx = getWidth() / 2f, cy = getHeight() / 2f, radius = Math.min(cx, cy);
+            paint.setColor(Color.rgb(133,151,166)); canvas.drawCircle(cx, cy, radius, paint);
+            canvas.save(); Path circle = new Path(); circle.addCircle(cx, cy, radius - dp(1), Path.Direction.CW); canvas.clipPath(circle);
+            paint.setColor(Color.rgb(211,222,230));
+            canvas.drawCircle(cx, cy - radius * .25f, radius * .30f, paint);
+            canvas.drawOval(cx - radius * .66f, cy + radius * .12f, cx + radius * .66f, cy + radius * 1.24f, paint);
+            canvas.restore();
+        }
     }
 
     private void showOrderDetails(String orderId) {
@@ -909,11 +976,11 @@ public final class MainActivity extends Activity {
         private final TextView thumb;
         NotificationSwitch(boolean enabled) {
             super(MainActivity.this); checked = enabled;
-            setBackground(background(BG, 25, enabled ? LIME : ROSE));
+            setBackground(background(BG, 25, enabled ? FREE_SWITCH : BUSY_SWITCH));
             setFocusable(true); setClickable(true);
             setContentDescription(enabled ? "Свободен. Уведомления включены" : "Занят. Уведомления выключены");
             thumb = text(enabled ? "Свободен" : "Занят", 16, CARD, false);
-            thumb.setGravity(Gravity.CENTER); thumb.setBackground(background(enabled ? LIME : ROSE, 23, 0));
+            thumb.setGravity(Gravity.CENTER); thumb.setBackground(background(enabled ? FREE_SWITCH : BUSY_SWITCH, 23, 0));
             thumb.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(0, -1, enabled ? Gravity.RIGHT : Gravity.LEFT);
             position.setMargins(dp(3), dp(3), dp(3), dp(3)); addView(thumb, position);
@@ -1646,7 +1713,7 @@ public final class MainActivity extends Activity {
         voice.stop(); stopSpeechPlayback();
         if (orderDialog != null) orderDialog.dismiss();
         closeOrderDetails(); closeSmartOffer(); dismissSheet();
-        session = new JSONObject(); orders = new JSONArray(); income = new JSONObject(); queuedOrder = null; selectedOrder = "";
+        session = new JSONObject(); orders = new JSONArray(); income = new JSONObject(); queuedOrder = null; selectedOrder = ""; ordersSimulatedAt = "";
         if (drawer != null) { root.removeView(drawer); drawer = null; }
     }
     private static String number(double value, int decimals) { if (Double.isNaN(value)) return "—"; return String.format(RU, "%." + decimals + "f", value); }
@@ -1701,6 +1768,7 @@ public final class MainActivity extends Activity {
         void setColor(int color) { if (p.getColor() != color) { p.setColor(color); invalidate(); } }
         @Override protected void onDraw(Canvas c) { super.onDraw(c); c.save(); c.scale(getWidth()/28f, getHeight()/28f); c.translate(2,2);
             if (kind.equals("menu") || kind.equals("orders")) { for (int i=0;i<3;i++) { float y=5+i*7; c.drawLine(kind.equals("orders")?7:2,y,22,y,p); if(kind.equals("orders"))c.drawCircle(2,y,1,p); } }
+            else if (kind.equals("more")) { p.setStyle(Paint.Style.FILL); for (int i = 0; i < 3; i++) c.drawCircle(12, 5 + i * 7, 2.2f, p); }
             else if (kind.equals("assistant")) { path(c,12,1,15,8,22,11,15,14,12,21,9,14,2,11,9,8,12,1); c.drawLine(21,1,21,5,p);c.drawLine(19,3,23,3,p); }
             else if (kind.equals("microphone")) { c.drawRoundRect(8,1,16,15,4,4,p); c.drawArc(4,6,20,21,0,180,false,p); c.drawLine(12,21,12,24,p); c.drawLine(8,24,16,24,p); }
             else if (kind.equals("income") || kind.equals("wallet")) { c.drawRoundRect(2,5,22,20,2,2,p); c.drawLine(4,2,19,2,p); if(kind.equals("wallet")){c.drawRoundRect(15,10,23,16,1,1,p);c.drawCircle(18,13,.5f,p);}else{c.drawCircle(12,12.5f,4,p);c.drawLine(5,9,5,16,p);c.drawLine(19,9,19,16,p);} }

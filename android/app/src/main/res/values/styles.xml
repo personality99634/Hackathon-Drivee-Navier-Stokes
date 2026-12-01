@@ -8,10 +8,10 @@
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#28B6ED</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:statusBarColor">#353A43</item>
-        <item name="android:navigationBarColor">#353A43</item>
+        <item name="android:statusBarColor">#383D49</item>
+        <item name="android:navigationBarColor">#383D49</item>
         <item name="android:windowLightNavigationBar">false</item>
         <item name="android:windowActionModeOverlay">true</item>
-        <item name="android:windowBackground">#353A43</item>
+        <item name="android:windowBackground">#383D49</item>
     </style>
 </resources>

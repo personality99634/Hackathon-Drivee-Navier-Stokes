@@ -19,12 +19,14 @@ the test needs available AI-priced offers and does not fabricate them.
 Run against that isolated server:
   .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
 
-UI regression checks for APK 1.10:
+UI regression checks for APK 1.11:
   - Verify every available card is included in the displayed count and pickup
     distances are ordered nearest first, with unknown distances last. Check
     that the active trip has its own section before the available feed and
     feed cards contain no action buttons and open order details on tap.
-    Smart-offer reservation uses its separate controls.
+    Smart-offer reservation uses its separate controls. Compact pickup labels
+    retain nearest-first ordering. The floating assistant button is absent;
+    the assistant opens from the top microphone indicator instead.
   - Measure real TextView line glyph centers and compare them with icon centers
     for all five navigation items, including District.
   - Open a large order sheet and verify the accessible city map is present.
