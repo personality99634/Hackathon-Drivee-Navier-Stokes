@@ -19,7 +19,7 @@ the test needs available AI-priced offers and does not fabricate them.
 Run against that isolated server:
   .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
 
-UI regression checks for APK 1.11:
+UI regression checks for APK 1.13:
   - Verify every available card is included in the displayed count and pickup
     distances are ordered nearest first, with unknown distances last. Check
     that the active trip has its own section before the available feed and
@@ -30,9 +30,17 @@ UI regression checks for APK 1.11:
   - Measure real TextView line glyph centers and compare them with icon centers
     for all five navigation items, including District.
   - Open a large order sheet and verify the accessible city map is present.
-    Accept, AI proposal, and Custom price are pinned below the scrollable
-    information, in that exact order and at the same full width. The AI price
-    is visible in the proposal button; the map marks the driver and A/B zones.
+    The pinned proposal row contains passenger price +30, +50, the AI price,
+    and Custom price in that order. Accept and Close span the full width below
+    this row. Verify both increments against the displayed passenger price;
+    open/cancel their own-price confirmations and check the confirmed amount.
+    The AI price is visible on the blue proposal button and identified by its
+    accessibility description. The map marks the driver and A/B zones.
+    The summary must meet the footer without an empty gap. All six open-order
+    controls have a compact 48dp height; the footer occupies 186dp including
+    its three rows, gaps, and padding. Test a long description on the device
+    separately: all text must wrap, the upper region must scroll, and actions
+    must remain visible at the bottom with the same height.
     The profitable-orders assistant popup keeps its existing inline AI price
     with a Propose button above its adjacent Accept and Custom price actions.
   - Open/cancel acceptance, open custom price, reject a zero price, request the

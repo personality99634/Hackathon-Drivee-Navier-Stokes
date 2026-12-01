@@ -2,10 +2,16 @@
 <resources>
     <item type="id" name="order_card" />
     <item type="id" name="order_details" />
+    <item type="id" name="order_details_summary" />
+    <item type="id" name="order_details_description" />
+    <item type="id" name="order_details_scroll" />
+    <item type="id" name="order_details_actions" />
     <item type="id" name="order_details_map" />
     <item type="id" name="order_details_close" />
     <item type="id" name="order_details_complete" />
     <item type="id" name="order_details_after_dropoff" />
+    <item type="id" name="order_actions_plus30" />
+    <item type="id" name="order_actions_plus50" />
     <item type="id" name="smart_offer" />
     <item type="id" name="smart_timer" />
     <item type="id" name="smart_countdown" />

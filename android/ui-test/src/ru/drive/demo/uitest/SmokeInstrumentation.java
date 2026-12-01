@@ -19,6 +19,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.math.BigDecimal;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -67,6 +68,9 @@ public final class SmokeInstrumentation extends Instrumentation {
             assertNotificationSwitch(); pass("notification_toggle_independent_from_trip");
             testDistrictControls();
             openFirstOrder("available_orders"); assertOrderDetails();
+            confirmQuickBidWithoutAccepting("order_actions_plus30");
+            confirmQuickBidWithoutAccepting("order_actions_plus50");
+            pass("details_quick_bids_use_passenger_price_and_own_price_confirmation");
             confirmAIPriceWithoutAccepting(); pass("details_ai_offer_confirmation");
             clickId("order_details_close");
 
@@ -196,7 +200,7 @@ public final class SmokeInstrumentation extends Instrumentation {
                         previous = current;
                     }
                     assertTrue(card.isClickable(), "Order card must open details when tapped");
-                    for (String id : new String[]{"order_actions_accept", "order_actions_custom", "order_actions_ai_propose", "trip_skip", "order_details_complete"}) {
+                    for (String id : new String[]{"order_actions_accept", "order_actions_custom", "order_actions_ai_propose", "order_actions_plus30", "order_actions_plus50", "trip_skip", "order_details_complete"}) {
                         View action = card.findViewById(resource(id));
                         assertTrue(action == null, "Feed card still contains an action: " + id);
                     }
@@ -218,14 +222,50 @@ public final class SmokeInstrumentation extends Instrumentation {
         AccessibilityNodeInfo map = findId("order_details_map");
         assertTrue(map != null && map.getContentDescription() != null, "Accessible city map missing from order details");
         AccessibilityNodeInfo accept = findId("order_actions_accept"), ai = findId("order_actions_ai_propose"), custom = findId("order_actions_custom");
-        assertTrue(accept != null && ai != null && custom != null, "Pinned order actions missing");
-        Rect a = new Rect(), b = new Rect(), c = new Rect();
+        AccessibilityNodeInfo plus30 = findId("order_actions_plus30"), plus50 = findId("order_actions_plus50"), close = findId("order_details_close");
+        assertTrue(accept != null && ai != null && custom != null && plus30 != null && plus50 != null && close != null, "Pinned order actions missing");
+        Rect a = new Rect(), b = new Rect(), c = new Rect(), d = new Rect(), e = new Rect(), f = new Rect();
         accept.getBoundsInScreen(a); ai.getBoundsInScreen(b); custom.getBoundsInScreen(c);
-        assertTrue(a.bottom <= b.top && b.bottom <= c.top, "AI offer must be directly below accept, followed by custom price");
-        assertTrue(a.left == b.left && a.right == b.right && b.left == c.left && b.right == c.right,
-                "Order detail actions must have the same full width");
-        assertTrue(ai.getText().toString().startsWith("Предложить AI-ставку "), "AI price missing from proposal action");
-        pass("order_details_map_and_pinned_action_order"); screenshot("order_details_city_map");
+        plus30.getBoundsInScreen(d); plus50.getBoundsInScreen(e); close.getBoundsInScreen(f);
+        assertTrue(d.right <= e.left && e.right <= b.left && b.right <= c.left,
+                "Price row must be +30, +50, AI, custom from left to right");
+        assertTrue(d.top == e.top && e.top == b.top && b.top == c.top && d.bottom == e.bottom && e.bottom == b.bottom && b.bottom == c.bottom,
+                "All four proposal controls must share one row");
+        assertTrue(c.bottom <= a.top && a.bottom <= f.top, "Proposal row must precede Accept and Close");
+        assertTrue(a.left == f.left && a.right == f.right && a.left == d.left && a.right == c.right,
+                "Accept and Close must span the whole proposal row");
+        BigDecimal passengerPrice = displayedPrice(accept.getText().toString());
+        assertTrue(displayedPrice(plus30.getText().toString()).compareTo(passengerPrice.add(new BigDecimal("30"))) == 0, "First bid is not passenger price + 30");
+        assertTrue(displayedPrice(plus50.getText().toString()).compareTo(passengerPrice.add(new BigDecimal("50"))) == 0, "Second bid is not passenger price + 50");
+        assertTrue(ai.getContentDescription() != null && ai.getContentDescription().toString().contains("AI"), "AI proposal is not identifiable for accessibility");
+        AccessibilityNodeInfo summary = findId("order_details_summary"), scroll = findId("order_details_scroll"), actions = findId("order_details_actions");
+        assertTrue(summary != null && scroll != null && actions != null, "Order sheet regions missing");
+        Rect summaryBounds = new Rect(), scrollBounds = new Rect(), actionsBounds = new Rect();
+        summary.getBoundsInScreen(summaryBounds); scroll.getBoundsInScreen(scrollBounds); actions.getBoundsInScreen(actionsBounds);
+        float density = activity.getResources().getDisplayMetrics().density;
+        assertTrue(summaryBounds.bottom >= scrollBounds.bottom - 2 * density,
+                "Empty space remains between the order summary and the footer");
+        assertTrue(Math.abs(scrollBounds.bottom - actionsBounds.top) <= 2 * density,
+                "Order content and footer must meet without a spacer");
+        for (Rect control : new Rect[]{a, b, c, d, e, f})
+            assertTrue(Math.abs(control.height() - 48 * density) <= 2 * density, "Order actions must use the compact 48dp height");
+        assertTrue(Math.abs(actionsBounds.height() - 186 * density) <= 3 * density,
+                "Open-order footer must keep its compact three-row height");
+        pass("order_details_no_empty_gap_and_compact_footer");
+        pass("order_details_map_four_bid_buttons_accept_and_close"); screenshot("order_details_city_map");
+    }
+    private BigDecimal displayedPrice(String label) {
+        Matcher number = Pattern.compile("[0-9]+(?:[,.][0-9]{1,2})?").matcher(label.replaceAll("[\\s\\p{Zs}]+", ""));
+        assertTrue(number.find(), "No price in label: " + label);
+        return new BigDecimal(number.group().replace(',', '.'));
+    }
+    private void confirmQuickBidWithoutAccepting(String id) throws Exception {
+        String price = textOfId(id); clickId(id);
+        await(() -> findText("Предложить свою цену?", false) != null, 10000, "Quick bid did not open its own-price confirmation");
+        assertTrue(findText("Предложить ставку AI?", false) == null, "Fixed increment is incorrectly described as an AI price");
+        StringBuilder dialogText = new StringBuilder(); collectText(automation.getRootInActiveWindow(), dialogText);
+        assertTrue(dialogText.toString().contains(price), "Confirmation differs from the displayed quick bid");
+        clickText("Отмена", false);
     }
     /** Measure the actual Android text layout, rather than merely comparing full-width view bounds. */
     private void assertNavigationCentered() throws Exception {
@@ -282,6 +322,8 @@ public final class SmokeInstrumentation extends Instrumentation {
         return proposal;
     }
     private String aiPriceFor(AccessibilityNodeInfo proposal) {
+        if (proposal.getText() != null && proposal.getText().toString().replaceAll("[\\s\\p{Zs}]+", "").matches("[0-9]+(?:[,.][0-9]{1,2})?₽"))
+            return proposal.getText().toString().trim();
         if (proposal.getText() != null && proposal.getText().toString().startsWith("Предложить AI-ставку "))
             return proposal.getText().toString().replace("Предложить AI-ставку ", "");
         AccessibilityNodeInfo price = find(proposal.getParent(), "ru.drive.demo:id/order_ai_price", null, false);

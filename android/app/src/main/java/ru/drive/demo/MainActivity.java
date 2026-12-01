@@ -25,6 +25,7 @@ import android.text.InputType;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.ForegroundColorSpan;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
@@ -61,6 +62,7 @@ public final class MainActivity extends Activity {
     private static final int ORDER_CARD = Color.rgb(70,80,94), ORDER_DOTS = Color.rgb(104,122,137);
     private static final int ORDER_FARE = Color.rgb(180,236,89), ORDER_STARS = Color.rgb(255,218,74);
     private static final int FREE_SWITCH = Color.rgb(156,235,39), BUSY_SWITCH = Color.rgb(241,103,119);
+    private static final int ORDER_AI = Color.rgb(64,190,246);
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newFixedThreadPool(3);
     private SharedPreferences preferences;
@@ -776,17 +778,12 @@ public final class MainActivity extends Activity {
         Dialog dialog = new Dialog(this); dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         orderDetailsDialog = dialog;
         LinearLayout wrapper = column(); wrapper.setId(R.id.order_details);
-        wrapper.setBackground(background(BG, 22, 0)); wrapper.setPadding(dp(16), dp(12), dp(16), dp(8));
-        View handle = new View(this); handle.setBackground(background(MUTED, 2, 0));
-        LinearLayout.LayoutParams handleParams = new LinearLayout.LayoutParams(dp(38), dp(4));
-        handleParams.gravity = Gravity.CENTER_HORIZONTAL; handleParams.bottomMargin = dp(12); wrapper.addView(handle, handleParams);
-        TextView title = text("Заказ", 25, TEXT, true); title.setPadding(0, 0, 0, dp(10)); wrapper.addView(title);
-        detailScroll = new ScrollView(this); detailScroll.setFillViewport(false);
+        wrapper.setBackground(background(BG, 20, 0)); wrapper.setClipToOutline(true);
+        detailScroll = new ScrollView(this); detailScroll.setId(R.id.order_details_scroll); detailScroll.setFillViewport(true);
         detailContent = column(); detailScroll.addView(detailContent);
         wrapper.addView(detailScroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        detailActions = column(); wrapper.addView(detailActions);
-        TextView close = button("Закрыть", SURFACE, TEXT, v -> closeOrderDetails());
-        close.setId(R.id.order_details_close); wrapper.addView(close);
+        detailActions = column(); detailActions.setId(R.id.order_details_actions);
+        detailActions.setPadding(dp(16), dp(14), dp(16), dp(12)); wrapper.addView(detailActions);
         dialog.setContentView(wrapper);
         Window window = dialog.getWindow();
         if (window != null) {
@@ -801,7 +798,8 @@ public final class MainActivity extends Activity {
             resumeVoice();
         });
         dialog.show();
-        if (window != null) window.setLayout(-1, (int)(getResources().getDisplayMetrics().heightPixels * .93));
+        if (window != null) window.setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - dp(24), dp(640)),
+                (int)(getResources().getDisplayMetrics().heightPixels * .93));
         updateOrderDetails(); loadCityMap(true);
     }
 
@@ -839,54 +837,70 @@ public final class MainActivity extends Activity {
         if (detailMap == null) detailMap = new OrderMapView(this);
         OrderMapView map = detailMap; map.setId(R.id.order_details_map);
         map.setData(mapClient == api ? mapLayout : null, session.optString("zone"), order.optString("from_zone"), order.optString("to_zone"));
-        panel.addView(map, new LinearLayout.LayoutParams(-1, dp(260)));
+        if (map.getParent() instanceof ViewGroup) ((ViewGroup)map.getParent()).removeView(map);
+        FrameLayout mapFrame = new FrameLayout(this); mapFrame.setMinimumHeight(dp(240));
+        // Fill short viewports with the map; preserve its natural minimum when long text scrolls.
+        panel.addView(mapFrame, new LinearLayout.LayoutParams(-1, 0, 1));
+        mapFrame.addView(map, new FrameLayout.LayoutParams(-1, -1));
+        TextView title = text("Заказ", 27, TEXT, true); title.setGravity(Gravity.CENTER); title.setPadding(0, dp(8), 0, dp(8));
+        mapFrame.addView(title, new FrameLayout.LayoutParams(-1, dp(52), Gravity.TOP));
         if (mapLayout == null || mapClient != api) {
-            TextView status = text(mapError.isEmpty() ? "Загружаем схему города…" : mapError, 12, MUTED, false);
-            status.setPadding(0, dp(8), 0, dp(8)); panel.addView(status);
-            if (!mapError.isEmpty()) panel.addView(button("Повторить загрузку карты", SURFACE, CYAN, v -> loadCityMap(true)));
+            TextView status = text(mapError.isEmpty() ? "Загружаем карту…" : "Карта недоступна · повторить", 12, TEXT, false);
+            status.setPadding(dp(10), dp(6), dp(10), dp(6)); status.setGravity(Gravity.CENTER); status.setBackground(background(ORDER_CARD, 8, 0));
+            FrameLayout.LayoutParams statusParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            statusParams.bottomMargin = dp(8); mapFrame.addView(status, statusParams);
+            if (!mapError.isEmpty()) { status.setContentDescription(mapError + ". Повторить загрузку карты"); status.setOnClickListener(v -> loadCityMap(true)); }
         }
-        paragraph(panel, "Вы — район " + session.optString("zone", "—") + " · А — подача · Б — высадка\n"
-                + "Схема районов по CSV. Линии показывают связь точек, а не автомобильный маршрут.", MUTED);
-        detailRoute(panel, "А", order.optString("from_label", "Район " + order.optString("from_zone")), CYAN);
-        detailRoute(panel, "Б", order.optString("to_label", "Район " + order.optString("to_zone")), LIME);
-        if (accepted || order.optBoolean("profitable")) panel.addView(chip(accepted ? "В поездке" : "Выгодный", accepted ? ROSE : LIME, CARD));
-        metric(panel, accepted ? "Принятая цена" : "Цена пассажира", money(order.optDouble("offered_price")));
-        TextView ai = text("AI ставка: " + optionalMoney(order, "ai_recommended_price"), 17, CYAN, true);
-        ai.setId(R.id.order_ai_price); panel.addView(ai);
-        String comment = order.optString("comment"); if (!comment.isEmpty()) paragraph(panel, comment, TEXT);
-        boolean archived = "csv_timeline".equals(order.optString("source_kind")) || "csv_replay".equals(order.optString("source_kind"));
-        if (!archived && order.has("passenger_name") && !order.isNull("passenger_name") && !order.optString("passenger_name").isEmpty())
-            metric(panel, "Пассажир", order.optString("passenger_name"));
-        double rating = order.optDouble("rating", Double.NaN);
-        if (Double.isFinite(rating)) metric(panel, "Рейтинг пассажира", "★ " + number(rating, 1)
-                + (order.has("rating_count") && !order.isNull("rating_count") ? " (" + order.optInt("rating_count") + ")" : ""));
-        double pickupKm = order.optDouble("pickup_km", Double.NaN), pickupMinutes = order.optDouble("pickup_minutes", Double.NaN);
-        metric(panel, "До подачи", Double.isFinite(pickupKm) ? "≈ " + number(pickupKm, 1) + " км" : "Нет оценки");
-        metric(panel, "Время до подачи", Double.isFinite(pickupMinutes) ? "≈ " + number(pickupMinutes, 0) + " мин" : "Нет оценки");
-        double tripMinutes = order.optDouble("trip_minutes", Double.NaN);
-        metric(panel, "Время поездки", Double.isFinite(tripMinutes) ? "≈ " + number(tripMinutes, 0) + " мин" : "Нет оценки");
-        double tripKm = order.optDouble("trip_distance_km", Double.NaN);
-        metric(panel, "Длина поездки", Double.isFinite(tripKm) ? number(tripKm, 1) + " км" : "Нет данных");
-        metric(panel, "После расходов", optionalMoney(order, "estimated_net"));
-        metric(panel, "Оценка дохода в час", optionalMoney(order, "estimated_net_per_busy_hour"));
-        for (String key : new String[]{"payment", "service"}) {
-            if (order.has(key) && !order.isNull(key) && !order.optString(key).isEmpty())
-                metric(panel, key.equals("payment") ? "Оплата" : "Тип заказа", order.optString(key));
+        LinearLayout summary = column(); summary.setId(R.id.order_details_summary);
+        summary.setBackgroundColor(ORDER_CARD); summary.setPadding(dp(12), dp(14), dp(14), dp(16));
+        panel.addView(summary, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout identityAndRoute = row(); identityAndRoute.setGravity(Gravity.TOP); summary.addView(identityAndRoute);
+        LinearLayout person = column(); person.setGravity(Gravity.CENTER_HORIZONTAL);
+        identityAndRoute.addView(person, new LinearLayout.LayoutParams(dp(72), -2));
+        person.addView(new PassengerAvatar(), new LinearLayout.LayoutParams(dp(60), dp(60)));
+        boolean hasPassenger = order.has("passenger_id") && !order.isNull("passenger_id") && !order.optString("passenger_id").trim().isEmpty();
+        String identity = hasPassenger ? order.optString("passenger_id") : order.optString("source_order_id", order.optString("order_id"));
+        if (identity.isEmpty() || identity.equals("null")) identity = order.optString("order_id", "—");
+        TextView identifier = text("№ " + identity, 12, TEXT, false); identifier.setGravity(Gravity.CENTER); identifier.setPadding(0, dp(6), 0, dp(4));
+        identifier.setContentDescription((hasPassenger ? "Номер пассажира " : "Номер заказа из CSV ") + identity);
+        person.addView(identifier, new LinearLayout.LayoutParams(-1, -2));
+        TextView stars = text("★★★★★", 13, ORDER_STARS, false); stars.setGravity(Gravity.CENTER);
+        stars.setContentDescription("Демонстрационный рейтинг: 5 из 5"); person.addView(stars);
+        TextView age = text(orderAge(order), 12, MUTED, false); age.setPadding(0, dp(6), 0, 0); age.setGravity(Gravity.CENTER);
+        age.setContentDescription("Возраст заказа по времени симуляции: " + orderAge(order)); person.addView(age, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout routeInfo = column(); routeInfo.setPadding(dp(10), 0, 0, 0);
+        identityAndRoute.addView(routeInfo, new LinearLayout.LayoutParams(0, -2, 1));
+        detailRoute(routeInfo, "А", order.optString("from_label", "Район " + order.optString("from_zone")), ORDER_AI, true);
+        detailRoute(routeInfo, "Б", order.optString("to_label", "Район " + order.optString("to_zone")), FREE_SWITCH, false);
+        LinearLayout priceRow = row(); priceRow.setPadding(0, dp(8), 0, 0); routeInfo.addView(priceRow);
+        String price = money(order.optDouble("offered_price"));
+        TextView amount = text(price, 28, ORDER_FARE, true); amount.setMaxLines(1);
+        amount.setAutoSizeTextTypeUniformWithConfiguration(14, 28, 1, TypedValue.COMPLEX_UNIT_SP);
+        SpannableString fare = new SpannableString(price);
+        int ruble = price.indexOf('₽'); if (ruble >= 0) fare.setSpan(new ForegroundColorSpan(Color.WHITE), ruble, ruble + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        amount.setText(fare); amount.setContentDescription((accepted ? "Принятая цена " : "Цена пассажира ") + price);
+        priceRow.addView(amount, new LinearLayout.LayoutParams(0, -2, 1));
+        if (accepted || order.optBoolean("profitable")) {
+            TextView badge = text(accepted ? "В поездке" : "Выгодный", 11, CARD, true);
+            badge.setPadding(dp(8), dp(5), dp(8), dp(5)); badge.setBackground(background(accepted ? BUSY_SWITCH : FREE_SWITCH, 6, 0));
+            LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(-2, -2); badgeParams.leftMargin = dp(6); priceRow.addView(badge, badgeParams);
         }
-        String sourceId = order.optString("source_order_id", order.optString("order_id"));
-        metric(panel, "Номер заказа", sourceId);
-        if (order.has("created_ts") && !order.isNull("created_ts")) metric(panel, "Создан", compactDate(order.optString("created_ts")));
-        if (order.has("estimated_dropoff_ts") && !order.isNull("estimated_dropoff_ts"))
-            metric(panel, "Расчётная высадка", compactDate(order.optString("estimated_dropoff_ts")));
+        String comment = order.isNull("description") ? "" : order.optString("description");
+        if (comment.trim().isEmpty()) comment = order.isNull("comment") ? "" : order.optString("comment");
+        if (!comment.trim().isEmpty()) {
+            TextView note = text(comment, 16, TEXT, false); note.setId(R.id.order_details_description);
+            note.setPadding(0, dp(12), 0, 0); note.setLineSpacing(dp(2), 1);
+            summary.addView(note, new LinearLayout.LayoutParams(-1, -2));
+        }
         if (accepted) {
-            TextView finish = button("Завершить", LIME, CARD, v -> complete(findOrder(detailOrderId)));
-            finish.setId(R.id.order_details_complete); enable(finish, connected && !tripSkipping); detailActions.addView(finish);
-            TextView advice = button("После высадки", SURFACE, TEXT, v -> {
+            TextView finish = detailActionButton("Завершить", FREE_SWITCH, CARD, v -> complete(findOrder(detailOrderId)));
+            finish.setId(R.id.order_details_complete); enable(finish, connected && !tripSkipping); addDetailAction(finish);
+            TextView advice = detailActionButton("После высадки", SURFACE, TEXT, v -> {
                 JSONObject latest = findOrder(detailOrderId); closeOrderDetails(); if (latest != null) askAfterDropoff(latest);
             });
-            advice.setId(R.id.order_details_after_dropoff); enable(advice, connected && !tripSkipping); detailActions.addView(advice);
+            advice.setId(R.id.order_details_after_dropoff); enable(advice, connected && !tripSkipping); addDetailAction(advice);
             if ("csv_timeline".equals(order.optString("source_kind"))) {
-                TextView skip = button("скип", SURFACE, CYAN, v -> skipToSmartOffer(findOrder(detailOrderId)));
+                TextView skip = detailActionButton("скип", SURFACE, CYAN, v -> skipToSmartOffer(findOrder(detailOrderId)));
                 skip.setId(R.id.trip_skip); skip.setTextSize(12);
                 skip.setContentDescription("Скип до смарт-уведомления или завершения поездки");
                 enable(skip, connected && !tripSkipping && !notificationsUpdating);
@@ -895,28 +909,81 @@ public final class MainActivity extends Activity {
             }
         } else {
             boolean available = connected && orderUnavailableReason(order, true).isEmpty();
-            TextView accept = button("Принять за " + money(order.optDouble("offered_price")), LIME, CARD, v -> confirmAccept(findOrder(detailOrderId), null));
-            accept.setId(R.id.order_actions_accept); accept.setMinHeight(dp(56)); enable(accept, available); detailActions.addView(accept);
+            LinearLayout bids = row(); bids.setGravity(Gravity.CENTER_VERTICAL); detailActions.addView(bids);
+            double plus30Price = quickOfferPrice(order, 30), plus50Price = quickOfferPrice(order, 50);
+            TextView plus30 = detailBidButton(money(plus30Price), FREE_SWITCH, R.id.order_actions_plus30,
+                    "Предложить " + money(plus30Price) + ": цена пассажира плюс 30 рублей", v -> confirmQuickBid(30));
+            TextView plus50 = detailBidButton(money(plus50Price), FREE_SWITCH, R.id.order_actions_plus50,
+                    "Предложить " + money(plus50Price) + ": цена пассажира плюс 50 рублей", v -> confirmQuickBid(50));
+            enable(plus30, available && validOfferPrice(plus30Price)); enable(plus50, available && validOfferPrice(plus50Price));
+            addDetailBid(bids, plus30, 0); addDetailBid(bids, plus50, 1);
             double aiPrice = order.optDouble("ai_recommended_price", Double.NaN);
-            TextView propose = button("Предложить AI-ставку " + optionalMoney(order, "ai_recommended_price"), SURFACE, CYAN,
+            TextView propose = detailBidButton(money(aiPrice), ORDER_AI, R.id.order_actions_ai_propose,
+                    validOfferPrice(aiPrice) ? "Предложить ставку AI " + money(aiPrice) : "Ставка AI недоступна",
                     v -> { JSONObject latest = findOrder(detailOrderId); if (latest != null) confirmAccept(latest, latest.optDouble("ai_recommended_price", Double.NaN)); });
-            propose.setId(R.id.order_actions_ai_propose); propose.setMinHeight(dp(52)); enable(propose, available && validOfferPrice(aiPrice)); detailActions.addView(propose);
-            TextView custom = button("Своя цена", SURFACE, TEXT, v -> proposePrice(findOrder(detailOrderId)));
-            custom.setId(R.id.order_actions_custom); enable(custom, available); detailActions.addView(custom);
-            if (!available) paragraph(panel, connected ? orderUnavailableReason(order, true) : "Нет соединения с сервером", MUTED);
+            enable(propose, available && validOfferPrice(aiPrice)); addDetailBid(bids, propose, 2);
+            FrameLayout custom = new FrameLayout(this); custom.setBackground(background(FREE_SWITCH, 14, 0));
+            custom.setId(R.id.order_actions_custom); custom.setContentDescription("Предложить свою цену"); custom.setFocusable(true);
+            custom.addView(new Icon("edit", CARD), new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
+            custom.setOnClickListener(v -> proposePrice(findOrder(detailOrderId))); enable(custom, available); addDetailBid(bids, custom, 3);
+            TextView accept = detailActionButton("Принять за " + money(order.optDouble("offered_price")), FREE_SWITCH, CARD,
+                    v -> confirmAccept(findOrder(detailOrderId), null));
+            accept.setId(R.id.order_actions_accept); enable(accept, available); addDetailAction(accept);
+            if (!available) accept.setContentDescription("Принятие недоступно: " + (connected ? orderUnavailableReason(order, true) : "Нет соединения с сервером"));
         }
+        TextView close = detailActionButton("Закрыть", ORDER_CARD, TEXT, v -> closeOrderDetails());
+        close.setId(R.id.order_details_close); addDetailAction(close);
         final ScrollView scroll = detailScroll;
         scroll.post(() -> { if (scroll == detailScroll) scroll.scrollTo(0, scrollY); });
     }
 
     private void enable(View view, boolean enabled) { view.setEnabled(enabled); view.setAlpha(enabled ? 1f : .45f); }
 
-    private void detailRoute(LinearLayout parent, String letter, String address, int color) {
+    private void detailRoute(LinearLayout parent, String letter, String address, int color, boolean bold) {
         LinearLayout row = row(); row.setPadding(0, dp(7), 0, dp(7));
         TextView marker = text(letter, 14, CARD, true); marker.setGravity(Gravity.CENTER); marker.setBackground(background(color, 12, 0));
         row.addView(marker, new LinearLayout.LayoutParams(dp(24), dp(24)));
-        TextView label = text(address, 17, TEXT, false); label.setPadding(dp(9), 0, 0, 0); label.setLineSpacing(dp(2), 1);
+        TextView label = text(address, 17, TEXT, bold); label.setPadding(dp(9), 0, 0, 0); label.setLineSpacing(dp(2), 1);
         row.addView(label, new LinearLayout.LayoutParams(0, -2, 1)); parent.addView(row);
+    }
+
+    private TextView detailBidButton(String label, int color, int id, String description, View.OnClickListener listener) {
+        TextView view = detailActionButton(label, color, CARD, listener); view.setId(id); view.setContentDescription(description);
+        view.setPadding(dp(5), dp(6), dp(5), dp(6)); view.setMaxLines(1);
+        view.setAutoSizeTextTypeUniformWithConfiguration(10, 18, 1, TypedValue.COMPLEX_UNIT_SP);
+        return view;
+    }
+
+    private TextView detailActionButton(String label, int color, int foreground, View.OnClickListener listener) {
+        TextView view = button(label, color, foreground, listener);
+        view.setTypeface(Typeface.DEFAULT, Typeface.NORMAL); view.setTextSize(18);
+        view.setPadding(dp(12), dp(6), dp(12), dp(6)); view.setBackground(background(color, 14, 0));
+        return view;
+    }
+
+    private void addDetailAction(View view) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(48));
+        lp.topMargin = detailActions.getChildCount() == 0 ? 0 : dp(8); detailActions.addView(view, lp);
+    }
+
+    private void addDetailBid(LinearLayout row, View view, int index) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1);
+        lp.leftMargin = index == 0 ? 0 : dp(4); lp.rightMargin = index == 3 ? 0 : dp(4); row.addView(view, lp);
+    }
+
+    private static double quickOfferPrice(JSONObject order, int extra) {
+        if (order == null || order.isNull("offered_price")) return Double.NaN;
+        try {
+            BigDecimal base = new BigDecimal(order.get("offered_price").toString());
+            if (base.signum() <= 0) return Double.NaN;
+            double amount = base.add(BigDecimal.valueOf(extra)).setScale(2, RoundingMode.HALF_UP).doubleValue();
+            return validOfferPrice(amount) ? amount : Double.NaN;
+        } catch (Exception ignored) { return Double.NaN; }
+    }
+
+    private void confirmQuickBid(int extra) {
+        JSONObject order = findOrder(detailOrderId);
+        if (order != null) confirmAccept(order, quickOfferPrice(order, extra), false);
     }
 
     private void showIncome() {
@@ -1044,7 +1111,11 @@ public final class MainActivity extends Activity {
     }
 
     private void confirmAccept(JSONObject order, Double price) {
-        if (price != null && !validOfferPrice(price)) { toast("Для этого заказа нет доступной ставки AI"); return; }
+        confirmAccept(order, price, true);
+    }
+
+    private void confirmAccept(JSONObject order, Double price, boolean aiQuote) {
+        if (price != null && !validOfferPrice(price)) { toast(aiQuote ? "Для этого заказа нет доступной ставки AI" : "Эта ставка недоступна"); return; }
         if (!requireOrderAvailable(order)) return;
         stopSpeechPlayback(); holdVoice("Подтвердите заказ • микрофон на паузе");
         selectedOrder = order.optString("order_id");
@@ -1052,7 +1123,7 @@ public final class MainActivity extends Activity {
         paragraph(panel, orderRoute(order) + "\n\n" + money(price == null ? order.optDouble("offered_price") : price)
                 + "\nПоездка и принятие предложения моделируются.", TEXT);
         TextView message = text("", 13, ROSE, false); panel.addView(message);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(price == null ? "Принять заказ?" : "Предложить ставку AI?")
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(price == null ? "Принять заказ?" : aiQuote ? "Предложить ставку AI?" : "Предложить свою цену?")
                 .setView(panel).setNegativeButton("Отмена", null).setPositiveButton(price == null ? "Принять" : "Предложить", null).create();
         showOrderDialog(dialog);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> submitOrder(order, price, dialog, message));

@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -24,13 +25,14 @@ import java.util.Map;
 public final class OrderMapView extends View {
     private static final int BACKGROUND = Color.rgb(19,30,44), GRID = Color.rgb(28,43,61);
     private static final int TEXT = Color.rgb(238,243,250), MUTED = Color.rgb(157,173,195);
-    private static final int DRIVER = Color.rgb(255,200,121), PICKUP = Color.rgb(40,182,237);
-    private static final int DROP = Color.rgb(173,226,94), OUTLINE = Color.rgb(102,130,157);
+    private static final int DRIVER = Color.rgb(255,200,121), PICKUP = Color.rgb(64,190,246);
+    private static final int DROP = Color.rgb(156,235,39), OUTLINE = Color.rgb(102,130,157);
+    private static final int CONTROL = Color.rgb(70,80,94);
     private static final int FIT_ACTION = 0x01000001;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Map<String, OrderMapGeometry.Point> points = new LinkedHashMap<>();
     private final Map<String, List<Role>> roles = new LinkedHashMap<>();
-    private final RectF minus = new RectF(), plus = new RectF(), fit = new RectF();
+    private final RectF minus = new RectF(), plus = new RectF();
     private final float density, touchSlop;
     private String driverZone = "", fromZone = "", toZone = "", missing = "", dataSignature;
     private float zoom = 1, panX, panY, downX, downY, pinchDistance, pinchX, pinchY;
@@ -89,8 +91,7 @@ public final class OrderMapView extends View {
                 + "Линии условные, улиц и GPS нет.";
         if (!missing.isEmpty()) description += " " + missing + ".";
         setContentDescription(description);
-        zoom = 1; panX = 0; panY = 0;
-        invalidate();
+        fitCity();
     }
 
     /** Short status for an optional text label outside the map. */
@@ -127,31 +128,32 @@ public final class OrderMapView extends View {
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         canvas.drawColor(BACKGROUND);
-        float w = getWidth(), h = getHeight(), plotHeight = h - dp(48);
+        float w = getWidth(), h = getHeight(), plotTop = dp(48), plotBottom = h - dp(24);
+        float plotHeight = Math.max(1,plotBottom-plotTop);
         if (points.isEmpty()) {
             text(canvas, "Карта недоступна", w / 2, h / 2 - dp(5), 15, TEXT, Paint.Align.CENTER);
             text(canvas, "Нужна схема районов с сервера", w / 2, h / 2 + dp(18), 12, MUTED, Paint.Align.CENTER);
-            minus.setEmpty(); plus.setEmpty(); fit.setEmpty();
+            minus.setEmpty(); plus.setEmpty();
             return;
         }
         OrderMapGeometry.Projection base = OrderMapGeometry.fit(points.values(), w, plotHeight, dp(35));
         OrderMapGeometry.Projection projection = new OrderMapGeometry.Projection(base.centreX, base.centreY,
-                base.scale * zoom, base.screenX + panX, base.screenY + panY);
-        canvas.save(); canvas.clipRect(0, 0, w, plotHeight);
+                base.scale * zoom, base.screenX + panX, base.screenY + plotTop + panY);
+        canvas.save(); canvas.clipRect(0, plotTop, w, plotBottom);
         double spacing = projection.scale * 5;
         if (spacing >= dp(8)) {
             style(GRID, 0.6f, Paint.Style.STROKE);
             double startX = positiveRemainder(projection.x(0), spacing);
-            double startY = positiveRemainder(projection.y(0), spacing);
-            for (double x = startX; x < w; x += spacing) canvas.drawLine((float)x, 0, (float)x, plotHeight, paint);
-            for (double y = startY; y < plotHeight; y += spacing) canvas.drawLine(0, (float)y, w, (float)y, paint);
+            double startY = plotTop+positiveRemainder(projection.y(0)-plotTop, spacing);
+            for (double x = startX; x < w; x += spacing) canvas.drawLine((float)x, plotTop, (float)x, plotBottom, paint);
+            for (double y = startY; y < plotBottom; y += spacing) canvas.drawLine(0, (float)y, w, (float)y, paint);
         }
         drawLink(canvas, projection, driverZone, fromZone, PICKUP, true);
         drawLink(canvas, projection, fromZone, toZone, DROP, false);
         float radius = dp(8);
         for (OrderMapGeometry.Point point : points.values()) {
             float x = (float)projection.x(point.x), y = (float)projection.y(point.y);
-            if (x < -radius || y < -radius || x > w + radius || y > plotHeight + radius) continue;
+            if (x < -radius || y < plotTop-radius || x > w + radius || y > plotBottom+radius) continue;
             style(Color.rgb(38,57,76), 1, Paint.Style.FILL); canvas.drawCircle(x,y,radius,paint);
             style(OUTLINE, 0.6f, Paint.Style.STROKE); canvas.drawCircle(x,y,radius,paint);
             text(canvas, point.zone, x, y + dp(3), 9, TEXT, Paint.Align.CENTER);
@@ -161,14 +163,14 @@ public final class OrderMapView extends View {
             OrderMapGeometry.Point point = points.get(entry.getKey());
             float x = (float)projection.x(point.x), y = (float)projection.y(point.y);
             List<Role> group = entry.getValue();
-            if (x < 0 || y < 0 || x > w || y > plotHeight) continue;
+            if (x < 0 || y < plotTop || x > w || y > plotBottom) continue;
             for (int i=0; i<group.size(); i++) {
                 style(group.get(i).color, 2, Paint.Style.STROKE);
                 canvas.drawCircle(x,y,dp(11+i*3),paint);
             }
             float totalWidth = 0;
             for (Role role : group) totalWidth += dp(role.label.equals("Вы") ? 36 : 24);
-            RectF label = placeLabel(x,y,totalWidth,dp(23),w,plotHeight,placed);
+            RectF label = placeLabel(x,y,totalWidth,dp(23),w,plotTop,plotBottom,placed);
             placed.add(label);
             style(MUTED, 1, Paint.Style.STROKE);
             float leadX = Math.max(label.left,Math.min(x,label.right));
@@ -186,33 +188,41 @@ public final class OrderMapView extends View {
             }
         }
         canvas.restore();
-        // The control strip is outside the plot: it cannot obscure any marker.
-        style(Color.rgb(25,38,53),1,Paint.Style.FILL); canvas.drawRect(0,plotHeight,w,h,paint);
-        float size=dp(42), top=h-dp(45);
-        minus.set(w-dp(132),top,w-dp(90),top+size);
-        plus.set(w-dp(88),top,w-dp(46),top+size);
-        fit.set(w-dp(44),top,w-dp(2),top+size);
-        control(canvas,minus,"−",zoom>1); control(canvas,plus,"+",zoom<4); control(canvas,fit,"↺",true);
-        text(canvas, missing.isEmpty() ? "Сетка 5 км · схема" : "Не все метки найдены", dp(9),plotHeight+dp(18),
-                10,missing.isEmpty()?MUTED:DRIVER,Paint.Align.LEFT);
-        text(canvas,"Сдвиг: 2 пальца",dp(9),plotHeight+dp(35),10,MUTED,Paint.Align.LEFT);
+        updateControlBounds();
+        control(canvas,plus,true,canZoomIn()); control(canvas,minus,false,canZoomOut());
+        text(canvas, missing.isEmpty() ? "Сетка 5 км · схема · сдвиг: 2 пальца" : "Сетка 5 км · не все метки найдены",
+                dp(10),h-dp(8),10,missing.isEmpty()?MUTED:DRIVER,Paint.Align.LEFT);
     }
 
     private static double positiveRemainder(double number, double divisor) {
         return (number % divisor + divisor) % divisor;
     }
-    private void control(Canvas canvas,RectF rect,String label,boolean enabled) {
-        style(Color.rgb(44,59,76),1,Paint.Style.FILL); canvas.drawRoundRect(rect,dp(8),dp(8),paint);
-        text(canvas,label,rect.centerX(),rect.centerY()+dp(8),24,enabled?TEXT:OUTLINE,Paint.Align.CENTER);
+    private void updateControlBounds() {
+        float size=dp(48), gap=dp(8), right=getWidth()-dp(12);
+        // Keep both controls below the overlaid title, including the compact map height.
+        float top=Math.max(dp(56),(getHeight()-size*2-gap)/2f);
+        plus.set(right-size,top,right,top+size);
+        minus.set(right-size,top+size+gap,right,top+size*2+gap);
     }
-    private RectF placeLabel(float x,float y,float width,float height,float w,float h,List<RectF> used) {
+    private boolean canZoomIn() { return isEnabled()&&!points.isEmpty()&&zoom<4; }
+    private boolean canZoomOut() { return isEnabled()&&!points.isEmpty()&&zoom>1; }
+    private void control(Canvas canvas,RectF rect,boolean add,boolean enabled) {
+        style(CONTROL,1,Paint.Style.FILL); paint.setAlpha(255);
+        canvas.drawCircle(rect.centerX(),rect.centerY(),rect.width()/2,paint);
+        style(Color.WHITE,2,Paint.Style.STROKE); paint.setAlpha(enabled?255:105);
+        float x=rect.centerX(),y=rect.centerY(),arm=dp(8);
+        canvas.drawLine(x-arm,y,x+arm,y,paint);
+        if(add) canvas.drawLine(x,y-arm,x,y+arm,paint);
+        paint.setAlpha(255);
+    }
+    private RectF placeLabel(float x,float y,float width,float height,float w,float topLimit,float bottomLimit,List<RectF> used) {
         float gap=dp(20);
         float[][] candidates={{x-width/2,y-gap-height},{x-width/2,y+gap},
                 {x+gap,y-height/2},{x-gap-width,y-height/2}};
         RectF best=null;
         for(float[] candidate:candidates) {
             float left=Math.max(dp(4),Math.min(w-width-dp(4),candidate[0]));
-            float top=Math.max(dp(4),Math.min(h-height-dp(4),candidate[1]));
+            float top=Math.max(topLimit+dp(4),Math.min(bottomLimit-height-dp(4),candidate[1]));
             RectF box=new RectF(left,top,left+width,top+height);
             boolean overlaps=false;
             for(RectF other:used) if(RectF.intersects(box,other)) overlaps=true;
@@ -241,28 +251,47 @@ public final class OrderMapView extends View {
         canvas.drawPath(arrow,paint);
     }
 
-    public void fitCity() { zoom=1; panX=0; panY=0; invalidate(); }
+    public void fitCity() {
+        boolean couldZoomIn=canZoomIn(),couldZoomOut=canZoomOut();
+        zoom=1; panX=0; panY=0; invalidate();
+        notifyZoomActions(couldZoomIn,couldZoomOut);
+    }
     public void zoomIn() { changeZoom(1.25f); }
     public void zoomOut() { changeZoom(.8f); }
     private void changeZoom(float factor) {
+        boolean couldZoomIn=canZoomIn(),couldZoomOut=canZoomOut();
         float next=Math.max(1,Math.min(4,zoom*factor));
         float ratio=next/zoom; panX*=ratio; panY*=ratio; zoom=next;
         if(zoom==1) { panX=0; panY=0; }
         invalidate();
+        notifyZoomActions(couldZoomIn,couldZoomOut);
     }
-    private int hit(float x,float y) { return minus.contains(x,y)?1:plus.contains(x,y)?2:fit.contains(x,y)?3:0; }
+    private void notifyZoomActions(boolean couldZoomIn,boolean couldZoomOut) {
+        if(couldZoomIn!=canZoomIn()||couldZoomOut!=canZoomOut())
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+    }
+    private int hit(float x,float y) {
+        return canZoomOut()&&minus.contains(x,y)?1:canZoomIn()&&plus.contains(x,y)?2:0;
+    }
+    private void disallowParentScroll(boolean disallow) {
+        if(getParent()!=null) getParent().requestDisallowInterceptTouchEvent(disallow);
+    }
     @Override public boolean onTouchEvent(MotionEvent event) {
-        if(points.isEmpty()) return false;
+        if(points.isEmpty()||!isEnabled()) {
+            pressedControl=0; pinching=false; disallowParentScroll(false); return false;
+        }
         int action=event.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN) {
+            updateControlBounds(); pinching=false;
             downX=event.getX(); downY=event.getY(); pressedControl=hit(downX,downY);
-            // The parent may intercept ordinary one-finger scrolling over the map.
+            // Only a live button owns a one-finger touch; the rest remains scrollable.
+            disallowParentScroll(pressedControl!=0);
             return true;
         }
         if(action==MotionEvent.ACTION_POINTER_DOWN&&event.getPointerCount()==2) {
             pinching=true; pressedControl=0;
             pinchDistance=distance(event); pinchX=midX(event); pinchY=midY(event);
-            getParent().requestDisallowInterceptTouchEvent(true); return true;
+            disallowParentScroll(true); return true;
         }
         if(action==MotionEvent.ACTION_MOVE) {
             if(pinching&&event.getPointerCount()>=2) {
@@ -270,20 +299,25 @@ public final class OrderMapView extends View {
                 if(pinchDistance>0) changeZoom(nextDistance/pinchDistance);
                 panX+=x-pinchX; panY+=y-pinchY;
                 pinchDistance=nextDistance; pinchX=x; pinchY=y; invalidate();
-            } else if(Math.hypot(event.getX()-downX,event.getY()-downY)>touchSlop) pressedControl=0;
+            } else if(pressedControl!=0&&(Math.hypot(event.getX()-downX,event.getY()-downY)>touchSlop
+                    ||pressedControl!=hit(event.getX(),event.getY()))) {
+                pressedControl=0; disallowParentScroll(false);
+            }
             return true;
         }
         if(action==MotionEvent.ACTION_POINTER_UP) {
-            pinching=false; getParent().requestDisallowInterceptTouchEvent(false); return true;
+            pinching=false; disallowParentScroll(false); return true;
         }
         if(action==MotionEvent.ACTION_UP) {
             if(!pinching&&pressedControl!=0&&pressedControl==hit(event.getX(),event.getY())) {
                 int control=pressedControl; performClick();
-                if(control==1) zoomOut(); else if(control==2) zoomIn(); else fitCity();
+                if(control==1) zoomOut(); else if(control==2) zoomIn();
             }
-            pressedControl=0; pinching=false; getParent().requestDisallowInterceptTouchEvent(false); return true;
+            pressedControl=0; pinching=false; disallowParentScroll(false); return true;
         }
-        if(action==MotionEvent.ACTION_CANCEL) { pressedControl=0; pinching=false; return true; }
+        if(action==MotionEvent.ACTION_CANCEL) {
+            pressedControl=0; pinching=false; disallowParentScroll(false); return true;
+        }
         return super.onTouchEvent(event);
     }
     private static float distance(MotionEvent event) {
@@ -294,15 +328,15 @@ public final class OrderMapView extends View {
     @Override public boolean performClick() { super.performClick(); return true; }
     @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
         super.onInitializeAccessibilityNodeInfo(info);
-        if(points.isEmpty()) return;
-        info.addAction(new AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,"Увеличить карту"));
-        info.addAction(new AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,"Уменьшить карту"));
+        if(points.isEmpty()||!isEnabled()) return;
+        if(canZoomIn()) info.addAction(new AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,"Увеличить карту"));
+        if(canZoomOut()) info.addAction(new AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,"Уменьшить карту"));
         info.addAction(new AccessibilityNodeInfo.AccessibilityAction(FIT_ACTION,"Показать весь город"));
     }
     @Override public boolean performAccessibilityAction(int action,Bundle args) {
-        if(action==AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) { zoomIn(); return true; }
-        if(action==AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) { zoomOut(); return true; }
-        if(action==FIT_ACTION) { fitCity(); return true; }
+        if(action==AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) { if(!canZoomIn()) return false; zoomIn(); return true; }
+        if(action==AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) { if(!canZoomOut()) return false; zoomOut(); return true; }
+        if(action==FIT_ACTION) { if(points.isEmpty()||!isEnabled()) return false; fitCity(); return true; }
         return super.performAccessibilityAction(action,args);
     }
 }
