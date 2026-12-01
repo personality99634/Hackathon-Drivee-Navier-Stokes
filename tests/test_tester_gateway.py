@@ -258,6 +258,54 @@ def test_two_testers_reach_real_backend_as_different_drivers(replay, tmp_path, c
         assert token1 != token2
 
 
+def test_driver_map_through_gateway_is_authenticated_read_only_and_personal(
+    replay, tmp_path, config
+):
+    backend = replay["client"]
+    forwarded = []
+
+    def forward(origin, method, path, query, body, headers):
+        forwarded.append((method, path))
+        result = backend.request(
+            method, path + ("?" + query if query else ""), content=body, headers=headers
+        )
+        return (
+            result.status_code,
+            result.content,
+            {"Content-Type": result.headers["content-type"]},
+        )
+
+    with TestClient(
+        create_gateway(config, tmp_path / "map-sessions.db", transport=forward)
+    ) as client:
+        assert client.get("/demo/map").status_code == 401
+        assert not forwarded
+        first = {"Authorization": "Bearer " + exchange(client).json()["access_token"]}
+        second = {
+            "Authorization": "Bearer "
+            + exchange(client, "23358", "second-personal-invite-456").json()[
+                "access_token"
+            ]
+        }
+        assert (
+            client.post(
+                "/demo/state", json={"zone": "2", "status": "available"}, headers=second
+            ).status_code
+            == 200
+        )
+        own = client.get("/demo/map", headers=first)
+        other = client.get("/demo/map", headers=second)
+        assert own.status_code == other.status_code == 200
+        assert own.json()["zones"] == other.json()["zones"]
+        assert own.json()["driver_zone"] == "1"
+        assert other.json()["driver_zone"] == "2"
+        assert "source_database" not in own.text
+        before = len(forwarded)
+        assert client.post("/demo/map", headers=first, json={}).status_code == 404
+        assert client.get("/demo/map/admin", headers=first).status_code == 404
+        assert len(forwarded) == before
+
+
 def test_smart_offer_round_trip_through_gateway_keeps_driver_ownership(
     replay, tmp_path, config
 ):

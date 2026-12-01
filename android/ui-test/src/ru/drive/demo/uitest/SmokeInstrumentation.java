@@ -66,7 +66,9 @@ public final class SmokeInstrumentation extends Instrumentation {
             assertNavigationCentered(); pass("orders_navigation_glyphs_centered");
             assertNotificationSwitch(); pass("notification_toggle_independent_from_trip");
             testDistrictControls();
-            confirmAIPriceWithoutAccepting(); pass("feed_ai_offer_confirmation");
+            openFirstOrder("available_orders"); assertOrderDetails();
+            confirmAIPriceWithoutAccepting(); pass("details_ai_offer_confirmation");
+            clickId("order_details_close");
 
             clickId("income_tab"); await(() -> rideCount() >= 0, 10000, "Income summary not visible");
             int originalRides = rideCount(); assertNavigationCentered(); pass("income_navigation_glyphs_centered");
@@ -124,10 +126,12 @@ public final class SmokeInstrumentation extends Instrumentation {
             pass("district_change_blocked_during_trip"); clickId("orders_tab");
             assertNotificationSwitch(); pass("notification_toggle_during_trip");
             pass("accept_order_at_displayed_ai_price"); screenshot("active_trip");
-            clickText("После высадки", true); awaitResult("После высадки"); pass("after_dropoff_forecast"); screenshot("assistant_after_dropoff"); back();
-            clickText("Завершить", true); clickText("Завершить", false);
-            await(() -> findId("assistant_result") != null || findId("trip_status") == null, 45000, "Trip did not complete");
-            pause(500); if (findId("assistant_result") != null) back();
+            openFirstOrder("active_orders");
+            clickId("order_details_after_dropoff"); awaitResult("После высадки"); pass("after_dropoff_forecast"); screenshot("assistant_after_dropoff"); back();
+            openFirstOrder("active_orders"); clickId("order_details_complete"); clickText("Завершить", false);
+            await(() -> findId("order_details") == null && findId("trip_status") == null, 45000, "Trip did not complete");
+            pause(500); assertTrue(findId("assistant_result") == null, "Completion unexpectedly opened an after-dropoff recommendation");
+            pass("no_automatic_after_dropoff_popup");
             clickId("income_tab"); await(() -> rideCount() == originalRides + 1, 45000, "Income ride count did not increment");
             pass("complete_trip_and_income_increment"); screenshot("income_after_completed_trip");
             clickText("Итог дня с помощником", true); awaitResult("Итог дня");
@@ -188,9 +192,10 @@ public final class SmokeInstrumentation extends Instrumentation {
                         assertTrue(Double.isFinite(current) && current >= previous, "Pickup distances not ordered nearest first");
                         previous = current;
                     }
-                    if (onTrip) for (String id : new String[]{"order_actions_accept", "order_actions_custom", "order_actions_ai_propose"}) {
+                    assertTrue(card.isClickable(), "Order card must open details when tapped");
+                    for (String id : new String[]{"order_actions_accept", "order_actions_custom", "order_actions_ai_propose", "trip_skip", "order_details_complete"}) {
                         View action = card.findViewById(resource(id));
-                        assertTrue(action != null && !action.isEnabled(), "Open order action enabled during a trip: " + id);
+                        assertTrue(action == null, "Feed card still contains an action: " + id);
                     }
                 }
             } catch (Throwable error) { failure[0] = error; }
@@ -198,6 +203,27 @@ public final class SmokeInstrumentation extends Instrumentation {
         if (failure[0] != null) throw new IllegalStateException(failure[0].getMessage(), failure[0]);
     }
     private int resource(String name) { return activity.getResources().getIdentifier(name, "id", "ru.drive.demo"); }
+    private void openFirstOrder(String containerId) throws Exception {
+        runOnMainSync(() -> {
+            ViewGroup group = (ViewGroup)activity.findViewById(resource(containerId));
+            assertTrue(group != null && group.getChildCount() > 0, "No order in " + containerId);
+            group.getChildAt(0).performClick();
+        });
+        await(() -> findId("order_details") != null, 10000, "Order details did not open");
+    }
+    private void assertOrderDetails() throws Exception {
+        AccessibilityNodeInfo map = findId("order_details_map");
+        assertTrue(map != null && map.getContentDescription() != null, "Accessible city map missing from order details");
+        AccessibilityNodeInfo accept = findId("order_actions_accept"), ai = findId("order_actions_ai_propose"), custom = findId("order_actions_custom");
+        assertTrue(accept != null && ai != null && custom != null, "Pinned order actions missing");
+        Rect a = new Rect(), b = new Rect(), c = new Rect();
+        accept.getBoundsInScreen(a); ai.getBoundsInScreen(b); custom.getBoundsInScreen(c);
+        assertTrue(a.bottom <= b.top && b.bottom <= c.top, "AI offer must be directly below accept, followed by custom price");
+        assertTrue(a.left == b.left && a.right == b.right && b.left == c.left && b.right == c.right,
+                "Order detail actions must have the same full width");
+        assertTrue(ai.getText().toString().startsWith("Предложить AI-ставку "), "AI price missing from proposal action");
+        pass("order_details_map_and_pinned_action_order"); screenshot("order_details_city_map");
+    }
     /** Measure the actual Android text layout, rather than merely comparing full-width view bounds. */
     private void assertNavigationCentered() throws Exception {
         final Throwable[] failure = new Throwable[1];
@@ -253,6 +279,8 @@ public final class SmokeInstrumentation extends Instrumentation {
         return proposal;
     }
     private String aiPriceFor(AccessibilityNodeInfo proposal) {
+        if (proposal.getText() != null && proposal.getText().toString().startsWith("Предложить AI-ставку "))
+            return proposal.getText().toString().replace("Предложить AI-ставку ", "");
         AccessibilityNodeInfo price = find(proposal.getParent(), "ru.drive.demo:id/order_ai_price", null, false);
         assertTrue(price != null && price.getText() != null, "AI offer has no matching displayed price");
         String value = price.getText().toString().replace("AI ставка: ", "");

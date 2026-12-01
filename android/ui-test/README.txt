@@ -19,23 +19,28 @@ the test needs available AI-priced offers and does not fabricate them.
 Run against that isolated server:
   .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
 
-UI regression checks for APK 1.8:
+UI regression checks for APK 1.10:
   - Verify every available card is included in the displayed count and pickup
     distances are ordered nearest first, with unknown distances last. Check
     that the active trip has its own section before the available feed and
-    all normal Accept, Custom price, and AI proposal actions stay disabled
-    during that trip. Smart-offer reservation uses its separate controls.
+    feed cards contain no action buttons and open order details on tap.
+    Smart-offer reservation uses its separate controls.
   - Measure real TextView line glyph centers and compare them with icon centers
     for all five navigation items, including District.
-  - Verify the inline AI price remains read-only, with a Propose button to its
-    right; both appear above the adjacent Accept and Custom price buttons.
-    The old separate AI bid calculation button must be absent.
+  - Open a large order sheet and verify the accessible city map is present.
+    Accept, AI proposal, and Custom price are pinned below the scrollable
+    information, in that exact order and at the same full width. The AI price
+    is visible in the proposal button; the map marks the driver and A/B zones.
+    The profitable-orders assistant popup keeps its existing inline AI price
+    with a Propose button above its adjacent Accept and Custom price actions.
   - Open/cancel acceptance, open custom price, reject a zero price, request the
     AI quote through the assistant, and open/cancel AI proposal confirmation
-    from both the feed and the profitable-orders popup.
+    from both the order-details sheet and the profitable-orders popup.
   - Propose the displayed AI price from the popup, accept it through the real
     API, verify the accepted trip retains that price, and complete the trip.
     Missing AI prices and already accepted orders must not allow an AI proposal.
+    The active-trip sheet retains the manual after-dropoff forecast. Completing
+    the trip closes its sheet and does not open an automatic recommendation.
   - Toggle notifications both before and during a trip and assert that the
     independent trip state does not change. The removed top notification banner
     must remain absent with notifications enabled as well as disabled.

@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <style name="OrderSheetAnimation">
+        <item name="android:windowEnterAnimation">@anim/order_sheet_in</item>
+        <item name="android:windowExitAnimation">@anim/order_sheet_out</item>
+    </style>
     <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#28B6ED</item>

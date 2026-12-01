@@ -26,6 +26,7 @@ from pydantic import Field, model_validator
 from ..data import DataError, identifier, timestamp
 from .api import create_backend
 from .archive_replay import load_archive_examples, select_examples
+from .demo_map import DriverMap
 from .order_feed import pickup_order_key, usable_pickup
 from .schemas import (
     BidInput,
@@ -775,6 +776,7 @@ def create_demo_app(
     else:
         runtime = DemoRuntime(app, simulated_at)
     app.state.demo = runtime
+    app.state.demo_map = DriverMap(runtime)
     app.state.demo_client_seen = {}
     if admin_key:
         if not replay or len(admin_key) < 32:
@@ -811,6 +813,10 @@ def create_demo_app(
     @app.get("/demo/session")
     def session(current=Depends(driver)):
         return runtime.session(current)
+
+    @app.get("/demo/map")
+    def driver_map(current=Depends(driver)):
+        return app.state.demo_map.snapshot(current)
 
     @app.post("/demo/notifications")
     def notifications(request: NotificationsRequest, current=Depends(driver)):

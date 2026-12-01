@@ -58,7 +58,7 @@ public final class MainActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newFixedThreadPool(3);
     private SharedPreferences preferences;
-    private ApiClient api, connectionClient;
+    private ApiClient api, connectionClient, orderDialogClient;
     private FrameLayout root, bodyFrame, drawer;
     private LinearLayout screen, header, content, bottom;
     private ScrollView contentScroll;
@@ -67,7 +67,14 @@ public final class MainActivity extends Activity {
     private VoiceIndicator mainVoiceIndicator, sheetVoiceIndicator;
     private JSONObject session = new JSONObject(), income = new JSONObject();
     private JSONArray orders = new JSONArray();
-    private Dialog currentSheet, connectionDialog, orderDialog;
+    private Dialog currentSheet, connectionDialog, orderDialog, orderDetailsDialog;
+    private String detailOrderId = "", detailRunId = "", orderDialogRunId = "", mapError = "";
+    private LinearLayout detailContent, detailActions;
+    private ScrollView detailScroll;
+    private OrderMapView detailMap;
+    private JSONObject mapLayout;
+    private ApiClient mapClient;
+    private boolean mapLoading;
     private MediaPlayer player;
     private File audioFile;
     private VoiceController voice;
@@ -216,6 +223,8 @@ public final class MainActivity extends Activity {
         if (currentSheet != null) currentSheet.dismiss();
         if (connectionDialog != null) connectionDialog.dismiss();
         if (orderDialog != null) orderDialog.dismiss();
+        closeOrderDetails();
+        mapLoading = false;
         super.onStop();
     }
     @Override protected void onDestroy() { voice.close(); executor.shutdownNow(); super.onDestroy(); }
@@ -247,6 +256,13 @@ public final class MainActivity extends Activity {
         ApiClient client = api;
         work(() -> new JSONObject[]{client.get("/demo/session"), client.get("/demo/orders"), client.get("/demo/income")}, result -> {
             if (revision != stateRevision) { refreshing = false; refresh(); return; }
+            String sessionRun = result[0].optString("run_id"), ordersRun = result[1].optString("run_id"), incomeRun = result[2].optString("run_id");
+            if ((!sessionRun.isEmpty() && !ordersRun.isEmpty() && !sessionRun.equals(ordersRun))
+                    || (!sessionRun.isEmpty() && !incomeRun.isEmpty() && !sessionRun.equals(incomeRun))) {
+                refreshing = false; clearSessionViews(); errorText = "Период симуляции изменился. Обновляем заказы…"; render();
+                handler.postDelayed(() -> { if (visible && api == client) refresh(); }, 500);
+                return;
+            }
             refreshing = false; connected = true; errorText = "";
             String previousRun = session.optString("run_id");
             session = result[0]; orders = result[1].optJSONArray("orders"); income = result[2];
@@ -255,10 +271,12 @@ public final class MainActivity extends Activity {
                     || !notificationsEnabled())) closeSmartOffer();
             if (orders == null) orders = new JSONArray();
             if (drawer == null) render();
+            updateOrderDetails();
+            loadCityMap(false);
             ensureVoiceStarted(true);
         }, error -> {
             if (revision != stateRevision) { refreshing = false; refresh(); return; }
-            refreshing = false; connected = false; errorText = readable(error); voice.stop(); render();
+            refreshing = false; connected = false; errorText = readable(error); voice.stop(); render(); updateOrderDetails();
         });
     }
 
@@ -339,6 +357,7 @@ public final class MainActivity extends Activity {
         if (order == null || offer.optDouble("ttl_seconds") <= 0) return;
         closeSmartOffer();
         if (orderDialog != null) orderDialog.dismiss();
+        closeOrderDetails();
         dismissSheet(); holdVoice("Смарт-уведомление • озвучиваем заказ");
         smartOffer = offer; smartSubmitting = false;
         preferences.edit().putString("last_smart_offer", offer.optString("id")).apply();
@@ -643,6 +662,9 @@ public final class MainActivity extends Activity {
     }
     private void orderCard(LinearLayout parent, JSONObject order) {
         LinearLayout card = card(parent); card.setContentDescription("Заказ " + order.optString("order_id"));
+        card.setId(R.id.order_card);
+        card.setClickable(true); card.setFocusable(true);
+        card.setOnClickListener(v -> showOrderDetails(order.optString("order_id")));
         boolean accepted = "accepted".equals(order.optString("status"));
         LinearLayout headline = row();
         boolean archived = "csv_replay".equals(order.optString("source_kind"))
@@ -668,7 +690,6 @@ public final class MainActivity extends Activity {
                 : "Расстояние до подачи неизвестно", 12, MUTED, false);
         pickup.setId(R.id.order_pickup); card.addView(pickup);
         card.addView(text(accepted ? "Принятая цена" : "Цена пассажира", 11, MUTED, false));
-        priceComparison(card, order);
         LinearLayout badges = row();
         if (order.has("payment") && !order.isNull("payment") && !order.optString("payment").isEmpty()) badges.addView(chip(order.optString("payment"), SURFACE, TEXT));
         if (order.has("service") && !order.isNull("service") && !order.optString("service").isEmpty()) {
@@ -676,31 +697,159 @@ public final class MainActivity extends Activity {
         }
         if (badges.getChildCount() > 0) card.addView(badges);
         String comment = order.optString("comment"); if (!comment.isEmpty()) paragraph(card, comment, TEXT);
+        TextView hint = text("Нажмите, чтобы открыть заказ и карту  ›", 11, MUTED, false);
+        hint.setPadding(0, dp(8), 0, 0); card.addView(hint);
+    }
+
+    private void showOrderDetails(String orderId) {
+        if (!requireConnection() || findOrder(orderId) == null) return;
+        closeOrderDetails(); dismissSheet(); stopSpeechPlayback();
+        holdVoice("Подробности заказа • микрофон на паузе");
+        detailOrderId = orderId; detailRunId = session.optString("run_id"); selectedOrder = orderId;
+        Dialog dialog = new Dialog(this); dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        orderDetailsDialog = dialog;
+        LinearLayout wrapper = column(); wrapper.setId(R.id.order_details);
+        wrapper.setBackground(background(BG, 22, 0)); wrapper.setPadding(dp(16), dp(12), dp(16), dp(8));
+        View handle = new View(this); handle.setBackground(background(MUTED, 2, 0));
+        LinearLayout.LayoutParams handleParams = new LinearLayout.LayoutParams(dp(38), dp(4));
+        handleParams.gravity = Gravity.CENTER_HORIZONTAL; handleParams.bottomMargin = dp(12); wrapper.addView(handle, handleParams);
+        TextView title = text("Заказ", 25, TEXT, true); title.setPadding(0, 0, 0, dp(10)); wrapper.addView(title);
+        detailScroll = new ScrollView(this); detailScroll.setFillViewport(false);
+        detailContent = column(); detailScroll.addView(detailContent);
+        wrapper.addView(detailScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        detailActions = column(); wrapper.addView(detailActions);
+        TextView close = button("Закрыть", SURFACE, TEXT, v -> closeOrderDetails());
+        close.setId(R.id.order_details_close); wrapper.addView(close);
+        dialog.setContentView(wrapper);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawableResource(android.R.color.transparent); window.setGravity(Gravity.BOTTOM);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND); window.setDimAmount(.6f);
+            window.setWindowAnimations(R.style.OrderSheetAnimation);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        dialog.setOnDismissListener(d -> {
+            if (orderDetailsDialog != dialog) return;
+            orderDetailsDialog = null; detailOrderId = ""; detailRunId = ""; detailContent = null; detailScroll = null; detailActions = null; detailMap = null;
+            resumeVoice();
+        });
+        dialog.show();
+        if (window != null) window.setLayout(-1, (int)(getResources().getDisplayMetrics().heightPixels * .93));
+        updateOrderDetails(); loadCityMap(true);
+    }
+
+    private void closeOrderDetails() {
+        Dialog dialog = orderDetailsDialog;
+        orderDetailsDialog = null; detailOrderId = ""; detailRunId = ""; detailContent = null; detailScroll = null; detailActions = null; detailMap = null;
+        if (dialog != null) { dialog.dismiss(); resumeVoice(); }
+    }
+
+    /** Geometry belongs to the paired server; driver/order markers always use the current session. */
+    private void loadCityMap(boolean retry) {
+        if (api == null || !connected) return;
+        if (mapClient != api) { mapClient = api; mapLayout = null; mapLoading = false; mapError = ""; }
+        if (mapLoading || mapLayout != null || (!retry && !mapError.isEmpty())) return;
+        mapLoading = true; mapError = ""; ApiClient client = api;
+        work(() -> client.get("/demo/map"), result -> {
+            if (client != api || mapClient != client) return;
+            mapLoading = false; mapLayout = result; updateOrderDetails();
+        }, error -> {
+            if (client != api || mapClient != client) return;
+            mapLoading = false; mapError = "Не удалось загрузить карту. " + readable(error); updateOrderDetails();
+        });
+    }
+
+    private void updateOrderDetails() {
+        if (orderDetailsDialog == null || detailContent == null) return;
+        JSONObject order = findOrder(detailOrderId);
+        if (order == null || !detailRunId.equals(session.optString("run_id"))) {
+            if (orderDialog != null) orderDialog.dismiss();
+            closeOrderDetails(); toast("Заказ больше не доступен в текущей ленте"); return;
+        }
+        final int scrollY = detailScroll.getScrollY();
+        LinearLayout panel = detailContent; panel.removeAllViews(); detailActions.removeAllViews();
+        boolean accepted = "accepted".equals(order.optString("status"));
+        if (detailMap == null) detailMap = new OrderMapView(this);
+        OrderMapView map = detailMap; map.setId(R.id.order_details_map);
+        map.setData(mapClient == api ? mapLayout : null, session.optString("zone"), order.optString("from_zone"), order.optString("to_zone"));
+        panel.addView(map, new LinearLayout.LayoutParams(-1, dp(260)));
+        if (mapLayout == null || mapClient != api) {
+            TextView status = text(mapError.isEmpty() ? "Загружаем схему города…" : mapError, 12, MUTED, false);
+            status.setPadding(0, dp(8), 0, dp(8)); panel.addView(status);
+            if (!mapError.isEmpty()) panel.addView(button("Повторить загрузку карты", SURFACE, CYAN, v -> loadCityMap(true)));
+        }
+        paragraph(panel, "Вы — район " + session.optString("zone", "—") + " · А — подача · Б — высадка\n"
+                + "Схема районов по CSV. Линии показывают связь точек, а не автомобильный маршрут.", MUTED);
+        detailRoute(panel, "А", order.optString("from_label", "Район " + order.optString("from_zone")), CYAN);
+        detailRoute(panel, "Б", order.optString("to_label", "Район " + order.optString("to_zone")), LIME);
+        if (accepted || order.optBoolean("profitable")) panel.addView(chip(accepted ? "В поездке" : "Выгодный", accepted ? ROSE : LIME, CARD));
+        metric(panel, accepted ? "Принятая цена" : "Цена пассажира", money(order.optDouble("offered_price")));
+        TextView ai = text("AI ставка: " + optionalMoney(order, "ai_recommended_price"), 17, CYAN, true);
+        ai.setId(R.id.order_ai_price); panel.addView(ai);
+        String comment = order.optString("comment"); if (!comment.isEmpty()) paragraph(panel, comment, TEXT);
+        boolean archived = "csv_timeline".equals(order.optString("source_kind")) || "csv_replay".equals(order.optString("source_kind"));
+        if (!archived && order.has("passenger_name") && !order.isNull("passenger_name") && !order.optString("passenger_name").isEmpty())
+            metric(panel, "Пассажир", order.optString("passenger_name"));
+        double rating = order.optDouble("rating", Double.NaN);
+        if (Double.isFinite(rating)) metric(panel, "Рейтинг пассажира", "★ " + number(rating, 1)
+                + (order.has("rating_count") && !order.isNull("rating_count") ? " (" + order.optInt("rating_count") + ")" : ""));
+        double pickupKm = order.optDouble("pickup_km", Double.NaN), pickupMinutes = order.optDouble("pickup_minutes", Double.NaN);
+        metric(panel, "До подачи", Double.isFinite(pickupKm) ? "≈ " + number(pickupKm, 1) + " км" : "Нет оценки");
+        metric(panel, "Время до подачи", Double.isFinite(pickupMinutes) ? "≈ " + number(pickupMinutes, 0) + " мин" : "Нет оценки");
         double tripMinutes = order.optDouble("trip_minutes", Double.NaN);
-        String tripEstimate = Double.isFinite(tripMinutes) ? Math.round(tripMinutes) + " мин в пути" : "Время в пути неизвестно";
-        double estimatedNet = order.optDouble("estimated_net", Double.NaN);
-        TextView estimate = text((Double.isFinite(estimatedNet) ? "≈ " + money(estimatedNet) + " после расходов"
-                : "Доход после расходов: нет оценки") + "  •  " + tripEstimate, 12, MUTED, false);
-        estimate.setPadding(0, dp(10), 0, dp(4)); card.addView(estimate);
+        metric(panel, "Время поездки", Double.isFinite(tripMinutes) ? "≈ " + number(tripMinutes, 0) + " мин" : "Нет оценки");
+        double tripKm = order.optDouble("trip_distance_km", Double.NaN);
+        metric(panel, "Длина поездки", Double.isFinite(tripKm) ? number(tripKm, 1) + " км" : "Нет данных");
+        metric(panel, "После расходов", optionalMoney(order, "estimated_net"));
+        metric(panel, "Оценка дохода в час", optionalMoney(order, "estimated_net_per_busy_hour"));
+        for (String key : new String[]{"payment", "service"}) {
+            if (order.has(key) && !order.isNull(key) && !order.optString(key).isEmpty())
+                metric(panel, key.equals("payment") ? "Оплата" : "Тип заказа", order.optString(key));
+        }
+        String sourceId = order.optString("source_order_id", order.optString("order_id"));
+        metric(panel, "Номер заказа", sourceId);
+        if (order.has("created_ts") && !order.isNull("created_ts")) metric(panel, "Создан", compactDate(order.optString("created_ts")));
+        if (order.has("estimated_dropoff_ts") && !order.isNull("estimated_dropoff_ts"))
+            metric(panel, "Расчётная высадка", compactDate(order.optString("estimated_dropoff_ts")));
         if (accepted) {
-            LinearLayout actions = row();
-            addEqual(actions, button("После высадки", SURFACE, TEXT, v -> askAfterDropoff(order)));
-            TextView finish = button("Завершить", LIME, CARD, v -> complete(order));
-            finish.setEnabled(!tripSkipping); addEqual(actions, finish);
-            card.addView(actions);
+            TextView finish = button("Завершить", LIME, CARD, v -> complete(findOrder(detailOrderId)));
+            finish.setId(R.id.order_details_complete); enable(finish, connected && !tripSkipping); detailActions.addView(finish);
+            TextView advice = button("После высадки", SURFACE, TEXT, v -> {
+                JSONObject latest = findOrder(detailOrderId); closeOrderDetails(); if (latest != null) askAfterDropoff(latest);
+            });
+            advice.setId(R.id.order_details_after_dropoff); enable(advice, connected && !tripSkipping); detailActions.addView(advice);
             if ("csv_timeline".equals(order.optString("source_kind"))) {
-                TextView skip = button("скип", SURFACE, CYAN, v -> skipToSmartOffer(order));
+                TextView skip = button("скип", SURFACE, CYAN, v -> skipToSmartOffer(findOrder(detailOrderId)));
                 skip.setId(R.id.trip_skip); skip.setTextSize(12);
                 skip.setContentDescription("Скип до смарт-уведомления или завершения поездки");
-                skip.setEnabled(!tripSkipping && !notificationsUpdating);
-                skip.setAlpha(tripSkipping || notificationsUpdating ? .45f : 1f);
-                LinearLayout.LayoutParams skipLayout = new LinearLayout.LayoutParams(dp(72), dp(48));
-                skipLayout.gravity = Gravity.START; skipLayout.topMargin = dp(8);
-                card.addView(skip, skipLayout);
+                enable(skip, connected && !tripSkipping && !notificationsUpdating);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(72), dp(48)); lp.topMargin = dp(8); lp.gravity = Gravity.START;
+                detailActions.addView(skip, lp);
             }
         } else {
-            orderActions(card, order);
+            boolean available = connected && orderUnavailableReason(order, true).isEmpty();
+            TextView accept = button("Принять за " + money(order.optDouble("offered_price")), LIME, CARD, v -> confirmAccept(findOrder(detailOrderId), null));
+            accept.setId(R.id.order_actions_accept); accept.setMinHeight(dp(56)); enable(accept, available); detailActions.addView(accept);
+            double aiPrice = order.optDouble("ai_recommended_price", Double.NaN);
+            TextView propose = button("Предложить AI-ставку " + optionalMoney(order, "ai_recommended_price"), SURFACE, CYAN,
+                    v -> { JSONObject latest = findOrder(detailOrderId); if (latest != null) confirmAccept(latest, latest.optDouble("ai_recommended_price", Double.NaN)); });
+            propose.setId(R.id.order_actions_ai_propose); propose.setMinHeight(dp(52)); enable(propose, available && validOfferPrice(aiPrice)); detailActions.addView(propose);
+            TextView custom = button("Своя цена", SURFACE, TEXT, v -> proposePrice(findOrder(detailOrderId)));
+            custom.setId(R.id.order_actions_custom); enable(custom, available); detailActions.addView(custom);
+            if (!available) paragraph(panel, connected ? orderUnavailableReason(order, true) : "Нет соединения с сервером", MUTED);
         }
+        final ScrollView scroll = detailScroll;
+        scroll.post(() -> { if (scroll == detailScroll) scroll.scrollTo(0, scrollY); });
+    }
+
+    private void enable(View view, boolean enabled) { view.setEnabled(enabled); view.setAlpha(enabled ? 1f : .45f); }
+
+    private void detailRoute(LinearLayout parent, String letter, String address, int color) {
+        LinearLayout row = row(); row.setPadding(0, dp(7), 0, dp(7));
+        TextView marker = text(letter, 14, CARD, true); marker.setGravity(Gravity.CENTER); marker.setBackground(background(color, 12, 0));
+        row.addView(marker, new LinearLayout.LayoutParams(dp(24), dp(24)));
+        TextView label = text(address, 17, TEXT, false); label.setPadding(dp(9), 0, 0, 0); label.setLineSpacing(dp(2), 1);
+        row.addView(label, new LinearLayout.LayoutParams(0, -2, 1)); parent.addView(row);
     }
 
     private void showIncome() {
@@ -872,24 +1021,28 @@ public final class MainActivity extends Activity {
     }
     private void showOrderDialog(AlertDialog dialog) {
         if (orderDialog != null) orderDialog.dismiss();
-        orderDialog = dialog;
+        orderDialog = dialog; orderDialogRunId = session.optString("run_id"); orderDialogClient = api;
         dialog.setOnDismissListener(closed -> { if (orderDialog == dialog) { orderDialog = null; resumeVoice(); } });
         dialog.show();
         if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
     }
     private void submitOrder(JSONObject order, Double price, AlertDialog dialog, TextView message) {
         if (!dialog.isShowing() || !requireConnection()) return;
+        if (orderDialogClient != api || !orderDialogRunId.equals(session.optString("run_id"))) {
+            dialog.dismiss(); toast("Подключение или период симуляции изменились. Откройте заказ заново."); refresh(); return;
+        }
+        if (!requireOrderAvailable(order)) { dialog.dismiss(); refresh(); return; }
         stateRevision++;
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false); dialog.setCancelable(false);
         message.setTextColor(MUTED); message.setText("Отправляем предложение…");
         ApiClient client = api;
         work(() -> client.post("/demo/orders/" + order.optString("order_id") + "/accept", price == null ? new JSONObject() : obj("price", price)), result -> {
-            dialog.dismiss(); closeSheet(); toast(price == null ? "Заказ принят в демонстрации" : "Ваша ставка принята в демонстрации"); refresh();
+            dialog.dismiss(); closeOrderDetails(); closeSheet(); toast(price == null ? "Заказ принят в демонстрации" : "Ваша ставка принята в демонстрации"); refresh();
         }, error -> {
             if (!dialog.isShowing()) return;
             if (error instanceof ApiClient.ApiException && ((ApiClient.ApiException)error).status == 409) {
-                dialog.dismiss(); closeSheet(); refresh(); showError(readable(error)); return;
+                dialog.dismiss(); closeOrderDetails(); closeSheet(); refresh(); showError(readable(error)); return;
             }
             message.setTextColor(ROSE); message.setText(readable(error));
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
@@ -914,7 +1067,7 @@ public final class MainActivity extends Activity {
     private boolean requireOrderAvailable(JSONObject order) {
         if (!requireConnection()) return false;
         JSONObject latest = order == null ? null : findOrder(order.optString("order_id"));
-        String reason = orderUnavailableReason(latest != null ? latest : order, true);
+        String reason = orderUnavailableReason(latest, true);
         if (!reason.isEmpty()) { toast(reason); return false; }
         return true;
     }
@@ -973,27 +1126,35 @@ public final class MainActivity extends Activity {
                 && Math.abs(price * 100 - Math.rint(price * 100)) <= .00001;
     }
     private void complete(JSONObject order) {
-        if (tripSkipping) return;
-        new AlertDialog.Builder(this).setTitle("Завершить поездку?")
+        if (tripSkipping || order == null || !"accepted".equals(order.optString("status"))) return;
+        final String orderId = order.optString("order_id"), runId = session.optString("run_id");
+        final ApiClient orderClient = api;
+        holdVoice("Подтвердите завершение • микрофон на паузе");
+        AlertDialog confirm = new AlertDialog.Builder(this).setTitle("Завершить поездку?")
                 .setMessage("Демонстрационное время продвинется до высадки. Заказ появится в доходах.")
-                .setNegativeButton("Отмена", null).setPositiveButton("Завершить", (dialog, which) ->
-                    mutate("/demo/orders/" + order.optString("order_id") + "/complete", new JSONObject(), result -> {
-                        refresh(); JSONObject recommendation = result.optJSONObject("recommendation");
-                        if (recommendation != null) showResult(recommendation, obj("action", "after_dropoff", "dropoff_zone", order.optString("to_zone"), "dropoff_ts", recommendation.optString("available_from")));
-                        else toast("Поездка завершена");
-                    })).show();
+                .setNegativeButton("Отмена", null).setPositiveButton("Завершить", (dialog, which) -> {
+                    JSONObject latest = findOrder(orderId);
+                    if (!requireConnection() || tripSkipping || orderClient != api || !runId.equals(session.optString("run_id"))
+                            || latest == null || !"accepted".equals(latest.optString("status"))) { refresh(); return; }
+                    stateRevision++; tripSkipping = true; updateOrderDetails();
+                    ApiClient client = api;
+                    work(() -> client.post("/demo/orders/" + orderId + "/complete", new JSONObject()), result -> {
+                        tripSkipping = false; closeOrderDetails(); refresh(); toast("Поездка завершена");
+                    }, error -> { tripSkipping = false; updateOrderDetails(); refresh(); showError(readable(error)); });
+                }).create();
+        showOrderDialog(confirm);
     }
     private void skipToSmartOffer(JSONObject order) {
-        if (!requireConnection() || tripSkipping || notificationsUpdating || zoneUpdating) return;
+        if (!requireConnection() || order == null || !"accepted".equals(order.optString("status")) || tripSkipping || notificationsUpdating || zoneUpdating) return;
         stateRevision++;
         tripSkipping = true;
-        stopSpeechPlayback(); holdVoice("Переходим к смарт-уведомлению…"); render();
+        stopSpeechPlayback(); holdVoice("Переходим к смарт-уведомлению…"); render(); updateOrderDetails();
         ApiClient client = api;
         work(() -> client.post("/demo/orders/" + order.optString("order_id") + "/skip", new JSONObject()), result -> {
             tripSkipping = false;
             put(session, "simulated_at", result.optString("simulated_at"));
             JSONObject offer = result.optJSONObject("smart_offer");
-            render(); refresh();
+            closeOrderDetails(); render(); refresh();
             if ("smart_offer".equals(result.optString("outcome")) && offer != null) {
                 showSmartOffer(offer);
             } else {
@@ -1001,7 +1162,7 @@ public final class MainActivity extends Activity {
                 toast("Подходящего смарт-уведомления нет. Поездка завершена");
             }
         }, error -> {
-            tripSkipping = false; render(); refresh(); resumeVoice(); showError(readable(error));
+            tripSkipping = false; render(); refresh(); updateOrderDetails(); resumeVoice(); showError(readable(error));
         });
     }
     private void mutate(String path, JSONObject body, Done<JSONObject> done) {
@@ -1037,10 +1198,11 @@ public final class MainActivity extends Activity {
                 if (token.isEmpty()) { message.setText("Сервер не выдал токен"); dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true); return; }
                 generation++; lastNotification = 0; refreshing = false; polling = false;
                 tripSkipping = false; notificationsUpdating = false; zoneUpdating = false; smartPolling = false;
-                closeSmartOffer(); queuedOrder = null;
+                clearSessionViews();
+                mapLayout = null; mapClient = null; mapError = ""; mapLoading = false;
                 voice.stop(); stopSpeechPlayback(); voiceBusy = false;
                 preferences.edit().putString("server", base).putString("driver", driverId).putString("token", token).apply();
-                api = new ApiClient(base, token); dialog.dismiss(); refresh();
+                api = new ApiClient(base, token); dialog.dismiss(); render(); refresh();
             }, error -> { message.setText(readable(error)); message.setTextColor(ROSE); dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true); });
         });
     }
@@ -1106,7 +1268,7 @@ public final class MainActivity extends Activity {
 
     private void ensureVoiceStarted(boolean allowInitialPermission) {
         if (smartDialog != null) return;
-        if (!visible || !connected || api == null || !voiceEnabled || voiceBusy || audioPending || player != null || orderDialog != null) return;
+        if (!visible || !connected || api == null || !voiceEnabled || voiceBusy || audioPending || player != null || orderDialog != null || orderDetailsDialog != null) return;
         if (voiceFailureClient != api) { voiceFailureClient = api; voiceFailures = 0; voiceRetryNotBefore = 0; }
         if (SystemClock.uptimeMillis() < voiceRetryNotBefore) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -1159,7 +1321,7 @@ public final class MainActivity extends Activity {
 
     private void resumeVoice() {
         if (smartDialog != null) { startSmartListening(); return; }
-        if (orderDialog != null && orderDialog.isShowing()) return;
+        if ((orderDialog != null && orderDialog.isShowing()) || orderDetailsDialog != null) return;
         voiceBusy = false;
         listeningForQuestion = false;
         handler.removeCallbacks(voiceAckReset); voiceAcknowledgedUntil = 0;
@@ -1476,6 +1638,16 @@ public final class MainActivity extends Activity {
     private static String optionalMoney(JSONObject object, String key) {
         double value = object.optDouble(key, Double.NaN);
         return Double.isFinite(value) ? money(value) : "Нет оценки";
+    }
+
+    /** Never display orders from the previous pairing or from a mixed simulation snapshot. */
+    private void clearSessionViews() {
+        connected = false;
+        voice.stop(); stopSpeechPlayback();
+        if (orderDialog != null) orderDialog.dismiss();
+        closeOrderDetails(); closeSmartOffer(); dismissSheet();
+        session = new JSONObject(); orders = new JSONArray(); income = new JSONObject(); queuedOrder = null; selectedOrder = "";
+        if (drawer != null) { root.removeView(drawer); drawer = null; }
     }
     private static String number(double value, int decimals) { if (Double.isNaN(value)) return "—"; return String.format(RU, "%." + decimals + "f", value); }
     private static String duration(double minutes) { return ((int)minutes / 60) + " ч " + ((int)minutes % 60) + " мин"; }
