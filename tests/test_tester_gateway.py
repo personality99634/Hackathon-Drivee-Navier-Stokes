@@ -127,6 +127,16 @@ def test_voice_payload_query_and_session_close_work_with_public_credentials(
         create_gateway(config, tmp_path / "sessions.db", transport=fake_upstream(calls))
     ) as client:
         token = exchange(client).json()["access_token"]
+        voice_body = {"smart_offer_id": "active-offer-123"}
+        assert (
+            client.post(
+                "/me/voice/sessions",
+                json=voice_body,
+                headers={"Authorization": "Bearer " + token},
+            ).status_code
+            == 200
+        )
+        assert json.loads(calls[-1][3]) == voice_body
         headers = {
             "Authorization": "Bearer " + token,
             "Content-Type": "application/octet-stream",
@@ -246,3 +256,62 @@ def test_two_testers_reach_real_backend_as_different_drivers(replay, tmp_path, c
             )
             assert client.get("/demo/orders", headers=headers).status_code == 200
         assert token1 != token2
+
+
+def test_smart_offer_round_trip_through_gateway_keeps_driver_ownership(
+    replay, tmp_path, config
+):
+    from test_smart_offers import begin
+
+    runtime = begin(replay, remaining=240)
+    backend = replay["client"]
+
+    def forward(origin, method, path, query, body, headers):
+        result = backend.request(method, path, content=body, headers=headers)
+        return (
+            result.status_code,
+            result.content,
+            {"Content-Type": result.headers["content-type"]},
+        )
+
+    with TestClient(
+        create_gateway(config, tmp_path / "smart-sessions.db", transport=forward)
+    ) as client:
+        assert client.get("/demo/smart-offer").status_code == 401
+        first = {"Authorization": "Bearer " + exchange(client).json()["access_token"]}
+        second = {
+            "Authorization": "Bearer "
+            + exchange(client, "23358", "second-personal-invite-456").json()[
+                "access_token"
+            ]
+        }
+        skip_path = "/demo/orders/100/skip"
+        assert client.post(skip_path, json={}).status_code == 401
+        before_skip = runtime._at()
+        assert client.post(skip_path, json={}, headers=second).status_code == 409
+        assert runtime._at() == before_skip
+        skipped = client.post(skip_path, json={}, headers=first)
+        assert skipped.status_code == 200, skipped.text
+        assert skipped.json()["outcome"] == "smart_offer"
+        assert skipped.json()["smart_offer"]["remaining_seconds"] == 180
+        offer_response = client.get("/demo/smart-offer", headers=first)
+        assert offer_response.status_code == 200
+        offer = offer_response.json()["offer"]
+        assert offer is not None
+        assert offer["id"] == skipped.json()["smart_offer"]["id"]
+        path = f"/demo/smart-offer/{offer['id']}/respond"
+        assert (
+            client.post(path, json={"action": "accept"}, headers=second).status_code
+            == 409
+        )
+        result = client.post(path, json={"text": "ставь двести"}, headers=first)
+        assert result.status_code == 200, result.text
+        assert result.json()["status"] == "queued"
+        assert result.json()["accepted_price"] == 200
+        assert runtime.active_order("23357")["order_id"] == "100"
+        assert (
+            client.get("/demo/smart-offer", headers=first).json()["queued_order"][
+                "order_id"
+            ]
+            == "101"
+        )

@@ -62,9 +62,10 @@ public final class SmokeInstrumentation extends Instrumentation {
             await(() -> findId("orders_tab") != null && findId("server_input") == null && !textOfId("demo_status").contains("Нет соединения")
                     && findText("Доступные заказы", false) != null, 45000, "Connection failed");
             pass("paired_real_server"); screenshot("orders");
+            assertOrderFeed(false); pass("all_orders_sorted_by_pickup_distance");
             assertNavigationCentered(); pass("orders_navigation_glyphs_centered");
             assertNotificationSwitch(); pass("notification_toggle_independent_from_trip");
-            testSimulationControls();
+            testDistrictControls();
             confirmAIPriceWithoutAccepting(); pass("feed_ai_offer_confirmation");
 
             clickId("income_tab"); await(() -> rideCount() >= 0, 10000, "Income summary not visible");
@@ -113,9 +114,14 @@ public final class SmokeInstrumentation extends Instrumentation {
             click(aiOffer); await(() -> findText("Предложить ставку AI?", false) != null, 10000, "AI offer confirmation missing");
             clickText("Предложить", false);
             await(() -> findId("trip_status") != null, 45000, "Order did not enter active trip state");
+            assertOrderFeed(true); pass("active_trip_separate_and_open_orders_read_only");
             assertTrue(findText(acceptedAIPrice, false) != null, "Accepted trip did not retain the displayed AI price");
             AccessibilityNodeInfo unavailableProposal = findId("order_actions_ai_propose");
             if (unavailableProposal != null) assertTrue(!unavailableProposal.isEnabled(), "Accepted order still allows another AI offer");
+            clickId("district_tab");
+            await(() -> findId("district_select") != null, 10000, "District tab missing during trip");
+            assertTrue(!findId("district_select").isEnabled(), "District change must be blocked during a trip");
+            pass("district_change_blocked_during_trip"); clickId("orders_tab");
             assertNotificationSwitch(); pass("notification_toggle_during_trip");
             pass("accept_order_at_displayed_ai_price"); screenshot("active_trip");
             clickText("После высадки", true); awaitResult("После высадки"); pass("after_dropoff_forecast"); screenshot("assistant_after_dropoff"); back();
@@ -129,10 +135,6 @@ public final class SmokeInstrumentation extends Instrumentation {
 
             clickId("assistant_button"); clickText("Пора ли сделать перерыв", true); awaitResult("Ритм работы");
             pass("break_recommendation"); screenshot("assistant_break"); back();
-            clickId("simulation_tab"); final String beforeAdvance = textOfId("simulation_current_time");
-            clickId("simulation_advance_1");
-            await(() -> !textOfId("simulation_current_time").equals(beforeAdvance), 45000, "CSV playback time did not advance");
-            pass("csv_playback_advance"); screenshot("simulation_after_advance");
             clickId("priority_tab"); assertTrue(findText("Этот раздел показан", true) != null, "Priority placeholder missing");
             clickId("payment_tab"); assertTrue(findText("Этот раздел показан", true) != null, "Payment placeholder missing");
             pass("remaining_tabs_are_placeholders"); clickId("orders_tab"); screenshot("orders_final");
@@ -157,12 +159,51 @@ public final class SmokeInstrumentation extends Instrumentation {
     private void quick(String action, String title, String name) throws Exception {
         clickId("assistant_button"); clickText(action, true); awaitResult(title); pass(name); screenshot("assistant_" + name); back();
     }
+    private void assertOrderFeed(boolean onTrip) throws Exception {
+        final Throwable[] failure = new Throwable[1];
+        runOnMainSync(() -> {
+            try {
+                ViewGroup active = (ViewGroup) activity.findViewById(resource("active_orders"));
+                ViewGroup available = (ViewGroup) activity.findViewById(resource("available_orders"));
+                TextView count = (TextView) activity.findViewById(resource("orders_count"));
+                TextView sort = (TextView) activity.findViewById(resource("orders_sort"));
+                assertTrue(active != null && available != null && count != null && sort != null, "Feed sections missing");
+                assertTrue(active.getChildCount() == (onTrip ? 1 : 0), "Active trip not separated from available orders");
+                ViewGroup container = (ViewGroup) active.getParent();
+                assertTrue(container == available.getParent() && container.indexOfChild(active) < container.indexOfChild(available),
+                        "Active trip must precede available orders");
+                assertTrue(Integer.parseInt(count.getText().toString()) == available.getChildCount(), "Available count differs from rendered cards");
+                assertTrue(sort.getText().toString().contains("По расстоянию до точки А"), "Distance sort explanation missing");
+                double previous = -1;
+                boolean unknownSeen = false;
+                for (int i = 0; i < available.getChildCount(); i++) {
+                    View card = available.getChildAt(i);
+                    TextView pickup = (TextView) card.findViewById(resource("order_pickup"));
+                    assertTrue(pickup != null, "Pickup distance missing");
+                    String distance = pickup.getText().toString();
+                    if (distance.equals("Расстояние до подачи неизвестно")) unknownSeen = true;
+                    else {
+                        assertTrue(!unknownSeen, "Known pickup distance appears after an unknown one");
+                        double current = Double.parseDouble(distance.split(" ")[0].replace(',', '.'));
+                        assertTrue(Double.isFinite(current) && current >= previous, "Pickup distances not ordered nearest first");
+                        previous = current;
+                    }
+                    if (onTrip) for (String id : new String[]{"order_actions_accept", "order_actions_custom", "order_actions_ai_propose"}) {
+                        View action = card.findViewById(resource(id));
+                        assertTrue(action != null && !action.isEnabled(), "Open order action enabled during a trip: " + id);
+                    }
+                }
+            } catch (Throwable error) { failure[0] = error; }
+        });
+        if (failure[0] != null) throw new IllegalStateException(failure[0].getMessage(), failure[0]);
+    }
+    private int resource(String name) { return activity.getResources().getIdentifier(name, "id", "ru.drive.demo"); }
     /** Measure the actual Android text layout, rather than merely comparing full-width view bounds. */
     private void assertNavigationCentered() throws Exception {
         final Throwable[] failure = new Throwable[1];
         runOnMainSync(() -> {
             try {
-                for (String id : new String[]{"orders_tab", "income_tab", "priority_tab", "payment_tab", "simulation_tab"}) {
+                for (String id : new String[]{"orders_tab", "income_tab", "priority_tab", "payment_tab", "district_tab"}) {
                     int resource = activity.getResources().getIdentifier(id, "id", "ru.drive.demo");
                     ViewGroup item = (ViewGroup) activity.findViewById(resource);
                     assertTrue(item != null && item.getChildCount() == 2, "Missing icon/label pair: " + id);
@@ -252,21 +293,25 @@ public final class SmokeInstrumentation extends Instrumentation {
                 && findId("status_button").isChecked() == before, 45000, "Notification preference did not restore");
     }
 
-    private void testSimulationControls() throws Exception {
-        clickId("simulation_tab"); assertNavigationCentered();
-        await(() -> findId("simulation_play") != null, 10000, "Simulation controls missing");
-        if (textOfId("simulation_play").equals("Пауза")) {
-            clickId("simulation_play"); await(() -> textOfId("simulation_play").equals("Запустить"), 45000, "Simulation did not pause");
-        }
-        screenshot("simulation_paused");
-        clickId("simulation_speed_10");
-        await(() -> findId("simulation_speed_1") != null && findId("simulation_speed_1").isEnabled(), 45000, "Simulation speed request did not finish");
-        clickId("simulation_speed_1");
-        await(() -> findId("simulation_play") != null && findId("simulation_play").isEnabled(), 45000, "Simulation controls remained disabled");
-        for (int i = 0; findId("simulation_date") == null && i < 6; i++) { scrollForward(); pause(200); }
-        clickId("simulation_date"); back();
-        clickId("simulation_time"); back();
-        pass("csv_simulation_date_time_speed_pause_controls"); clickId("orders_tab");
+    private void testDistrictControls() throws Exception {
+        clickId("district_tab"); assertNavigationCentered();
+        await(() -> findId("district_select") != null && findId("district_select").isEnabled(),
+                10000, "District selector is missing or disabled for an available driver");
+        String original = textOfId("district_current_zone");
+        int current = Integer.parseInt(original.replace("Район ", "").trim());
+        String neighbor = "Район " + (current == 57 ? 56 : current + 1);
+        clickId("district_select"); clickText(neighbor, true);
+        await(() -> neighbor.equals(textOfId("district_current_zone")) && findId("district_select").isEnabled(),
+                45000, "Driver district did not change");
+        clickId("district_select"); clickText(original, true);
+        await(() -> original.equals(textOfId("district_current_zone")) && findId("district_select").isEnabled(),
+                45000, "Driver district did not restore");
+        assertTrue(findId("district_current_time") != null, "Read-only city time is missing");
+        for (String id : new String[]{"simulation_play", "simulation_speed_1", "simulation_speed_10", "simulation_speed_60",
+                "simulation_advance_1", "simulation_advance_5", "simulation_date", "simulation_time", "simulation_apply"})
+            assertTrue(activity.getResources().getIdentifier(id, "id", "ru.drive.demo") == 0,
+                    "Removed simulation control is still bundled: " + id);
+        pass("district_selector_without_clock_controls"); screenshot("driver_district"); clickId("orders_tab");
     }
     private void testAudio() throws Exception {
         clickText("▶  Прослушать ответ", true); pause(500);

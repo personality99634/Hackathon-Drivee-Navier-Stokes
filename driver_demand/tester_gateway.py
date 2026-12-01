@@ -27,10 +27,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 MAX_BODY = 128 * 1024
 CLIENT_ROUTES = {
     "GET": re.compile(
-        r"/(?:demo/(?:session|orders|income|simulation)|me/(?:profile|notifications|forecast|reports/\d{4}-\d{2}-\d{2}))"
+        r"/(?:demo/(?:session|orders|income|simulation|smart-offer)|me/(?:profile|notifications|forecast|reports/\d{4}-\d{2}-\d{2}))"
     ),
     "POST": re.compile(
-        r"/(?:demo/(?:state|notifications|simulation|scenario|orders/\d+/(?:accept|complete))|me/(?:assistant(?:/audio)?|speech|state|voice/sessions(?:/[A-Za-z0-9_-]{1,128}/audio)?|recommendations/[A-Za-z0-9_-]{1,128}/feedback|notifications/\d+/ack))"
+        r"/(?:demo/(?:state|notifications|simulation|scenario|orders/\d+/(?:accept|complete|skip)|smart-offer/[A-Za-z0-9_-]{1,128}/respond)|me/(?:assistant(?:/audio)?|speech|state|voice/sessions(?:/[A-Za-z0-9_-]{1,128}/audio)?|recommendations/[A-Za-z0-9_-]{1,128}/feedback|notifications/\d+/ack))"
     ),
     "PUT": re.compile(r"/me/profile"),
     "DELETE": re.compile(r"/me/voice/sessions/[A-Za-z0-9_-]{1,128}"),

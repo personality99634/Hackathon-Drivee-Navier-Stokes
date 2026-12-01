@@ -20,6 +20,9 @@ BLUE = "#76b9ff"
 GREEN = "#79dfa8"
 GOLD = "#ffc879"
 PURPLE = "#c4a0ff"
+ARCHIVE_ROUTE = "#8874a8"
+DRIVER_ROUTE = "#5d9f88"
+NEIGHBOR_LINK = "#6f9ec5"
 
 
 class CityMapView(ttk.Frame):
@@ -92,11 +95,18 @@ class CityMapView(ttk.Frame):
             takefocus=True,
         )
         self.canvas.pack(side="left", fill="both", expand=True)
-        sidebar = ttk.Frame(body, width=304, padding=(14, 0, 0))
+        sidebar = ttk.Frame(body, width=350, padding=(14, 0, 0))
         sidebar.pack(side="right", fill="y")
         sidebar.pack_propagate(False)
-        self.side_canvas = tk.Canvas(sidebar, bg=BG, highlightthickness=0)
-        sidebar_scroll = ttk.Scrollbar(sidebar, command=self.side_canvas.yview)
+        self.side_tabs = ttk.Notebook(sidebar)
+        self.side_tabs.pack(fill="both", expand=True)
+        detail_page = ttk.Frame(self.side_tabs)
+        legend_page = ttk.Frame(self.side_tabs)
+        self.side_tabs.add(detail_page, text="Объекты")
+        self.side_tabs.add(legend_page, text="Обозначения")
+        self._build_legend(legend_page)
+        self.side_canvas = tk.Canvas(detail_page, bg=BG, highlightthickness=0)
+        sidebar_scroll = ttk.Scrollbar(detail_page, command=self.side_canvas.yview)
         self.side_canvas.configure(yscrollcommand=sidebar_scroll.set)
         sidebar_scroll.pack(side="right", fill="y")
         self.side_canvas.pack(side="left", fill="both", expand=True)
@@ -177,7 +187,7 @@ class CityMapView(ttk.Frame):
                 bg=BG,
             ).pack(side="left", padx=(0, 10))
         ttk.Label(
-            legend, text="Ободок: клиенты · связи: CSV / клиент", foreground=MUTED
+            legend, text="Подробная легенда — вкладка «Обозначения» справа", foreground=MUTED
         ).pack(side="left", padx=(8, 0))
         self.hint = ttk.Label(
             self,
@@ -203,6 +213,53 @@ class CityMapView(ttk.Frame):
         self._set_info(
             "Центры районов восстановлены из расстояний. Это условная схема города, без улиц и географической привязки."
         )
+
+    def _build_legend(self, parent):
+        """A scrollable explanation outside the map, with matching symbols."""
+        canvas = tk.Canvas(parent, bg=BG, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(parent, command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        content = ttk.Frame(canvas, padding=(6, 10, 4, 10))
+        window = canvas.create_window((0, 0), window=content, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
+        content.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units"))
+        ttk.Label(content, text="Как читать карту", font=("Segoe UI Semibold", 14)).pack(anchor="w", pady=(0, 10))
+        entries = [
+            ("line", ARCHIVE_ROUTE, "Фиолетовая линия", "Поездка архивного водителя из CSV. Стрелка направлена из района А в район Б; слой «Поездки»."),
+            ("line", DRIVER_ROUTE, "Зелёная линия", "Текущая поездка водителя приложения; слой «Поездки»."),
+            ("dash", NEIGHBOR_LINK, "Синий пунктир", "Связь выбранного района с четырьмя ближайшими по расстояниям CSV; слой «Ближние связи». Это не дорога."),
+            ("thick", GOLD, "Толстая золотая линия", "Выбранный в списке ожидающий заказ или поездка архивного водителя."),
+            ("thick", GREEN, "Толстая зелёная линия", "Выбранная поездка водителя приложения."),
+            ("ring", BLUE, "Синий ободок", "В районе есть водители, ожидающие заказ. Их район — последнее известное состояние, а не GPS."),
+            ("ring", TEXT, "Белый ободок", "Выбранный сейчас район. Ободки обозначают маркеры, а не границы районов."),
+            ("halo", "#243d43", "Мягкая подсветка", "В районе есть открытые заказы. Точное количество — золотое число рядом с номером района."),
+        ]
+        for kind, color, title, description in entries:
+            item = ttk.Frame(content)
+            item.pack(fill="x", pady=(0, 12))
+            swatch = tk.Canvas(item, width=46, height=32, bg=BG, highlightthickness=0)
+            swatch.pack(side="left", anchor="n", padx=(0, 6))
+            if kind in {"line", "dash", "thick"}:
+                options = {"dash": (4, 4)} if kind == "dash" else {}
+                swatch.create_line(3, 15, 42, 15, fill=color, width=3 if kind == "thick" else 2, arrow="last", **options)
+            else:
+                swatch.create_oval(10, 2, 40, 30, outline=color if kind == "ring" else "", fill=color if kind == "halo" else BG, width=2)
+            words = ttk.Frame(item)
+            words.pack(side="left", fill="x", expand=True)
+            ttk.Label(words, text=title, font=("Segoe UI Semibold", 10), wraplength=240).pack(anchor="w")
+            ttk.Label(words, text=description, foreground=MUTED, wraplength=240, justify="left").pack(anchor="w", pady=(3, 0))
+        ttk.Label(content, text="Цвет круга — открытые заказы", font=("Segoe UI Semibold", 10), wraplength=280).pack(anchor="w")
+        for count, label in [(0, "0 · нет ожидающих заказов"), (1, "1 · один заказ"), (2, "2–4 · от двух до четырёх"), (5, "5+ · пять и больше")]:
+            tk.Label(content, text="●  " + label, fg=self.color(count) if count else MUTED, bg=BG, anchor="w").pack(anchor="w", pady=2)
+        ttk.Label(content, text="Номер внутри круга — район. А — подача, Б — высадка; петля означает поездку внутри одного района. Сетка — 5 км. Направление севера, улицы, границы и площадь районов в CSV не заданы.", foreground=MUTED, wraplength=280, justify="left").pack(anchor="w", pady=(12, 0))
+        def bind_scroll(widget):
+            widget.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units"))
+            for child in widget.winfo_children():
+                bind_scroll(child)
+        bind_scroll(content)
 
     def set_layout(self, layout, error=None):
         if error:
@@ -258,9 +315,11 @@ class CityMapView(ttk.Frame):
             )
             self.clock.configure(text=f"{str(sim['simulated_at'])[:19]}  ·  {state}")
             limits = snapshot.get("limits", {})
+            order_limit = limits.get("orders")
+            order_scope = f"показано до {order_limit} заказов" if order_limit else "все ожидающие заказы"
             self.hint.configure(
-                text="Колесо — масштаб · клик — район. Счётчики: весь город; строки заказов/поездок: "
-                f"до {limits.get('orders', 500)}/{limits.get('archive_active_trips', 500)}. Положение машин между событиями неизвестно."
+                text=f"Колесо — масштаб · клик — район · {order_scope}; поездки CSV: до {limits.get('archive_active_trips', 500)}. "
+                "Положение машин между событиями неизвестно."
             )
         else:
             self.clock.configure(text="КАРТА ГОРОДА · сервер выключен, событий нет")
@@ -273,11 +332,13 @@ class CityMapView(ttk.Frame):
             for z in (self.snapshot or {}).get("zones", [])
         }
 
-    def _clients(self, zone):
+    def _drivers(self, zone):
+        snapshot = self.snapshot or {}
+        drivers = snapshot.get("drivers", snapshot.get("clients", []))
         return [
             c
-            for c in (self.snapshot or {}).get("clients", [])
-            if str(c.get("zone")) == zone
+            for c in drivers
+            if str(c.get("zone")) == zone and c.get("status") in {"available", "idle"}
         ]
 
     @staticmethod
@@ -337,7 +398,7 @@ class CityMapView(ttk.Frame):
             c.create_line(0, y, w, y, fill="#1c2b3d", tags="grid")
         if self.show_links.get() and self.selected:
             for zone, _ in self.neighbors(self.selected):
-                self._link(self.selected, zone, "#526b86", dash=(4, 5), width=1)
+                self._link(self.selected, zone, NEIGHBOR_LINK, dash=(4, 5), width=1)
         if self.show_trips.get():
             pairs = {
                 (str(r["from_zone"]), str(r["to_zone"]), r["kind"])
@@ -345,7 +406,7 @@ class CityMapView(ttk.Frame):
                 if r["kind"] != "order"
             }
             for a, b, kind in sorted(pairs):
-                self._link(a, b, "#425f58" if kind == "client" else "#4b435e", width=1)
+                self._link(a, b, DRIVER_ROUTE if kind == "client" else ARCHIVE_ROUTE, width=1)
         route = next((r for r in self.routes if r["key"] == self.route_key), None)
         if route:
             self._link(
@@ -365,7 +426,7 @@ class CityMapView(ttk.Frame):
             count = counts.get(zone, 0)
             radius = 12
             selected = zone == self.selected
-            clients = self._clients(zone)
+            drivers = self._drivers(zone)
             if count:
                 halo = min(26, 17 + count)
                 c.create_oval(
@@ -377,7 +438,7 @@ class CityMapView(ttk.Frame):
                     outline="",
                     tags="halo",
                 )
-            if clients or selected:
+            if drivers or selected:
                 c.create_oval(
                     x - 16,
                     y - 16,
@@ -531,15 +592,16 @@ class CityMapView(ttk.Frame):
             return
         self.heading.configure(text="Район " + zone)
         count = self._counts().get(zone, 0) if self.snapshot else "нет сводки"
-        clients = self._clients(zone)
-        text = f"Открытых заказов: {count}\nКлиентов с этим районом: {len(clients)}"
-        if clients:
+        drivers = self._drivers(zone)
+        text = f"Заказов ожидающих пассажиров: {count}\nОжидающих водителей: {len(drivers)}"
+        if drivers:
             text += "\n" + ", ".join(
                 str(c["driver_id"])
-                + (" (в поездке)" if c.get("status") == "on_trip" else "")
-                for c in clients
+                + (" (после перехвата)" if c.get("status") == "idle" else "")
+                for c in drivers
             )
-            text += "\nРайон клиента — последнее состояние, не GPS."
+            text += "\nРайон водителя — последнее известное состояние, не GPS."
+        text += "\nГраницы и площадь района: нет данных."
         text += "\n\nБлижайшие центры по CSV:\n" + "\n".join(
             f"Район {z} · {km:g} км" for z, km in self.neighbors(zone)
         )
@@ -587,6 +649,15 @@ class CityMapView(ttk.Frame):
         a, b = str(row["from_zone"]), str(row["to_zone"])
         km = self.layout["distances"].get(a, {}).get(b) if self.layout else None
         text = f"Заказ {row['order_id']} · {a} → {b}\n"
+        text += "Состояние: " + row.get("label", "нет данных") + "\n"
+        price = row.get("offered_price", row.get("passenger_price", row.get("bid_price")))
+        if price is not None:
+            text += f"Сумма: {price:g} ₽\n"
+        if row.get("created_ts"):
+            text += f"Создан: {str(row['created_ts'])[:19]}\n"
+        accepted = row.get("claimed_ts") or row.get("accept_ts")
+        if accepted:
+            text += f"Принят: {str(accepted)[:19]}\n"
         text += (
             f"Между центрами: {km:g} км\n"
             if km is not None
@@ -594,6 +665,8 @@ class CityMapView(ttk.Frame):
         )
         if row.get("trip_distance_m") is not None:
             text += f"Поездка по CSV: {row['trip_distance_m']/1000:g} км\n"
+        if row.get("trip_duration_s") is not None:
+            text += f"Длительность по CSV: {row['trip_duration_s']/60:g} мин\n"
         if row.get("driver_id") or row.get("assigned_driver_id"):
             text += (
                 "Водитель: "
@@ -655,7 +728,7 @@ class CityMapView(ttk.Frame):
         zone = self._nearest(event.x, event.y)
         if zone:
             count = self._counts().get(zone, 0) if self.snapshot else "—"
-            text = f"Район {zone}  ·  открыто {count}  ·  клиентов {len(self._clients(zone))}"
+            text = f"Район {zone}  ·  открыто {count}  ·  ожидающих водителей {len(self._drivers(zone))}"
             width = min(300, self.canvas.winfo_width() - 20)
             x, y = min(event.x + 15, self.canvas.winfo_width() - width - 8), min(
                 event.y + 22, self.canvas.winfo_height() - 42
@@ -834,5 +907,5 @@ class CityMapView(ttk.Frame):
             y=str(h + 92),
             fill=MUTED,
             attrib={"font-family": "Segoe UI, sans-serif", "font-size": "12"},
-        ).text = "Номер — район · число рядом — открытые заказы · синий ободок — район клиента · ориентация условная"
+        ).text = "Номер — район · число рядом — открытые заказы · синий ободок — ожидающие водители · ориентация условная"
         ET.ElementTree(doc).write(target, encoding="utf-8", xml_declaration=True)

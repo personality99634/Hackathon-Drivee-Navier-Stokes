@@ -18,8 +18,10 @@ import pandas as pd
 from ..data import DataError, identifier, timestamp
 from .city_replay import CityReplay
 from .demo_api import DEMO_SCHEMA
+from .order_feed import pickup_order_key, usable_pickup
 from .schemas import DriverProfile
 from .storage import Store, dumps
+from .smart_offers import SmartOffers
 
 
 WARNING = "Ретроспективная демонстрация: модели обучены на этом архиве. Это не независимая проверка прогноза."
@@ -81,6 +83,7 @@ class ReplayRuntime:
         if initial_at is not None:
             self.engine.seek(initial_at)
         self.run_id = self.engine.snapshot()["run_id"]
+        self._load_period()
         self._syncing = False
         self._projected_at = None
         self._last_tick = time.monotonic()
@@ -114,9 +117,69 @@ class ReplayRuntime:
         for driver in self.store.rows("SELECT driver_id FROM demo_drivers"):
             self._ensure_driver_state(driver["driver_id"])
         self._sync(force=True)
+        self.smart_offers = SmartOffers(self)
 
     def _at(self):
         return timestamp(self.engine.snapshot()["at"])
+
+    def _load_period(self):
+        # The selected calendar day belongs to the run, not to its moving
+        # clock. Reuse the persisted start on restart and after legacy runs
+        # have already advanced into another day; never rewind their state.
+        period = self.store.rows(
+            "SELECT start_at,start_known FROM demo_replay_run_periods WHERE run_id=?",
+            (self.run_id,),
+        )[0]
+        self.start_at = timestamp(period["start_at"])
+        self.period_start = self.start_at.normalize()
+        self.period_end = (
+            self.period_start + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+        )
+        self.period_start_known = bool(period["start_known"])
+
+    def _playback_end(self):
+        return min(self.period_end, timestamp(self.bounds["end"]))
+
+    def _period_finished(self):
+        return self._at() >= self._playback_end()
+
+    def _archive_ends_early(self):
+        # Source coverage uses an exclusive midnight minus one microsecond;
+        # the runtime clock supports nanoseconds. That rounding difference
+        # still represents a complete calendar day, not missing archive data.
+        return self.period_end - timestamp(self.bounds["end"]) > pd.Timedelta(
+            microseconds=1
+        )
+
+    def _period_message(self):
+        if self._at() > self.period_end:
+            return (
+                "Сохранённое время вышло за выбранные сутки. Состояние сохранено; "
+                "выберите день и время, чтобы начать новый запуск."
+            )
+        if self._period_finished():
+            return (
+                "Достигнут конец доступного архива; выберите день и время нового запуска."
+                if self._archive_ends_early()
+                else "Выбранные сутки завершены; выберите день и время нового запуска."
+            )
+        if self._archive_ends_early():
+            return "Архив заканчивается раньше конца выбранных суток."
+        return None
+
+    def _require_period_open(self):
+        if self._period_finished():
+            raise HTTPException(409, self._period_message())
+
+    def _validate_completion_time(self, due):
+        if due > timestamp(self.bounds["end"]):
+            raise HTTPException(
+                409, "Окончание поездки за пределами доступного архива"
+            )
+        if due > self.period_end:
+            raise HTTPException(
+                409, "Окончание поездки за пределами выбранных суток симуляции"
+            )
 
     def _state(self, driver):
         rows = self.store.rows(
@@ -157,23 +220,38 @@ class ReplayRuntime:
         )
 
     def _advance_to(self, target):
-        target = min(timestamp(target), timestamp(self.bounds["end"]))
+        end = self._playback_end()
+        if self._at() >= end:
+            self.running = False
+            return
+        target = min(timestamp(target), end)
         # Process client completions chronologically, including an intervening
         # passenger cancellation. NPC timings are always handled by the engine.
-        pending = sorted(
-            (r for r in self.engine.claims() if r["status"] == "accepted"),
-            key=self._due,
-        )
-        for claim in pending:
+        while True:
+            pending = [r for r in self.engine.claims() if r["status"] == "accepted"]
+            if not pending:
+                break
+            claim = min(pending, key=self._due)
             due = self._due(claim)
             if due > target:
-                continue
+                break
             self.engine.advance(max(self._at(), due))
             current = self.engine.order(claim["order_id"])
             if current["status"] == "accepted":
-                self.engine.complete(claim["order_id"], claim["assigned_driver_id"])
+                driver = claim["assigned_driver_id"]
+                self.engine.complete(claim["order_id"], driver)
+                # complete() atomically starts a reserved next order, if any.
+                # Recompute the queue before the next iteration so even a
+                # large clock step completes both trips at their own times.
+                next_order = self.active_order(driver)
+                self._put_state(
+                    driver,
+                    "on_trip" if next_order else "available",
+                    claim["to_zone"],
+                    next_order["order_id"] if next_order else None,
+                )
         self.engine.advance(target)
-        if target >= timestamp(self.bounds["end"]):
+        if target >= end:
             self.running = False
 
     def _sync(self, force=False):
@@ -230,6 +308,26 @@ class ReplayRuntime:
                             claim["to_zone"] if completed else state["zone"],
                             at=when,
                         )
+                # Recover the client state if the process stopped immediately
+                # after the atomic engine completion/queue promotion committed.
+                for claim in (r for r in claims if r["status"] == "accepted"):
+                    driver = claim["assigned_driver_id"]
+                    state = self._state(driver)
+                    if state and (
+                        state["status"] != "on_trip"
+                        or state["order_id"] != claim["order_id"]
+                    ):
+                        parent = (
+                            self.engine.order(claim["queue_after_order_id"])
+                            if claim.get("queue_after_order_id")
+                            else None
+                        )
+                        self._put_state(
+                            driver,
+                            "on_trip",
+                            parent["to_zone"] if parent else state["zone"],
+                            claim["order_id"],
+                        )
                 open_rows = self.engine.orders(limit=PROJECTION_OPEN_LIMIT)
                 if len(open_rows) >= PROJECTION_OPEN_LIMIT:
                     # Preserve every connected district's first 250 candidates
@@ -248,6 +346,9 @@ class ReplayRuntime:
                         for row in self.engine.orders(limit=250, zone=state["zone"]):
                             indexed.setdefault(row["order_id"], row)
                     open_rows = list(indexed.values())
+                # Queued reservations suppress the NPC, but are not yet trips,
+                # accepted bids, revenue, or available offers for the assistant.
+                claims = [row for row in claims if row["status"] != "queued"]
                 rows = open_rows + claims
                 with self.store.connect() as db:
                     for table in PROJECTION_TABLES:
@@ -387,16 +488,48 @@ class ReplayRuntime:
                 simulation=True,
                 notifications_enabled=profile.notifications_enabled,
                 active_order_id=active["order_id"] if active else None,
+                queued_order_id=next(
+                    (
+                        r["order_id"]
+                        for r in self.engine.claims(driver)
+                        if r["status"] == "queued"
+                    ),
+                    None,
+                ),
                 last_dropoff_zone=completed[-1]["to_zone"] if completed else None,
                 model_warning=WARNING,
                 run_id=self.run_id,
             )
 
-    def _card(self, driver, row):
-        at = self._at()
-        profile = self.store.profile(driver)
-        state = self._state(driver)
-        km, minutes = self.assistant.distance(state["zone"], row["from_zone"], profile)
+    def _card(
+        self,
+        driver,
+        row,
+        *,
+        origin=None,
+        pickup=None,
+        at=None,
+        include_quote=True,
+        profile=None,
+        state=None,
+    ):
+        at = timestamp(at) if at is not None else self._at()
+        profile = profile if profile is not None else self.store.profile(driver)
+        state = state if state is not None else self._state(driver)
+        if row.get("replay_claim"):
+            km, minutes = (
+                row.get("replay_pickup_km"),
+                (row.get("replay_pickup_seconds") or 0) / 60,
+            )
+        else:
+            km, minutes = (
+                pickup
+                if pickup is not None
+                else self.assistant.distance(
+                    origin or state["zone"], row["from_zone"], profile
+                )
+            )
+        km, minutes = usable_pickup((km, minutes))
         price = row.get("offered_price", row["passenger_price"])
         busy = minutes + row["trip_duration_s"] / 60 if km is not None else None
         net = (
@@ -408,7 +541,7 @@ class ReplayRuntime:
         hourly = net / max(busy / 60, 1 / 60) if net is not None else None
         quote = (
             self.assistant.pricing.quote(row, profile, km, minutes, at)
-            if row["status"] == "open" and km is not None
+            if include_quote and row["status"] == "open" and km is not None
             else None
         )
         ai = quote["recommended_price"] if quote else None
@@ -464,23 +597,44 @@ class ReplayRuntime:
         with self.lock:
             self._sync()
             self._ensure_driver_state(driver)
+            at = self._at()
             active = self.active_order(driver)
+            profile = self.store.profile(driver)
+            state = self._state(driver)
+            zone = state["zone"]
+            rows = self.engine.orders(at=at, limit=None)
+            pickups = {}
+            for row in rows:
+                destination = row["from_zone"]
+                if destination not in pickups:
+                    pickups[destination] = usable_pickup(
+                        self.assistant.distance(zone, destination, profile)
+                    )
+            rows.sort(
+                key=lambda row: pickup_order_key(row, pickups[row["from_zone"]])
+            )
+            cards = [
+                self._card(
+                    driver,
+                    row,
+                    pickup=pickups[row["from_zone"]],
+                    at=at,
+                    profile=profile,
+                    state=state,
+                )
+                for row in rows
+            ]
             if active:
-                rows = [active]
-            else:
-                profile = self.store.profile(driver)
-                zone = self._state(driver)["zone"]
-                rows = []
-                for row in self.engine.orders(limit=10000, priority_zone=zone):
-                    km, _ = self.assistant.distance(zone, row["from_zone"], profile)
-                    if km is not None and km <= profile.max_pickup_km:
-                        rows.append(row)
-                    if len(rows) >= 50:
-                        break
+                cards.insert(
+                    0,
+                    self._card(driver, active, at=at, profile=profile, state=state),
+                )
             return {
-                "orders": [self._card(driver, r) for r in rows],
+                "orders": cards,
+                "available_count": len(rows),
+                "sort": "pickup_distance_asc",
                 "simulation": True,
-                "simulated_at": str(self._at()),
+                "simulated_at": str(at),
                 "run_id": self.run_id,
             }
 
@@ -499,9 +653,39 @@ class ReplayRuntime:
             self._put_state(driver, request.status, zone)
             return self.session(driver)
 
+    def smart_offer(self, driver):
+        with self.lock:
+            self._sync()
+            if self._period_finished():
+                self.smart_offers.dismiss(driver, "period_finished")
+                return {
+                    "offer": None,
+                    "queued_order": self.smart_offers._queued_card(driver),
+                    "run_id": self.run_id,
+                }
+            return self.smart_offers.poll(driver)
+
+    def validate_smart_offer(self, driver, offer_id):
+        with self.lock:
+            self._sync()
+            self._require_period_open()
+            offer = self.smart_offers.validate(driver, offer_id)
+            return {"remaining_seconds": self.smart_offers.ttl(offer)}
+
+    def respond_smart_offer(self, driver, offer_id, request):
+        with self.lock:
+            self._sync()
+            self._require_period_open()
+            return self.smart_offers.respond(driver, offer_id, request)
+
+    def dismiss_smart_offer(self, driver):
+        with self.lock:
+            self.smart_offers.dismiss(driver, "disabled")
+
     def accept(self, driver, order_id, price):
         with self.lock:
             self._sync()
+            self._require_period_open()
             if self._state(driver)["status"] != "available":
                 raise HTTPException(409, "Водитель уже в поездке или на перерыве")
             order = self.engine.order(order_id)
@@ -509,8 +693,8 @@ class ReplayRuntime:
                 raise HTTPException(409, "Заказ уже принят другим водителем или закрыт")
             profile = self.store.profile(driver)
             state = self._state(driver)
-            km, minutes = self.assistant.distance(
-                state["zone"], order["from_zone"], profile
+            km, minutes = usable_pickup(
+                self.assistant.distance(state["zone"], order["from_zone"], profile)
             )
             if km is None:
                 raise DataError("Неизвестно расстояние подачи")
@@ -530,6 +714,48 @@ class ReplayRuntime:
                 simulated_at=str(self._at()),
             )
 
+    def skip(self, driver, order_id):
+        """Jump to the next eligible near-dropoff offer, otherwise finish.
+
+        This changes the shared archive clock, never the CSV trip duration.
+        Searching is read-only and does not display or deduplicate offers.
+        """
+        with self.lock:
+            self._sync()
+            order = self.active_order(driver)
+            if not order or order["order_id"] != order_id:
+                raise HTTPException(
+                    409, "Заказ уже завершён, отменён или назначен другому водителю"
+                )
+            due = self._due(order)
+            self._validate_completion_time(due)
+            target = self.smart_offers.next_offer_at(driver, order)
+            if target is not None:
+                self._advance_to(target)
+                self._last_tick = time.monotonic()
+                self._sync(force=True)
+                result = self.smart_offers.poll(driver)
+                if result["offer"] is not None:
+                    return {
+                        "outcome": "smart_offer",
+                        "order_id": order_id,
+                        "simulated_at": str(self._at()),
+                        "run_id": self.run_id,
+                        "smart_offer": result["offer"],
+                        "queued_order": result["queued_order"],
+                        "simulation": True,
+                    }
+            # Do not count computation time as simulation time a second time
+            # when complete() synchronizes under this same reentrant lock.
+            self._last_tick = time.monotonic()
+            result = self.complete(driver, order_id)
+            return {
+                **result,
+                "outcome": "completed",
+                "run_id": self.run_id,
+                "smart_offer": None,
+            }
+
     def complete(self, driver, order_id):
         with self.lock:
             self._sync()
@@ -539,10 +765,7 @@ class ReplayRuntime:
                     409, "Заказ уже завершён, отменён или назначен другому водителю"
                 )
             due = self._due(order)
-            if due > timestamp(self.bounds["end"]):
-                raise HTTPException(
-                    409, "Окончание поездки за пределами доступного архива"
-                )
+            self._validate_completion_time(due)
             self._advance_to(max(self._at(), due))
             self._last_tick = time.monotonic()
             self._sync(force=True)
@@ -624,6 +847,8 @@ class ReplayRuntime:
     def process_notifications(self):
         with self.lock:
             self._sync()
+            if self._period_finished():
+                return 0
             at = self._at()
             added = 0
             for row in self.store.rows("SELECT driver_id FROM demo_drivers"):
@@ -669,7 +894,10 @@ class ReplayRuntime:
     def notifications(self, driver, at, after_id=0):
         with self.lock:
             self._sync()
-            if not self.store.profile(driver).notifications_enabled:
+            if (
+                self._period_finished()
+                or not self.store.profile(driver).notifications_enabled
+            ):
                 return []
             rows = self.read_store.rows(
                 """SELECT n.* FROM notifications n JOIN orders o USING(order_id)
@@ -700,6 +928,8 @@ class ReplayRuntime:
                 "order_completed": "Поездка завершена",
                 "order_cancelled": "Заказ отменён",
                 "order_claimed": "Заказ принят в приложении",
+                "order_reserved": "Заказ зарезервирован после высадки",
+                "reserved_trip_started": "Начат следующий заказ",
                 "claim_completed": "Ваша поездка завершена",
             }
             for event in events:
@@ -723,6 +953,13 @@ class ReplayRuntime:
             return dict(
                 source_start=self.bounds["start"],
                 source_end=self.bounds["end"],
+                start_at=str(self.start_at),
+                period_start=str(self.period_start),
+                period_end=str(self.period_end),
+                playback_end=str(self._playback_end()),
+                period_finished=self._period_finished(),
+                period_start_known=self.period_start_known,
+                period_message=self._period_message(),
                 simulated_at=str(at),
                 running=self.running,
                 speed=self.speed,
@@ -745,7 +982,9 @@ class ReplayRuntime:
             if request.at is not None:
                 self.engine.seek(request.at)
                 self.run_id = self.engine.snapshot()["run_id"]
+                self._load_period()
                 self.running = False
+                self.smart_offers.clear()
                 with self.store.connect() as db:
                     db.execute(
                         "DELETE FROM notifications WHERE id IN (SELECT id FROM demo_replay_notices)"
@@ -761,9 +1000,7 @@ class ReplayRuntime:
                 self.speed = request.speed
                 self.store.set_metadata("replay_speed", self.speed)
             if request.running is not None:
-                self.running = request.running and self._at() < timestamp(
-                    self.bounds["end"]
-                )
+                self.running = request.running and not self._period_finished()
             self._last_tick = time.monotonic()
             self._sync(force=True)
             return self.simulation()

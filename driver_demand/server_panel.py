@@ -17,6 +17,7 @@ from urllib.parse import quote
 from .server_control import ServerController
 from .city_map import archive_for_demo, load_layout
 from .city_map_view import CityMapView
+from .throughput_view import ThroughputView
 
 
 BG = "#111824"
@@ -37,14 +38,17 @@ STATUS = {
     "completed": "Завершён",
     "idle": "Ожидает",
     "unknown": "Нет данных",
+    "queued": "Следующий заказ",
 }
 EVENT = {
     "order_created": "Создан заказ",
     "bid_submitted": "Предложена цена",
     "order_accepted": "Принят по CSV",
     "order_completed": "Завершён по CSV",
-    "order_claimed": "Перехвачен клиентом",
-    "claim_completed": "Завершён клиентом",
+    "order_claimed": "Принят водителем приложения",
+    "claim_completed": "Завершён водителем приложения",
+    "claim_queued": "Зарезервирован следующий заказ",
+    "queued_started": "Начат следующий заказ",
 }
 
 
@@ -60,6 +64,70 @@ def money(value):
 
 def stamp(value):
     return str(value or "—").replace("T", " ")[:19]
+
+
+def elapsed(value):
+    if value is None:
+        return "Нет данных"
+    seconds = max(0, int(value))
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours} ч {minutes:02} мин" if hours else f"{minutes} мин {seconds:02} с"
+
+
+SOURCE = {"app": "Приложение", "archive": "Архив CSV", "csv": "Архив CSV"}
+FIELDS = {
+    "order_id": "Заказ",
+    "driver_id": "Водитель",
+    "passenger_id": "Пассажир",
+    "from_zone": "Район подачи А",
+    "to_zone": "Район высадки Б",
+    "status": "Состояние",
+    "source": "Источник",
+    "zone": "Последний известный район",
+    "passenger_price": "Цена пассажира, ₽",
+    "offered_price": "Принятая цена, ₽",
+    "recommended_price": "Рекомендация CSV, ₽",
+    "ai_recommended_price": "AI-ставка, ₽",
+    "trip_distance_m": "Расстояние поездки, м",
+    "trip_duration_s": "Длительность поездки, с",
+    "created_ts": "Появление заказа",
+    "archive_accept_ts": "Принятие по архиву",
+    "archive_done_ts": "Завершение по архиву",
+    "waiting_seconds": "Ожидание, с",
+    "waiting_since": "Начало ожидания",
+    "evidence_at": "Время наблюдения",
+    "next_archive_event_at": "Следующее событие архива",
+    "shift_start": "Начало смены",
+    "shift_end": "Конец смены",
+    "zone_is_last_observation": "Район взят из последнего наблюдения",
+    "completed_in_run": "Завершено за период прогона",
+    "revenue_in_run": "Выручка за период, ₽",
+    "profile": "Параметры водителя",
+    "notifications_enabled": "Уведомления включены",
+    "seconds_since_request": "Секунд после запроса приложения",
+    "start_at": "Начало интервала",
+    "end_at": "Конец интервала",
+    "started": "Начатые заказы",
+    "completed": "Успешно завершённые заказы",
+    "cumulative_started": "Начато с начала периода",
+    "cumulative_completed": "Завершено с начала периода",
+    "claimed_ts": "Принятие водителем приложения",
+    "replay_done_ts": "Завершение в симуляции",
+    "assigned_driver_id": "Назначенный водитель",
+    "archive_driver_id": "Водитель в архиве",
+    "pickup_m": "Подача, м",
+    "pickup_s": "Подача, с",
+    "accept_ts": "Начало поездки",
+    "done_ts": "Завершение поездки",
+    "bid_ts": "Время предложения цены",
+    "bid_price": "Предложенная цена, ₽",
+    "shift_id": "Смена",
+    "started_ts": "Начало поездки",
+    "outcome": "Результат ставки",
+    "rides": "Поездок",
+    "earnings": "Выручка, ₽",
+}
 
 
 class Table(ttk.Frame):
@@ -291,7 +359,8 @@ class ServerPanel:
             "Обзор",
             "Карта",
             "Заказы",
-            "Клиенты",
+            "Водители",
+            "График",
             "Поездки",
             "События",
             "Подключение",
@@ -342,7 +411,9 @@ class ServerPanel:
         )
         self.city_map.pack(fill="both", expand=True)
         self._orders(pages["Заказы"])
-        self._clients(pages["Клиенты"])
+        self._drivers(pages["Водители"])
+        self.throughput = ThroughputView(pages["График"], self.record_detail)
+        self.throughput.pack(fill="both", expand=True)
         self._trips(pages["Поездки"])
         self.event_caption = self.label(
             pages["События"],
@@ -383,27 +454,47 @@ class ServerPanel:
         self.clock = self.label(clock, "—", font=("Segoe UI Semibold", 27))
         self.clock.pack(anchor="w", pady=(3, 2))
         self.clock_hint = self.label(
-            clock, "Выберите время внутри CSV, чтобы начать новый прогон.", muted=True
+            clock,
+            "Выберите день и время старта внутри этих суток.",
+            muted=True,
+            wraplength=980,
         )
         self.clock_hint.pack(anchor="w")
+        self.period_label = self.label(clock, "Период: —", muted=True)
+        self.period_label.pack(anchor="w", pady=(4, 0))
+        self.period_hint = self.label(
+            clock,
+            "Одни календарные сутки: 00:00:00–23:59:59. График показывает весь выбранный день.",
+            muted=True,
+            wraplength=980,
+        )
+        self.period_hint.pack(anchor="w", pady=(3, 0))
+
+        def fit_clock(event):
+            for label in (self.clock_hint, self.period_hint):
+                label.configure(wraplength=max(240, event.width - 8))
+
+        clock.bind("<Configure>", fit_clock)
         controls = ttk.Frame(page)
         controls.pack(fill="x", pady=(14, 8))
         self.play = self.button(
             controls, "▶  Продолжить", self.toggle_play, active=True, managed=True
         )
         self.play.pack(side="left")
-        self.button(
+        self.advance_minute = self.button(
             controls,
             "+1 мин",
             lambda: self.control({"advance_seconds": 60}),
             managed=True,
-        ).pack(side="left", padx=(8, 4))
-        self.button(
+        )
+        self.advance_minute.pack(side="left", padx=(8, 4))
+        self.advance_five_minutes = self.button(
             controls,
             "+5 мин",
             lambda: self.control({"advance_seconds": 300}),
             managed=True,
-        ).pack(side="left", padx=(4, 12))
+        )
+        self.advance_five_minutes.pack(side="left", padx=(4, 12))
         self.label(controls, "Скорость", muted=True).pack(side="left", padx=(0, 8))
         self.speed = ttk.Combobox(
             controls, values=("1×", "10×", "60×"), state="readonly", width=5
@@ -418,27 +509,32 @@ class ServerPanel:
         )
         self.date = tk.StringVar()
         self.time = tk.StringVar()
-        self.date_entry = ttk.Entry(controls, textvariable=self.date, width=12)
-        self.time_entry = ttk.Entry(controls, textvariable=self.time, width=9)
-        self.button(controls, "Новый прогон", self.seek, managed=True).pack(
-            side="right"
+        selection = ttk.Frame(page)
+        selection.pack(fill="x", pady=(3, 6))
+        self.label(selection, "День симуляции", muted=True).pack(side="left")
+        self.date_entry = ttk.Entry(selection, textvariable=self.date, width=12)
+        self.date_entry.pack(side="left", padx=(8, 16))
+        self.label(selection, "Старт внутри дня", muted=True).pack(side="left")
+        self.time_entry = ttk.Entry(selection, textvariable=self.time, width=9)
+        self.time_entry.pack(side="left", padx=8)
+        self.new_run = self.button(
+            selection, "Новый прогон", self.seek, managed=True
         )
-        self.time_entry.pack(side="right", padx=8)
-        self.date_entry.pack(side="right")
+        self.new_run.pack(side="left", padx=(4, 0))
         self.range_label = self.label(
             page, "Дата: ГГГГ-ММ-ДД · время: ЧЧ:ММ:СС", muted=True
         )
-        self.range_label.pack(anchor="e", pady=(0, 15))
+        self.range_label.pack(anchor="w", pady=(0, 15))
         metrics = ttk.Frame(page)
         metrics.pack(fill="x")
         for i, (key, title) in enumerate(
             (
                 ("current_open_orders", "Открытые заказы"),
                 ("active_trips", "Активные поездки"),
-                ("recent_clients", "Клиенты · запрос <30 с"),
+                ("waiting_drivers", "Ожидающие водители"),
                 ("taken_by_other_drivers", "Другие водители · за день"),
                 ("taken_by_user", "Перехваты · этот прогон"),
-                ("registered", "Зарегистрированные клиенты"),
+                ("registered", "Водители приложения"),
             )
         ):
             frame = tk.Frame(metrics, bg=SURFACE, padx=14, pady=12)
@@ -491,61 +587,68 @@ class ServerPanel:
         self.warning.pack(anchor="w", pady=(10, 0))
 
     def _orders(self, page):
+        bar = ttk.Frame(page)
+        bar.pack(fill="x", pady=(0, 10))
         self.order_caption = self.label(
-            page, "Открытые заказы по всему городу · до 500 записей", muted=True
+            bar, "Все активные заказы, ожидающие водителя", muted=True
         )
-        self.order_caption.pack(anchor="w", pady=(0, 10))
+        self.order_caption.pack(side="left")
+        self.button(bar, "Данные заказа", self.order_detail).pack(side="right")
         self.orders = Table(
             page,
             [
                 ("order_id", "Заказ", 90),
                 ("from_zone", "Район А", 75),
                 ("to_zone", "Район Б", 75),
-                ("fare", "Пассажир", 100),
+                ("fare", "Цена пассажира", 115),
                 ("csv_price", "Рекомендация CSV", 150),
                 ("created", "Появление", 170),
                 ("closes", "Принятие по CSV", 170),
                 ("km", "Км", 75),
                 ("duration", "Минут", 75),
+                ("waiting", "Ожидает", 120),
             ],
+            details=lambda row: self.order_detail(),
         )
         self.orders.pack(fill="both", expand=True)
         self.label(
             page,
-            "Рекомендация CSV — исходное поле архива. Персональная AI-ставка доступна в данных выбранного клиента.",
+            "Все ожидающие заказы без ограничения строк. Двойной щелчок — характеристики. Рекомендация CSV — исходное поле; персональная AI-ставка доступна в данных водителя.",
             muted=True,
             wraplength=1120,
         ).pack(anchor="w", pady=(12, 0))
 
-    def _clients(self, page):
+    def _drivers(self, page):
         bar = ttk.Frame(page)
         bar.pack(fill="x", pady=(0, 10))
-        self.label(
+        self.driver_caption = self.label(
             bar,
-            "Клиент — водитель или курьер. «Недавно» означает запрос к серверу за последние 30 секунд.",
+            "Ожидающие водители приложения и архива CSV",
             muted=True,
-        ).pack(side="left")
-        self.button(bar, "Данные клиента", self.client_detail, managed=True).pack(
+        )
+        self.driver_caption.pack(side="left")
+        self.button(bar, "Данные водителя", self.driver_detail, managed=True).pack(
             side="right"
         )
-        self.clients = Table(
+        self.drivers = Table(
             page,
             [
-                ("driver_id", "Клиент", 90),
-                ("zone", "Район", 75),
-                ("state_label", "На линии", 110),
-                ("seen", "Последний запрос", 185),
-                ("notices", "Уведомления", 115),
-                ("active_order_id", "Заказ", 100),
-                ("completed_today", "За день", 75),
-                ("revenue", "Выручка за день", 140),
+                ("driver_id", "Водитель", 90),
+                ("source_label", "Источник", 120),
+                ("zone_label", "Район", 110),
+                ("state_label", "Состояние", 110),
+                ("waiting", "Ожидает", 120),
+                ("evidence", "Наблюдение", 175),
+                ("next_event", "Следующее событие CSV", 175),
+                ("completed_in_run", "Завершено за период", 110),
+                ("revenue", "Выручка за период", 130),
             ],
-            details=lambda row: self.client_detail(),
+            details=lambda row: self.driver_detail(),
         )
-        self.clients.pack(fill="both", expand=True)
+        self.drivers.pack(fill="both", expand=True)
         self.label(
             page,
-            "Активность запросов отсчитывается с запуска сервера; зарегистрированный клиент не обязательно сейчас подключён.",
+            "Показаны водители с подтверждённым ожиданием, включая архив. * — последний наблюдавшийся район, не текущий GPS. Водители с неизвестным состоянием не считаются свободными.",
             muted=True,
             wraplength=1120,
         ).pack(anchor="w", pady=(12, 0))
@@ -554,7 +657,7 @@ class ServerPanel:
         tabs = ttk.Notebook(page)
         tabs.pack(fill="both", expand=True)
         mine, archive, displaced = (ttk.Frame(tabs, padding=(0, 12)) for _ in range(3))
-        tabs.add(mine, text="Перехваты клиентов")
+        tabs.add(mine, text="Заказы водителей приложения")
         tabs.add(archive, text="Активные поездки из CSV")
         tabs.add(displaced, text="Водители после перехвата")
         self.claim_caption = self.label(
@@ -565,7 +668,7 @@ class ServerPanel:
             mine,
             [
                 ("order_id", "Заказ", 100),
-                ("assigned_driver_id", "Клиент", 100),
+                ("assigned_driver_id", "Водитель", 100),
                 ("state_label", "Состояние", 120),
                 ("fare", "Принятая цена", 120),
                 ("from_zone", "Район А", 80),
@@ -811,6 +914,7 @@ class ServerPanel:
             )
         else:
             self.city_map.set_snapshot(self.snapshot, live=False)
+            self.throughput.set_live(False)
             self.notice.configure(
                 text=state.get("message", "")
                 + (" · ниже последняя полученная сводка" if self.snapshot else ""),
@@ -824,24 +928,61 @@ class ServerPanel:
 
     def _render(self, data):
         self.city_map.set_snapshot(data)
+        self.throughput.set_live(True)
+        self.throughput.set_data(data.get("throughput"))
         sim = data["simulation"]
         at = stamp(sim["simulated_at"])
         self.clock.configure(text=at)
-        mode = "Воспроизведение" if sim["running"] else "Пауза"
+        finished = bool(sim.get("period_finished"))
+        mode = (
+            "Период завершён"
+            if finished
+            else "Воспроизведение" if sim["running"] else "Пауза"
+        )
         self.clock_hint.configure(
             text=f"{mode} · {sim['speed']}× · прогон {sim['run_id'][:12]}"
         )
-        self.play.configure(text="Ⅱ  Пауза" if sim["running"] else "▶  Продолжить")
+        period_start = stamp(sim.get("period_start") or at[:10] + " 00:00:00")
+        period_end = stamp(sim.get("period_end") or at[:10] + " 23:59:59")
+        period_text = f"Период: {period_start} — {period_end}"
+        if sim.get("start_at"):
+            period_text += f"\nСтарт прогона: {stamp(sim['start_at'])}"
+        self.period_label.configure(text=period_text)
+        period_note = sim.get("period_message")
+        if not period_note:
+            if finished:
+                period_note = "Чтобы продолжить, выберите день и начните новый прогон."
+            else:
+                period_note = (
+                    "Время старта — точка внутри выбранных суток. "
+                    "График показывает CSV за весь день."
+                )
+        playback_end = sim.get("playback_end")
+        if (
+            playback_end
+            and stamp(playback_end) < period_end
+            and not sim.get("period_message")
+        ):
+            period_note += f" Данные архива заканчиваются {stamp(playback_end)}."
+        self.period_hint.configure(text=period_note)
+        self.play.configure(
+            text=(
+                "Период завершён"
+                if finished
+                else "Ⅱ  Пауза" if sim["running"] else "▶  Продолжить"
+            )
+        )
         self.speed.set(str(sim["speed"]) + "×")
         if not self.date.get():
-            self.date.set(at[:10])
-            self.time.set(at[11:19])
+            initial_start = stamp(sim.get("start_at") or sim["simulated_at"])
+            self.date.set(initial_start[:10])
+            self.time.set(initial_start[11:19])
         self.range_label.configure(
             text=f"Архив: {stamp(sim['source_start'])} — {stamp(sim['source_end'])}"
         )
         stats = dict(
             sim["stats"],
-            recent_clients=data["clients_recently_seen"],
+            waiting_drivers=data.get("drivers_total"),
             registered=len(data["clients"]),
         )
         for key, label in self.metric_labels.items():
@@ -865,37 +1006,55 @@ class ServerPanel:
             [
                 dict(
                     r,
+                    _raw=r,
                     fare=money(r["passenger_price"]),
                     csv_price=money(r["recommended_price"]),
                     created=stamp(r["created_ts"]),
                     closes=stamp(r.get("archive_accept_ts")),
                     km=round(r["trip_distance_m"] / 1000, 2),
                     duration=round(r["trip_duration_s"] / 60, 1),
+                    waiting=elapsed(r.get("waiting_seconds")),
                 )
                 for r in data["orders"]
             ],
             lambda r: r["order_id"],
         )
         self.order_caption.configure(
-            text=f"Открытые заказы по всему городу: {sim['stats']['current_open_orders']} · показано {len(data['orders'])}, предел 500"
+            text=(
+                f"Ожидают водителя: {number(data['orders_total'])} · показаны все {len(data['orders'])}"
+                if data.get("orders_total") == len(data["orders"])
+                else f"Ожидают водителя: {number(data.get('orders_total', sim['stats']['current_open_orders']))} · получено {len(data['orders'])} · для полного списка обновите сервер"
+            )
         )
-        self.clients.update_rows(
+        waiting_drivers = data.get("drivers", [])
+        self.drivers.update_rows(
             [
                 dict(
                     c,
+                    _raw=c,
                     state_label=STATUS.get(c["status"], c["status"]),
-                    seen=(
-                        (str(round(c["seconds_since_request"])) + " с назад")
-                        if c["seconds_since_request"] is not None
-                        else "Не было после запуска"
+                    source_label=SOURCE.get(c.get("source"), c.get("source", "—")),
+                    zone_label=(
+                        str(c.get("zone") or "Нет данных")
+                        + (" *" if c.get("zone_is_last_observation") else "")
                     ),
-                    notices="Вкл" if c["notifications_enabled"] else "Выкл",
-                    active_order_id=c["active_order_id"] or "—",
-                    revenue=money(c["revenue_today"]),
+                    waiting=elapsed(c.get("waiting_seconds")),
+                    evidence=stamp(c.get("evidence_at")),
+                    next_event=stamp(c.get("next_archive_event_at")),
+                    revenue=money(c.get("revenue_in_run")),
                 )
-                for c in data["clients"]
+                for c in waiting_drivers
             ],
-            lambda c: c["driver_id"],
+            lambda c: c.get("source", "app") + ":" + c["driver_id"],
+        )
+        self.driver_caption.configure(
+            text=(
+                f"Ожидают заказ: {number(data.get('drivers_total', len(waiting_drivers)))} · "
+                f"приложение {sum(c.get('source') == 'app' for c in waiting_drivers)} / "
+                f"архив {sum(c.get('source') == 'archive' for c in waiting_drivers)}"
+                if "drivers" in data
+                else "Для списка ожидающих водителей обновите сервер"
+            )
         )
         self.claims.update_rows(
             [
@@ -961,7 +1120,13 @@ class ServerPanel:
         enabled = self.server_state == "running" and not self.busy
         for button in self.action_buttons:
             button.configure(state="normal" if enabled else "disabled")
-        self.speed.configure(state="readonly" if enabled else "disabled")
+        finished = bool(
+            self.snapshot and self.snapshot["simulation"].get("period_finished")
+        )
+        playback_enabled = enabled and not finished
+        for button in (self.play, self.advance_minute, self.advance_five_minutes):
+            button.configure(state="normal" if playback_enabled else "disabled")
+        self.speed.configure(state="readonly" if playback_enabled else "disabled")
         self.power.configure(
             cursor=(
                 "hand2"
@@ -995,6 +1160,17 @@ class ServerPanel:
     def control(self, body):
         if self.server_state != "running" or self.busy:
             return
+        if (
+            self.snapshot
+            and self.snapshot["simulation"].get("period_finished")
+            and "at" not in body
+            and (body.get("running") or body.get("advance_seconds", 0) > 0)
+        ):
+            self.notice.configure(
+                text="Период завершён. Выберите день и начните новый прогон.",
+                foreground=MUTED,
+            )
+            return
 
         def job():
             self.controller.api("simulation", body, timeout=45)
@@ -1021,18 +1197,134 @@ class ServerPanel:
             return
         if not messagebox.askokcancel(
             "Новый прогон",
-            "Начать новый прогон с " + str(value) + "?\n\n"
-            "Это изменит время у всех клиентов. Поездки и доходы прежнего прогона останутся в его истории; новый начнётся без перехватов.",
+            "День симуляции: " + value.strftime("%Y-%m-%d")
+            + " · 00:00:00–23:59:59.\n"
+            "Начать воспроизведение с " + value.strftime("%H:%M:%S")
+            + "? График покажет весь выбранный день.\n\n"
+            "Это изменит время у всех водителей. Поездки и доходы прежнего прогона останутся в его истории; новый начнётся без перехватов.",
             parent=self.root,
         ):
             return
         self.control({"at": str(value), "running": False})
 
-    def client_detail(self):
-        row = self.clients.selected()
+    def order_detail(self):
+        row = self.orders.selected()
+        if row:
+            self.record_detail("Заказ " + row["order_id"], row.get("_raw", row))
+        else:
+            messagebox.showinfo(
+                "Выберите заказ", "Выберите строку заказа в таблице.", parent=self.root
+            )
+
+    def record_detail(self, title, data):
+        """Keep readable fields and the entire immutable snapshot inspectable."""
+        if data is None:
+            return
+        window = tk.Toplevel(self.root)
+        window.title(title)
+        window.geometry("940x650")
+        window.configure(bg=BG)
+        body = ttk.Frame(window, padding=20)
+        body.pack(fill="both", expand=True)
+        self.label(body, title, font=("Segoe UI Semibold", 20)).pack(
+            anchor="w", pady=(0, 12)
+        )
+        tabs = ttk.Notebook(body)
+        tabs.pack(fill="both", expand=True)
+        fields, raw = (ttk.Frame(tabs, padding=(0, 10)) for _ in range(2))
+        tabs.add(fields, text="Характеристики")
+        tabs.add(raw, text="Все данные")
+        table = Table(fields, [("label", "Параметр", 290), ("value", "Значение", 550)])
+        table.pack(fill="both", expand=True)
+        primary = data.get("driver", data) if isinstance(data, dict) else {"data": data}
+        rows = []
+        for key, value in primary.items():
+            if value is None:
+                label = "Нет данных"
+            elif isinstance(value, bool):
+                label = "Да" if value else "Нет"
+            elif key == "source":
+                label = SOURCE.get(value, value)
+            elif key == "status":
+                label = STATUS.get(value, value)
+            elif isinstance(value, (dict, list)):
+                label = json.dumps(value, ensure_ascii=False)
+            else:
+                label = str(value)
+            rows.append({"key": key, "label": FIELDS.get(key, key), "value": label})
+        table.update_rows(rows, lambda row: row["key"])
+        text = self._text(raw)
+        self._set_text(text, json.dumps(data, ensure_ascii=False, indent=2))
+        if isinstance(data, dict):
+            for key, title_text in (
+                ("shifts", "Смены"),
+                ("bids", "Ставки"),
+                ("trips", "Поездки"),
+            ):
+                records = data.get(key)
+                if not isinstance(records, list):
+                    continue
+                page = ttk.Frame(tabs, padding=(0, 10))
+                tabs.add(page, text=f"{title_text} ({len(records)})")
+                note = "История до текущего времени симуляции"
+                if data.get("history_limit"):
+                    note += (
+                        " · до " + str(data["history_limit"]) + " записей каждого типа"
+                    )
+                self.label(page, note, muted=True).pack(anchor="w", pady=(0, 6))
+                columns = [
+                    key
+                    for key in (
+                        "order_id",
+                        "shift_id",
+                        "shift_start",
+                        "shift_end",
+                        "bid_ts",
+                        "accept_ts",
+                        "done_ts",
+                        "started_ts",
+                        "from_zone",
+                        "to_zone",
+                        "bid_price",
+                        "fare",
+                        "outcome",
+                        "rides",
+                        "earnings",
+                    )
+                    if any(key in row for row in records)
+                ]
+                if columns:
+                    table = Table(
+                        page,
+                        [(key, FIELDS.get(key, key), 150) for key in columns],
+                        details=lambda row, heading=title_text: self.record_detail(
+                            heading, row.get("_raw", row) if row else None
+                        ),
+                    )
+                    table.pack(fill="both", expand=True)
+                    table.update_rows(
+                        [
+                            dict(row, _row_id=str(index), _raw=row)
+                            for index, row in enumerate(records)
+                        ],
+                        lambda row: row["_row_id"],
+                    )
+                else:
+                    self.label(
+                        page, "Нет записей до выбранного времени", muted=True
+                    ).pack(anchor="w")
+        self.label(
+            body,
+            "Снимок на момент открытия. Для обновления откройте данные повторно.",
+            muted=True,
+        ).pack(anchor="w", pady=(12, 0))
+        return window
+
+    def driver_detail(self):
+        row = self.drivers.selected()
         if not row:
             messagebox.showinfo(
-                "Выберите клиента",
+                "Выберите водителя",
                 "Выберите строку водителя в таблице.",
                 parent=self.root,
             )
@@ -1041,19 +1333,21 @@ class ServerPanel:
             lambda: self.controller.api(
                 "drivers/" + quote(row["driver_id"], safe=""), timeout=45
             ),
-            lambda data: self._show_client(row["driver_id"], data),
-            "Получаем персональные данные клиента…",
+            lambda data: self._show_driver(row["driver_id"], data),
+            "Получаем данные водителя…",
         )
 
-    def _show_client(self, driver, data):
+    def _show_driver(self, driver, data):
+        if "session" not in data or "income" not in data:
+            return self.record_detail("Водитель " + driver, data)
         window = tk.Toplevel(self.root)
-        window.title("Данные клиента " + driver)
+        window.title("Данные водителя " + driver)
         window.geometry("940x650")
         window.configure(bg=BG)
         body = ttk.Frame(window, padding=20)
         body.pack(fill="both", expand=True)
         session, income = data["session"], data["income"]
-        self.label(body, "Клиент " + driver, font=("Segoe UI Semibold", 20)).pack(
+        self.label(body, "Водитель " + driver, font=("Segoe UI Semibold", 20)).pack(
             anchor="w"
         )
         self.label(
@@ -1121,9 +1415,14 @@ class ServerPanel:
             table = Table(page, columns)
             table.pack(fill="both", expand=True)
             table.update_rows(rows, lambda r, field=key: r[field])
+        all_data = ttk.Frame(tabs, padding=(0, 12))
+        tabs.add(all_data, text="Профиль и все данные")
+        self._set_text(
+            self._text(all_data), json.dumps(data, ensure_ascii=False, indent=2)
+        )
         self.label(
             body,
-            "Снимок на момент открытия. Для обновления откройте данные клиента повторно.",
+            "Снимок на момент открытия. Для обновления откройте данные водителя повторно.",
             muted=True,
         ).pack(anchor="w", pady=(12, 0))
 

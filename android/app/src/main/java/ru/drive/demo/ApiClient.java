@@ -4,6 +4,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
@@ -21,9 +22,17 @@ final class ApiClient {
     private final String base;
     private final String token;
     private final Set<HttpURLConnection> connections = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
 
     ApiClient(String base, String token) { this.base = base; this.token = token; }
-    void cancelAll() { for (HttpURLConnection connection : connections) connection.disconnect(); connections.clear(); }
+    void cancelAll() {
+        synchronized (connections) {
+            for (HttpURLConnection connection : connections) connection.disconnect();
+            connections.clear();
+        }
+    }
+    /** Terminal cancellation for a disposable voice fork; the activity's reusable client uses cancelAll(). */
+    void close() { synchronized (connections) { closed = true; cancelAll(); } }
     ApiClient fork() { return new ApiClient(base, token); }
 
     static String normalizedUrl(String value) throws Exception {
@@ -45,9 +54,15 @@ final class ApiClient {
     byte[] audio(JSONObject body) throws Exception { return request("POST", "/me/speech", body); }
 
     JSONObject startVoice() throws Exception { return post("/me/voice/sessions", new JSONObject()); }
+    JSONObject startVoice(String offerId) throws Exception {
+        return post("/me/voice/sessions", new JSONObject().put("smart_offer_id", offerId));
+    }
     JSONObject voiceChunk(String session, int sequence, byte[] pcm) throws Exception {
+        return voiceChunk(session, sequence, pcm, 8000);
+    }
+    JSONObject voiceChunk(String session, int sequence, byte[] pcm, int timeout) throws Exception {
         return new JSONObject(new String(request("POST", "/me/voice/sessions/" + session + "/audio?sequence=" + sequence,
-                pcm, "application/octet-stream", 8000), StandardCharsets.UTF_8));
+                pcm, "application/octet-stream", timeout), StandardCharsets.UTF_8));
     }
     void endVoice(String session) throws Exception {
         request("DELETE", "/me/voice/sessions/" + session, null, null, 3000);
@@ -59,7 +74,10 @@ final class ApiClient {
     }
     private byte[] request(String method, String path, byte[] bytes, String contentType, int timeout) throws Exception {
         HttpURLConnection connection = (HttpURLConnection) new URL(base + path).openConnection();
-        connections.add(connection);
+        synchronized (connections) {
+            if (closed) { connection.disconnect(); throw new InterruptedIOException("Передача голоса остановлена"); }
+            connections.add(connection);
+        }
         try {
             connection.setRequestMethod(method);
             connection.setConnectTimeout(Math.min(12000, timeout));
@@ -71,11 +89,14 @@ final class ApiClient {
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", contentType);
                 connection.setFixedLengthStreamingMode(bytes.length);
+                if (closed) throw new InterruptedIOException("Передача голоса остановлена");
                 try (OutputStream out = connection.getOutputStream()) { out.write(bytes); }
             }
+            if (closed) throw new InterruptedIOException("Передача голоса остановлена");
             int status = connection.getResponseCode();
             InputStream stream = status >= 200 && status < 300 ? connection.getInputStream() : connection.getErrorStream();
             byte[] content = read(stream);
+            if (closed) throw new InterruptedIOException("Передача голоса остановлена");
             if (status < 200 || status >= 300) {
                 String message = "Сервер ответил " + status;
                 try {

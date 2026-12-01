@@ -106,6 +106,48 @@ def test_operator_can_control_clock_and_inspect_real_claims(replay):
     )
 
 
+def test_chart_uses_selected_day_and_playback_stops_before_next_day(replay):
+    client, headers = admin(replay)
+
+    def chart():
+        response = client.get("/demo/admin/snapshot", headers=headers)
+        response.raise_for_status()
+        return response.json()["throughput"]
+
+    full_day = chart()
+    assert full_day["start_at"] == "2025-12-10 00:00:00"
+    assert full_day["end_at"] == "2025-12-11 00:00:00"
+    assert full_day["period_kind"] == "selected_day"
+    assert full_day["source"] == "csv_archive"
+    assert full_day["totals"] == {"started": 3, "completed": 3}
+    client.post(
+        "/demo/admin/simulation", headers=headers,
+        json={"at": "2025-12-10 23:59:00", "running": False},
+    ).raise_for_status()
+    stopped = client.post(
+        "/demo/admin/simulation", headers=headers, json={"advance_seconds": 120},
+    )
+    stopped.raise_for_status()
+    state = stopped.json()
+    assert state["simulated_at"].startswith("2025-12-10 23:59:59")
+    assert state["period_start"] == "2025-12-10 00:00:00"
+    assert state["start_at"] == "2025-12-10 23:59:00"
+    assert state["period_finished"] is True and state["running"] is False
+    assert chart() == full_day
+    client.post(
+        "/demo/admin/simulation", headers=headers,
+        json={"at": "2025-12-11 12:00:00", "running": False},
+    ).raise_for_status()
+    next_day = chart()
+    assert next_day["start_at"] == "2025-12-11 00:00:00"
+    assert next_day["totals"] == {"started": 0, "completed": 0}
+    client.post(
+        "/demo/admin/simulation", headers=headers,
+        json={"at": "2025-12-10 12:00:00", "running": False},
+    ).raise_for_status()
+    assert chart() == full_day
+
+
 def test_shutdown_flushes_and_pauses_but_preserves_run(replay):
     client, headers = admin(replay)
     app = replay["app"]

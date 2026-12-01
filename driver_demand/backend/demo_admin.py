@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from contextlib import contextmanager
+from functools import lru_cache
 import hmac
 import os
 from pathlib import Path
@@ -11,6 +13,28 @@ import time
 from fastapi import BackgroundTasks, Depends, Header, HTTPException, Request
 import pandas as pd
 from .demo_api import SimulationRequest
+from .admin_analytics import (
+    app_driver_record,
+    archive_driver_detail,
+    archive_throughput,
+    completed_totals,
+    open_orders,
+    replay_period,
+    waiting_drivers,
+)
+
+
+@contextmanager
+def frozen_replay(runtime):
+    """One sync, then keep all nested session/report reads at the same clock."""
+    with runtime.lock:
+        runtime._sync()
+        previous = runtime._syncing
+        runtime._syncing = True
+        try:
+            yield
+        finally:
+            runtime._syncing = previous
 
 
 def install_admin(app, runtime, key, pairing_code, models):
@@ -26,6 +50,15 @@ def install_admin(app, runtime, key, pairing_code, models):
                 "bytes": path.stat().st_size if path.is_file() else None,
             }
         )
+
+    @lru_cache(maxsize=32)
+    def archive_day(day):
+        # The source archive is immutable for the lifetime of this runtime.
+        # Cache by the selected date, never by current replay time or claims.
+        start = pd.Timestamp(day).normalize()
+        with runtime.engine.connect() as db:
+            chart = archive_throughput(db, start, start + pd.Timedelta(days=1))
+        return {**chart, "period_kind": "selected_day"}
 
     def operator(request: Request, x_demo_admin_key: str = Header(default="")):
         if not request.client or request.client.host not in {
@@ -45,7 +78,7 @@ def install_admin(app, runtime, key, pairing_code, models):
         include_in_schema=False,
     )
     def snapshot():
-        with runtime.lock:
+        with frozen_replay(runtime):
             simulation = runtime.simulation()
             at = runtime._at()
             clients = []
@@ -74,16 +107,20 @@ def install_admin(app, runtime, key, pairing_code, models):
                         "profile": runtime.store.profile(driver).model_dump(),
                     }
                 )
-            orders = runtime.engine.orders(limit=500)
             claims = runtime.engine.claims()
-            # The overview is bounded; totals remain the full engine's counts.
             with runtime.engine.connect() as db:
+                period = replay_period(db, runtime.run_id, at)
+                orders = open_orders(db, period)
+                totals = completed_totals(db, period)
+                drivers = waiting_drivers(db, runtime, period, clients, totals)
+                chart = archive_day(str(pd.Timestamp(period["start"]).date()))
                 npc = [
                     dict(row)
                     for row in db.execute(
                         """
                     SELECT a.order_id,a.driver_id,a.accept_ts,a.done_ts,a.bid_price,
-                           o.from_zone,o.to_zone,o.trip_distance_m
+                           o.from_zone,o.to_zone,o.trip_distance_m,o.trip_duration_s,
+                           a.pickup_m,a.pickup_s,o.created_ts,o.passenger_price
                     FROM demo_replay_accepts a JOIN archive.orders o USING(order_id)
                     LEFT JOIN demo_replay_lifecycles l USING(order_id)
                     WHERE a.accept_ts<=:at AND (l.close_ts IS NULL OR l.close_ts>:at)
@@ -110,6 +147,7 @@ def install_admin(app, runtime, key, pairing_code, models):
                     )
                 ]
             recent = runtime.engine.events(at - pd.Timedelta(minutes=5), limit=5000)
+            simulation["stats"]["available_drivers"] = len(drivers)
             return {
                 "captured_at": datetime.now(timezone.utc).isoformat(),
                 "server": {
@@ -131,7 +169,13 @@ def install_admin(app, runtime, key, pairing_code, models):
                 "coverage": runtime.bounds["coverage"],
                 "clients": clients,
                 "clients_recently_seen": sum(c["recently_seen"] for c in clients),
+                "drivers": drivers,
+                "drivers_total": len(drivers),
+                "drivers_archive_total": sum(d["source"] == "archive" for d in drivers),
+                "drivers_app_total": sum(d["source"] == "app" for d in drivers),
                 "orders": orders,
+                "orders_total": len(orders),
+                "throughput": chart,
                 "claims": claims[-500:],
                 "claims_total": len(claims),
                 "archive_active_trips": npc,
@@ -140,7 +184,8 @@ def install_admin(app, runtime, key, pairing_code, models):
                 "event_window_minutes": 5,
                 "event_window_truncated": len(recent) >= 5000,
                 "limits": {
-                    "orders": 500,
+                    "orders": None,
+                    "drivers": None,
                     "claims": 500,
                     "archive_active_trips": 500,
                     "events": 500,
@@ -153,17 +198,46 @@ def install_admin(app, runtime, key, pairing_code, models):
         include_in_schema=False,
     )
     def driver_detail(driver_id: str):
-        if not runtime.store.rows(
-            "SELECT 1 FROM demo_drivers WHERE driver_id=?", (driver_id,)
-        ):
-            raise HTTPException(404, "Водитель не зарегистрирован в симуляции")
-        with runtime.lock:
-            return {
-                "session": runtime.session(driver_id),
-                "orders": runtime.orders(driver_id),
-                "income": runtime.income(driver_id),
-                "notifications": runtime.notifications(driver_id, runtime.now()),
-            }
+        with frozen_replay(runtime):
+            with runtime.engine.connect() as db:
+                period = replay_period(db, runtime.run_id, runtime._at())
+                totals = completed_totals(db, period)
+                if runtime.store.rows(
+                    "SELECT 1 FROM demo_drivers WHERE driver_id=?", (driver_id,)
+                ):
+                    session = runtime.session(driver_id)
+                    record = app_driver_record(
+                        {
+                            **session,
+                            "profile": runtime.store.profile(driver_id).model_dump(),
+                        },
+                        runtime,
+                        period,
+                        totals,
+                    )
+                    return {
+                        "driver": record,
+                        "session": session,
+                        "orders": runtime.orders(driver_id),
+                        "income": runtime.income(driver_id),
+                        "notifications": runtime.notifications(
+                            driver_id, runtime.now()
+                        ),
+                    }
+                waiting = next(
+                    (
+                        r
+                        for r in waiting_drivers(db, runtime, period, [], totals)
+                        if r["driver_id"] == driver_id
+                    ),
+                    None,
+                )
+                details = archive_driver_detail(db, runtime, driver_id, period, waiting)
+                if details is None:
+                    raise HTTPException(
+                        404, "Водитель отсутствует в текущей истории симуляции"
+                    )
+                return details
 
     @app.post(
         "/demo/admin/simulation",

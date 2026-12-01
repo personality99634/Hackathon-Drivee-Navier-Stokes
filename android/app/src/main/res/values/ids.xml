@@ -1,22 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <item type="id" name="smart_offer" />
+    <item type="id" name="smart_timer" />
+    <item type="id" name="smart_countdown" />
+    <item type="id" name="smart_passenger_price" />
+    <item type="id" name="smart_accept" />
+    <item type="id" name="smart_ai_propose" />
+    <item type="id" name="smart_custom" />
+    <item type="id" name="smart_price_input" />
+    <item type="id" name="smart_price_submit" />
+    <item type="id" name="smart_skip" />
+    <item type="id" name="smart_voice_status" />
+    <item type="id" name="smart_queued_order" />
     <item type="id" name="orders_tab" />
     <item type="id" name="income_tab" />
     <item type="id" name="priority_tab" />
     <item type="id" name="payment_tab" />
-    <item type="id" name="simulation_tab" />
-    <item type="id" name="simulation_current_time" />
-    <item type="id" name="simulation_play" />
-    <item type="id" name="simulation_speed_1" />
-    <item type="id" name="simulation_speed_10" />
-    <item type="id" name="simulation_speed_60" />
-    <item type="id" name="simulation_advance_1" />
-    <item type="id" name="simulation_advance_5" />
-    <item type="id" name="simulation_date" />
-    <item type="id" name="simulation_time" />
-    <item type="id" name="simulation_apply" />
-    <item type="id" name="simulation_events" />
+    <item type="id" name="district_tab" />
+    <item type="id" name="district_current_zone" />
+    <item type="id" name="district_select" />
+    <item type="id" name="district_current_time" />
     <item type="id" name="trip_status" />
+    <item type="id" name="trip_skip" />
     <item type="id" name="order_ai_price" />
     <item type="id" name="assistant_button" />
     <item type="id" name="assistant_input" />
@@ -44,6 +49,11 @@
     <item type="id" name="menu_button" />
     <item type="id" name="status_button" />
     <item type="id" name="orders_list" />
+    <item type="id" name="active_orders" />
+    <item type="id" name="available_orders" />
+    <item type="id" name="orders_count" />
+    <item type="id" name="orders_sort" />
+    <item type="id" name="order_pickup" />
     <item type="id" name="demo_status" />
     <item type="id" name="drawer" />
     <item type="id" name="refresh_button" />

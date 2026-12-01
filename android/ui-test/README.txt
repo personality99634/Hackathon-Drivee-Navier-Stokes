@@ -11,17 +11,22 @@ Start a separate test server against its own database, not the phone's active se
   .venv\Scripts\python.exe -m driver_demand.demo_server --db data/ui-test-server/city-demo.sqlite3 --host 127.0.0.1 --port 8001 --pairing-code 914268
 This copies the source archive on its first run. Reusing that test database keeps
 previous simulated trips; the test compares income to the starting ride count.
-Before instrumentation, use the app against this isolated server to select a
-CSV time and driver district with actionable completed-in-archive orders still
-open after a one-minute step. The initial midnight boundary may have no orders;
+Before instrumentation, use the server panel to select and pause at a CSV time
+with actionable completed-in-archive orders. Select the driver district in the
+Android District tab. The initial midnight boundary may have no orders;
 the test needs available AI-priced offers and does not fabricate them.
 
 Run against that isolated server:
   .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
 
-UI regression checks for APK 1.4:
+UI regression checks for APK 1.8:
+  - Verify every available card is included in the displayed count and pickup
+    distances are ordered nearest first, with unknown distances last. Check
+    that the active trip has its own section before the available feed and
+    all normal Accept, Custom price, and AI proposal actions stay disabled
+    during that trip. Smart-offer reservation uses its separate controls.
   - Measure real TextView line glyph centers and compare them with icon centers
-    for all five navigation items, including Simulation.
+    for all five navigation items, including District.
   - Verify the inline AI price remains read-only, with a Propose button to its
     right; both appear above the adjacent Accept and Custom price buttons.
     The old separate AI bid calculation button must be absent.
@@ -34,11 +39,12 @@ UI regression checks for APK 1.4:
   - Toggle notifications both before and during a trip and assert that the
     independent trip state does not change. The removed top notification banner
     must remain absent with notifications enabled as well as disabled.
-  - Inspect Simulation date/time pickers, pause playback, change its speed, and
-    advance the CSV clock by one minute. Start with available archive orders,
-    at least one valid actionable AI price, and enough remaining source time
-    in the separate test run. Source data and predictions are not fabricated
-    to satisfy these prerequisites.
+  - Change the driver district and restore it. Verify district selection is
+    disabled during an active trip and that city time is read-only. Removed
+    date/time, speed, playback, and manual time-step controls must be absent.
+    Start with available archive orders, at least one valid actionable AI price,
+    and enough remaining source time in the separate test run. Source data and
+    predictions are not fabricated to satisfy these prerequisites.
 The checks assert rendered views and user actions. They do not parse source text
 or set application state to simulate a successful wake phrase.
 

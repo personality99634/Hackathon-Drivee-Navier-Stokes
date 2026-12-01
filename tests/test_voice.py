@@ -227,3 +227,187 @@ def test_authenticated_http_protocol_and_body_bounds():
     assert result.status_code == 200
     assert result.json()["command"] == "сколько я заработал"
     assert client.delete(url.split("/audio")[0]).json() == {"status": "closed"}
+
+
+def reply_session(results, *, clock=None, remaining=20):
+    recognizer = FakeRecognizer(results)
+    now = [10.0] if clock is None else clock
+    valid = [True]
+    checks = []
+
+    def validate(driver, offer_id):
+        checks.append((driver, offer_id))
+        if driver != "23357" or offer_id != "offer-a" or not valid[0]:
+            raise HTTPException(409, "Offer unavailable")
+        return {"remaining_seconds": remaining}
+
+    manager = VoiceSessions(
+        lambda: recognizer, clock=lambda: now[0], smart_offer_validator=validate
+    )
+    created = manager.create("23357", "offer-a")
+    return manager, created, valid, now, checks, recognizer
+
+
+def test_smart_reply_requires_active_owned_offer_even_before_model_load():
+    manager = VoiceSessions(lambda: pytest.fail("Must not load model"))
+    with pytest.raises(HTTPException) as error:
+        manager.create("23357", "offer-a")
+    assert error.value.status_code == 409
+    assert not manager.sessions
+
+
+@pytest.mark.parametrize(
+    "text,reply",
+    [
+        ("бери", {"action": "accept"}),
+        ("пропускай", {"action": "skip"}),
+        ("ставь двести", {"action": "bid", "price": 200.0}),
+        ("бери за 200,50", {"action": "bid", "price": 200.5}),
+        ("эй драйви бери", {"action": "accept"}),
+    ],
+)
+def test_smart_reply_is_final_only_and_needs_no_wake(text, reply):
+    manager, created, _, _, checks, recognizer = reply_session(
+        [(False, text), (True, text)]
+    )
+    sid = created["session_id"]
+    assert created["state"] == "listening_reply"
+    assert created["response_mode"] == "smart_reply"
+    assert created["smart_offer_id"] == "offer-a"
+    assert created["remaining_seconds"] == 20
+    assert manager.feed(sid, "23357", 0, PCM)["command"] is None
+    result = manager.feed(sid, "23357", 1, PCM)
+    assert result["command"]
+    assert result["smart_reply"] == reply
+    assert result["state"] == "reply_complete"
+    assert result["utterance_id"]
+    assert all(item == ("23357", "offer-a") for item in checks)
+    # A retry cannot duplicate recognition, while a second reply is blocked.
+    assert manager.feed(sid, "23357", 1, PCM) == result
+    assert recognizer.calls == 2
+    with pytest.raises(HTTPException) as error:
+        manager.feed(sid, "23357", 2, PCM)
+    assert error.value.status_code == 409
+
+
+def test_smart_reply_unknown_and_negative_keep_listening_without_command():
+    manager, created, *_ = reply_session(
+        [
+            (True, "не бери эй драйви бери"),
+            (True, "где выгодный район"),
+            (True, "ставь -200"),
+            (True, "ставь двести"),
+        ]
+    )
+    sid = created["session_id"]
+    for sequence in range(3):
+        result = manager.feed(sid, "23357", sequence, PCM)
+        assert result["command"] is None
+        assert result["reason"] == "clarify"
+        assert result["state"] == "listening_reply"
+    assert manager.feed(sid, "23357", 3, PCM)["smart_reply"] == {
+        "action": "bid",
+        "price": 200.0,
+    }
+
+
+def test_smart_offer_invalidation_blocks_already_open_voice_session():
+    manager, created, valid, _, _, recognizer = reply_session([(True, "бери")])
+    valid[0] = False
+    with pytest.raises(HTTPException) as error:
+        manager.feed(created["session_id"], "23357", 0, PCM)
+    assert error.value.status_code == 409
+    assert recognizer.calls == 0
+
+
+def test_smart_reply_server_deadline_does_not_reset_with_new_audio():
+    manager, created, _, now, _, recognizer = reply_session(
+        [(False, ""), (True, "бери")], remaining=3
+    )
+    manager.feed(created["session_id"], "23357", 0, PCM)
+    now[0] += 3
+    with pytest.raises(HTTPException) as error:
+        manager.feed(created["session_id"], "23357", 1, PCM)
+    assert error.value.status_code == 409
+    assert recognizer.calls == 1
+
+
+def test_smart_reply_never_transfers_to_other_driver():
+    manager, created, *_ = reply_session([(True, "бери")])
+    with pytest.raises(HTTPException) as error:
+        manager.feed(created["session_id"], "23358", 0, PCM)
+    assert error.value.status_code == 404
+    with pytest.raises(HTTPException) as error:
+        manager.create("23358", "offer-a")
+    assert error.value.status_code == 409
+
+
+def test_http_smart_reply_context_is_explicit_and_extra_bypass_fields_rejected():
+    manager, _, *_ = reply_session([(True, "бери")])
+    app = FastAPI()
+    register_voice_routes(app, lambda: "23357", manager=manager)
+    client = TestClient(app)
+    assert (
+        client.post(
+            "/me/voice/sessions", json={"response_mode": "smart_reply"}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post("/me/voice/sessions", json={"smart_offer_id": ""}).status_code
+        == 422
+    )
+    assert (
+        client.post("/me/voice/sessions", json={"smart_offer_id": "wrong"}).status_code
+        == 409
+    )
+    response = client.post("/me/voice/sessions", json={"smart_offer_id": "offer-a"})
+    assert response.status_code == 200
+    assert response.json()["state"] == "listening_reply"
+
+
+def test_vosk_reply_grammar_is_offer_only_and_preserves_negative_unknown_speech():
+    class RecognizerWithGrammar(FakeRecognizer):
+        grammar = None
+
+        def SetGrammar(self, grammar):
+            self.grammar = json.loads(grammar)
+
+    class ModelVocabulary:
+        def vosk_model_find_word(self, word):
+            return -1 if word == "выстави" else 0
+
+    class RecordingFactory(VoskRecognizerFactory):
+        def __init__(self):
+            self.model = ModelVocabulary()
+            self.created = []
+
+        def __call__(self):
+            recognizer = RecognizerWithGrammar([(True, "бери")])
+            self.created.append(recognizer)
+            return recognizer
+
+    factory = RecordingFactory()
+    manager = VoiceSessions(
+        factory, smart_offer_validator=lambda driver, offer: {"remaining_seconds": 20}
+    )
+    ordinary = manager.create("23357")
+    assert factory.created[0].grammar is None
+    assert manager.feed(ordinary["session_id"], "23357", 0, PCM)["command"] is None
+    smart = manager.create("23357", "offer-a")
+    vocabulary = factory.created[1].grammar
+    assert {
+        "[unk]",
+        "не",
+        "нет",
+        "надо",
+        "я",
+        "передумал",
+        "бери",
+        "двести",
+        "тысяч",
+    }.issubset(vocabulary)
+    assert "выстави" not in vocabulary
+    assert manager.feed(smart["session_id"], "23357", 0, PCM)["smart_reply"] == {
+        "action": "accept"
+    }

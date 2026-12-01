@@ -4,8 +4,6 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
-import android.app.DatePickerDialog;
-import android.app.TimePickerDialog;
 import android.content.SharedPreferences;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -48,7 +46,6 @@ import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
-import java.util.Calendar;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -68,7 +65,7 @@ public final class MainActivity extends Activity {
     private TextView demoStatus;
     private TextView microphoneStatus, voicePanelStatus, voiceTranscript, voiceToggle;
     private VoiceIndicator mainVoiceIndicator, sheetVoiceIndicator;
-    private JSONObject session = new JSONObject(), income = new JSONObject(), simulation = new JSONObject();
+    private JSONObject session = new JSONObject(), income = new JSONObject();
     private JSONArray orders = new JSONArray();
     private Dialog currentSheet, connectionDialog, orderDialog;
     private MediaPlayer player;
@@ -76,12 +73,12 @@ public final class MainActivity extends Activity {
     private VoiceController voice;
     private volatile boolean visible;
     private boolean refreshing, connected, polling;
-    private boolean notificationsUpdating, simulationUpdating, simulationTimeEdited;
-    private LocalDateTime selectedSimulationTime;
+    private boolean notificationsUpdating, tripSkipping, zoneUpdating;
     private int renderedTab = -1;
-    private static final DateTimeFormatter SERVER_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private boolean voiceEnabled, voiceBusy, audioPending, permissionPrompted, listeningForQuestion;
     private int voiceFailures, audioGeneration;
+    private long voiceRetryNotBefore;
+    private ApiClient voiceFailureClient;
     private long voiceAcknowledgedUntil;
     private String voiceState = "Голосовой помощник выключен", heardText = "";
     private static final int MICROPHONE_PERMISSION = 42;
@@ -90,6 +87,13 @@ public final class MainActivity extends Activity {
     private int tab = 0;
     private long lastNotification = 0;
     private String errorText = "", selectedOrder = "";
+    private Dialog smartDialog;
+    private JSONObject smartOffer, queuedOrder;
+    private TextView smartMessage, smartCountdown;
+    private SmartTimer smartTimer;
+    private LinearLayout smartActions;
+    private long smartDeadline;
+    private boolean smartPolling, smartSubmitting;
     private static final Locale RU = new Locale("ru", "RU");
 
     @Override public void onCreate(Bundle state) {
@@ -98,10 +102,21 @@ public final class MainActivity extends Activity {
         voiceEnabled = preferences.getBoolean("voice_enabled", true);
         voice = new VoiceController(this, handler, new VoiceController.Listener() {
             @Override public void onState(String state, String heard, boolean wakeDetected) {
+                if (state.equals("transport_recovered")) { voiceFailures = 0; voiceRetryNotBefore = 0; return; }
+                boolean delayed = state.equals("transport_delayed");
+                if (smartDialog != null) {
+                    if (smartMessage != null && !smartSubmitting) smartMessage.setText(
+                            state.equals("connecting") ? "Подключаем микрофон…"
+                            : delayed ? "Соединение задерживается, передаём голос…"
+                            : state.equals("clarify") ? "Не понял ответ. Скажите «Бери», «Ставь 200» или «Пропустить»."
+                            : heard.isEmpty() ? "Слушаю ответ без «Эй, драйви»…" : "Вы говорите: «" + heard + "»");
+                    return;
+                }
                 boolean wasListening = listeningForQuestion;
-                listeningForQuestion = state.equals("listening");
+                if (!delayed) listeningForQuestion = state.equals("listening");
                 if (listeningForQuestion && !wasListening) heardText = "";
                 voiceState = state.equals("connecting") ? "Подключаем микрофон к серверу…"
+                        : delayed ? "Соединение задерживается, передаём голос…"
                         : state.equals("listening") ? "Слушаю вопрос…"
                         : state.equals("timeout") ? "Не услышал вопрос. Скажите «Эй, драйви» ещё раз" : "Скажите «Эй, драйви»";
                 // Incidental speech before the wake phrase is not presented as a user's question.
@@ -116,9 +131,11 @@ public final class MainActivity extends Activity {
                 }
             }
             @Override public void onCommand(String command) {
+                if (smartDialog != null) { submitSmartReply(obj("text", command)); return; }
                 boolean wasListening = listeningForQuestion;
                 listeningForQuestion = false;
                 voiceFailures = 0;
+                voiceRetryNotBefore = 0;
                 heardText = command;
                 voiceState = "Запрос распознан. Рассчитываем ответ…";
                 voiceAcknowledgedUntil = SystemClock.uptimeMillis() + 1800;
@@ -133,17 +150,27 @@ public final class MainActivity extends Activity {
                 ask("auto", command, voiceOrderContext());
             }
             @Override public void onError(Exception error) {
+                int status = error instanceof ApiClient.ApiException ? ((ApiClient.ApiException)error).status : 0;
+                String failure = error instanceof java.net.SocketException || error instanceof java.net.SocketTimeoutException
+                        || error instanceof java.net.UnknownHostException || status == 502 || status == 504
+                        ? "Соединение прервалось. Повторите запрос." : readable(error);
+                if (smartDialog != null) {
+                    if (smartMessage != null) smartMessage.setText("Микрофон: " + failure + " Можно нажать кнопку.");
+                    return;
+                }
                 listeningForQuestion = false;
-                voiceState = "Микрофон приостановлен: " + readable(error);
+                voiceState = "Микрофон приостановлен: " + failure;
                 updateVoiceViews();
                 voiceFailures++;
-                int status = error instanceof ApiClient.ApiException ? ((ApiClient.ApiException)error).status : 0;
+                voiceFailureClient = api;
                 boolean retryable = !(error instanceof SecurityException)
-                        && (status == 0 || status == 404 || status == 409 || status == 429 || status >= 500);
+                        && (status == 0 || status == 404 || status == 429 || status >= 500);
                 if (retryable && voiceFailures <= 3 && visible && voiceEnabled) {
+                    long retryDelay = Math.min(12000, 3000L * voiceFailures);
+                    voiceRetryNotBefore = SystemClock.uptimeMillis() + retryDelay;
                     handler.removeCallbacks(voiceRetry);
-                    handler.postDelayed(voiceRetry, Math.min(12000, 3000L * voiceFailures));
-                }
+                    handler.postDelayed(voiceRetry, retryDelay);
+                } else voiceRetryNotBefore = Long.MAX_VALUE;
             }
         });
         getWindow().setStatusBarColor(BG);
@@ -168,6 +195,7 @@ public final class MainActivity extends Activity {
         super.onStart(); visible = true;
         if (api != null) refresh();
         handler.postDelayed(pollTask, 4000);
+        handler.postDelayed(smartPollTask, 1000);
     }
     @Override protected void onStop() {
         visible = false;
@@ -177,8 +205,11 @@ public final class MainActivity extends Activity {
         voiceBusy = false; listeningForQuestion = false;
         updateVoiceViews();
         generation++;
-        refreshing = false; polling = false; notificationsUpdating = false; simulationUpdating = false;
+        refreshing = false; polling = false; notificationsUpdating = false; tripSkipping = false; zoneUpdating = false;
         handler.removeCallbacks(pollTask);
+        handler.removeCallbacks(smartPollTask);
+        smartPolling = false;
+        closeSmartOffer();
         if (api != null) api.cancelAll();
         if (connectionClient != null) connectionClient.cancelAll();
         stopSpeechPlayback();
@@ -210,15 +241,18 @@ public final class MainActivity extends Activity {
     }
 
     private void refresh() {
-        if (api == null || refreshing || notificationsUpdating || simulationUpdating) return;
+        if (api == null || refreshing || notificationsUpdating || tripSkipping || zoneUpdating) return;
         refreshing = true;
         final int revision = stateRevision;
         ApiClient client = api;
-        work(() -> new JSONObject[]{client.get("/demo/session"), client.get("/demo/orders"), client.get("/demo/income"), client.get("/demo/simulation")}, result -> {
+        work(() -> new JSONObject[]{client.get("/demo/session"), client.get("/demo/orders"), client.get("/demo/income")}, result -> {
             if (revision != stateRevision) { refreshing = false; refresh(); return; }
             refreshing = false; connected = true; errorText = "";
-            session = result[0]; orders = result[1].optJSONArray("orders"); income = result[2]; simulation = result[3];
-            if (!simulationTimeEdited) selectedSimulationTime = parseSimulationTime(simulation.optString("simulated_at"));
+            String previousRun = session.optString("run_id");
+            session = result[0]; orders = result[1].optJSONArray("orders"); income = result[2];
+            if (!previousRun.equals(session.optString("run_id")) || session.isNull("queued_order_id")) queuedOrder = null;
+            if (smartOffer != null && (!smartOffer.optString("run_id").equals(session.optString("run_id"))
+                    || !notificationsEnabled())) closeSmartOffer();
             if (orders == null) orders = new JSONArray();
             if (drawer == null) render();
             ensureVoiceStarted(true);
@@ -250,10 +284,245 @@ public final class MainActivity extends Activity {
                     polling = false; connected = false; errorText = readable(error); voice.stop(); render();
                 });
             }
-            if (api != null && !notificationsUpdating && !simulationUpdating) refresh();
+            if (api != null && !notificationsUpdating && !tripSkipping) refresh();
             handler.postDelayed(this, 6000);
         }
     };
+
+    private final Runnable smartPollTask = new Runnable() {
+        @Override public void run() {
+            if (!visible) return;
+            if (api != null && connected && !smartPolling && !smartSubmitting && !tripSkipping && !notificationsUpdating && !zoneUpdating) {
+                smartPolling = true;
+                final int revision = stateRevision;
+                ApiClient client = api;
+                work(() -> client.get("/demo/smart-offer"), response -> {
+                    smartPolling = false;
+                    if (revision != stateRevision) return;
+                    queuedOrder = response.optJSONObject("queued_order");
+                    JSONObject offer = response.optJSONObject("offer");
+                    if (!notificationsEnabled() || offer == null) {
+                        if (smartDialog != null) closeSmartOffer();
+                        return;
+                    }
+                    if (!offer.optString("run_id").equals(session.optString("run_id"))) return;
+                    if (smartOffer != null && smartOffer.optString("id").equals(offer.optString("id"))) {
+                        smartDeadline = Math.min(smartDeadline, SystemClock.elapsedRealtime() + (long)(offer.optDouble("ttl_seconds") * 1000));
+                    } else if (!offer.optString("id").equals(preferences.getString("last_smart_offer", ""))) {
+                        showSmartOffer(offer);
+                    }
+                }, error -> {
+                    smartPolling = false;
+                    if (revision != stateRevision || smartDialog == null || smartSubmitting) return;
+                    int status = error instanceof ApiClient.ApiException ? ((ApiClient.ApiException)error).status : 0;
+                    if (status == 401 || status == 404 || status == 409) closeSmartOffer();
+                    else if (smartMessage != null) smartMessage.setText("Связь нестабильна. Таймер продолжает идти; можно повторить действие.");
+                });
+            }
+            handler.postDelayed(this, 2000);
+        }
+    };
+
+    private final Runnable smartTick = new Runnable() {
+        @Override public void run() {
+            if (smartDialog == null) return;
+            long remaining = Math.max(0, smartDeadline - SystemClock.elapsedRealtime());
+            if (remaining == 0) { closeSmartOffer(); return; }
+            if (smartTimer != null) { smartTimer.fraction = Math.min(1f, remaining / 20000f); smartTimer.invalidate(); }
+            if (smartCountdown != null) smartCountdown.setText("На ответ " + ((remaining + 999) / 1000) + " с");
+            handler.postDelayed(this, 80);
+        }
+    };
+
+    private void showSmartOffer(JSONObject offer) {
+        JSONObject order = offer.optJSONObject("order");
+        if (order == null || offer.optDouble("ttl_seconds") <= 0) return;
+        closeSmartOffer();
+        if (orderDialog != null) orderDialog.dismiss();
+        dismissSheet(); holdVoice("Смарт-уведомление • озвучиваем заказ");
+        smartOffer = offer; smartSubmitting = false;
+        preferences.edit().putString("last_smart_offer", offer.optString("id")).apply();
+        smartDeadline = SystemClock.elapsedRealtime() + (long)(Math.min(20, offer.optDouble("ttl_seconds")) * 1000);
+        Dialog dialog = new Dialog(this); dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        smartDialog = dialog;
+        LinearLayout wrapper = column(); wrapper.setId(R.id.smart_offer);
+        wrapper.setBackground(background(BG, 22, 0)); wrapper.setPadding(dp(18), dp(8), dp(18), dp(12));
+        smartTimer = new SmartTimer(); smartTimer.setId(R.id.smart_timer);
+        wrapper.addView(smartTimer, new LinearLayout.LayoutParams(-1, dp(18)));
+        LinearLayout heading = row();
+        heading.addView(text("Следующий выгодный заказ", 20, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+        wrapper.addView(heading);
+        smartCountdown = text("На ответ 20 с", 13, CYAN, true); smartCountdown.setId(R.id.smart_countdown);
+        smartCountdown.setPadding(0, dp(6), 0, dp(6)); wrapper.addView(smartCountdown);
+        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true);
+        LinearLayout panel = column(); scroll.addView(panel);
+        wrapper.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        paragraph(panel, "В районе вашей высадки · до завершения ≈ "
+                + Math.max(1, (int)Math.ceil(offer.optDouble("remaining_seconds") / 60)) + " мин", MUTED);
+        route(panel, "А", order.optString("from_label", "Район " + order.optString("from_zone")), CYAN);
+        route(panel, "Б", order.optString("to_label", "Район " + order.optString("to_zone")), LIME);
+        TextView fare = text(money(order.optDouble("offered_price")), 32, LIME, true);
+        fare.setId(R.id.smart_passenger_price); panel.addView(fare);
+        panel.addView(text("Цена пассажира · выгодный", 12, MUTED, false));
+        paragraph(panel, "До подачи ≈ " + Math.max(1, (int)Math.ceil(offer.optDouble("total_pickup_minutes")))
+                + " мин, включая текущую высадку\nПосле высадки ≈ " + number(offer.optDouble("pickup_minutes"), 1)
+                + " мин", TEXT);
+        panel.addView(text(offer.optString("pickup_estimate_description", "Оценка по CSV; точных координат подачи нет"), 11, MUTED, false));
+        smartActions = column(); panel.addView(smartActions);
+        LinearLayout quoteRow = row();
+        quoteRow.addView(text("AI ставка: " + optionalMoney(order, "ai_recommended_price"), 16, CYAN, true), new LinearLayout.LayoutParams(0, -2, 1));
+        double aiPrice = order.optDouble("ai_recommended_price", Double.NaN);
+        TextView proposeAi = button("Предложить", SURFACE, CYAN, v -> submitSmartReply(obj("action", "bid", "price", aiPrice)));
+        proposeAi.setId(R.id.smart_ai_propose); proposeAi.setEnabled(validOfferPrice(aiPrice));
+        if (!proposeAi.isEnabled()) proposeAi.setAlpha(.45f);
+        quoteRow.addView(proposeAi, new LinearLayout.LayoutParams(-2, -2)); smartActions.addView(quoteRow);
+        LinearLayout actions = row();
+        TextView accept = button("Принять за\n" + money(order.optDouble("offered_price")), CYAN, CARD,
+                v -> submitSmartReply(obj("action", "accept"))); accept.setId(R.id.smart_accept);
+        TextView custom = button("Своя цена", SURFACE, TEXT, null); custom.setId(R.id.smart_custom);
+        accept.setMinHeight(dp(64)); custom.setMinHeight(dp(64));
+        addEqual(actions, accept); addEqual(actions, custom); smartActions.addView(actions);
+        LinearLayout customRow = row(); customRow.setVisibility(View.GONE);
+        EditText amount = input("Ваша ставка, ₽", ""); amount.setId(R.id.smart_price_input);
+        amount.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        customRow.addView(amount, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView send = button("Предложить", CYAN, CARD, v -> {
+            double price;
+            try { price = Double.parseDouble(amount.getText().toString().trim().replace(',', '.')); }
+            catch (NumberFormatException error) { amount.setError("Введите сумму"); return; }
+            if (!validOfferPrice(price)) { amount.setError("От 0,01 до 100 000 ₽, до двух знаков после запятой"); return; }
+            submitSmartReply(obj("action", "bid", "price", price));
+        }); send.setId(R.id.smart_price_submit); customRow.addView(send, new LinearLayout.LayoutParams(-2, -2)); smartActions.addView(customRow);
+        custom.setOnClickListener(v -> {
+            stopSpeechPlayback(); voice.stop();
+            customRow.setVisibility(View.VISIBLE); amount.requestFocus();
+            ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(amount, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+            if (smartMessage != null) smartMessage.setText("Введите цену. Таймер продолжает идти.");
+        });
+        TextView skip = button("Пропустить", CARD, MUTED, v -> submitSmartReply(obj("action", "skip")));
+        skip.setId(R.id.smart_skip); smartActions.addView(skip);
+        smartMessage = text("Озвучиваем заказ…", 14, CYAN, true); smartMessage.setId(R.id.smart_voice_status);
+        smartMessage.setPadding(0, dp(10), 0, dp(6)); panel.addView(smartMessage);
+        paragraph(panel, "После озвучки: «Бери», «Ставь 200» или «Пропустить».\nЗаказ будет следующим после текущей поездки.", MUTED);
+        dialog.setContentView(wrapper); dialog.setCanceledOnTouchOutside(false);
+        dialog.setOnCancelListener(d -> submitSmartReply(obj("action", "skip")));
+        dialog.setOnDismissListener(d -> { if (smartDialog == dialog) closeSmartOffer(); });
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawableResource(android.R.color.transparent); window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            window.setDimAmount(.7f); window.setGravity(Gravity.BOTTOM);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        dialog.show();
+        if (window != null) window.setLayout(-1, (int)(getResources().getDisplayMetrics().heightPixels * .88));
+        wrapper.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        handler.post(smartTick); speakSmartOffer(offer);
+    }
+
+    private void speakSmartOffer(JSONObject offer) {
+        stopSpeechPlayback(); holdVoice("Смарт-уведомление • озвучиваем заказ");
+        audioPending = true; final int attempt = ++audioGeneration;
+        final String id = offer.optString("id"); ApiClient client = api;
+        work(() -> client.audio(obj("text", offer.optString("speech_text"))), wav -> {
+            if (attempt != audioGeneration || !isCurrentSmartOffer(id)) return;
+            try {
+                releaseAudio(); audioFile = File.createTempFile("smart-offer-", ".wav", getCacheDir());
+                try (FileOutputStream stream = new FileOutputStream(audioFile)) { stream.write(wav); }
+                MediaPlayer media = new MediaPlayer(); player = media;
+                media.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+                media.setDataSource(audioFile.getAbsolutePath());
+                media.setOnPreparedListener(prepared -> {
+                    if (player == prepared && attempt == audioGeneration && isCurrentSmartOffer(id)) { audioPending = false; prepared.start(); }
+                });
+                media.setOnCompletionListener(finished -> {
+                    if (player != finished) return;
+                    stopSpeechPlayback(); startSmartListening();
+                });
+                media.setOnErrorListener((failed, what, extra) -> {
+                    if (player == failed) { stopSpeechPlayback(); startSmartListening(); }
+                    return true;
+                });
+                media.prepareAsync();
+            } catch (Exception error) { stopSpeechPlayback(); startSmartListening(); }
+        }, error -> {
+            if (attempt != audioGeneration || !isCurrentSmartOffer(id)) return;
+            stopSpeechPlayback(); startSmartListening();
+        });
+    }
+
+    private boolean isCurrentSmartOffer(String id) {
+        return smartDialog != null && smartOffer != null && smartOffer.optString("id").equals(id)
+                && SystemClock.elapsedRealtime() < smartDeadline;
+    }
+
+    private void startSmartListening() {
+        if (smartDialog == null || smartOffer == null || smartSubmitting || audioPending || player != null || !visible) return;
+        if (!voiceEnabled || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            smartMessage.setText("Микрофон выключен. Выберите действие кнопкой."); return;
+        }
+        if (SystemClock.elapsedRealtime() >= smartDeadline) { closeSmartOffer(); return; }
+        voiceBusy = false;
+        smartMessage.setText("Слушаю ответ без «Эй, драйви»…");
+        voice.startReply(api, smartOffer.optString("id"));
+    }
+
+    private void submitSmartReply(JSONObject reply) {
+        if (smartOffer == null || smartSubmitting || !isCurrentSmartOffer(smartOffer.optString("id"))) return;
+        smartSubmitting = true; stateRevision++;
+        stopSpeechPlayback(); voice.stop();
+        String id = smartOffer.optString("id"); ApiClient client = api;
+        setSmartControlsEnabled(smartActions, false); smartMessage.setText("Отправляем ответ…");
+        work(() -> client.post("/demo/smart-offer/" + id + "/respond", reply), result -> {
+            if ("clarify".equals(result.optString("status")) && isCurrentSmartOffer(id)) {
+                smartSubmitting = false; setSmartControlsEnabled(smartActions, true);
+                startSmartListening();
+                if (smartMessage != null) smartMessage.setText(result.optString("message", "Скажите «Бери», «Ставь 200» или «Пропустить».")); return;
+            }
+            if (smartOffer != null && smartOffer.optString("id").equals(id)) closeSmartOffer();
+            if (result.optJSONObject("queued_order") != null) queuedOrder = result.optJSONObject("queued_order");
+            toast("queued".equals(result.optString("status")) ? "Следующий заказ закреплён за вами" : "Заказ пропущен");
+            refresh();
+        }, error -> {
+            if (!isCurrentSmartOffer(id)) return;
+            int status = error instanceof ApiClient.ApiException ? ((ApiClient.ApiException)error).status : 0;
+            if (status == 409 || status == 404 || status == 401) {
+                closeSmartOffer(); toast(readable(error)); refresh(); return;
+            }
+            smartSubmitting = false; setSmartControlsEnabled(smartActions, true);
+            startSmartListening(); if (smartMessage != null) smartMessage.setText(readable(error));
+        });
+    }
+
+    private void setSmartControlsEnabled(View view, boolean enabled) {
+        if (view == null) return;
+        view.setEnabled(enabled);
+        if (enabled && view.getId() == R.id.smart_ai_propose && smartOffer != null) {
+            JSONObject order = smartOffer.optJSONObject("order");
+            view.setEnabled(order != null && validOfferPrice(order.optDouble("ai_recommended_price", Double.NaN)));
+        }
+        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup)view).getChildCount(); i++)
+            setSmartControlsEnabled(((ViewGroup)view).getChildAt(i), enabled);
+    }
+
+    private void closeSmartOffer() {
+        handler.removeCallbacks(smartTick);
+        Dialog previous = smartDialog; smartDialog = null; smartOffer = null; smartSubmitting = false;
+        smartMessage = null; smartTimer = null; smartCountdown = null; smartActions = null;
+        if (previous != null) { voice.stop(); stopSpeechPlayback(); previous.dismiss(); resumeVoice(); }
+    }
+
+    private final class SmartTimer extends View {
+        float fraction = 1;
+        final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        SmartTimer() { super(MainActivity.this); setContentDescription("Оставшееся время ответа на заказ"); }
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas); float y = getHeight() / 2f, r = dp(4), inset = dp(6), width = getWidth() - inset * 2;
+            paint.setColor(SURFACE); canvas.drawRoundRect(inset, y - r, inset + width, y + r, r, r, paint);
+            paint.setColor(fraction < .25f ? ROSE : CYAN);
+            canvas.drawRoundRect(inset, y - r, inset + width * fraction, y + r, r, r, paint);
+            canvas.drawCircle(inset + width * fraction, y, dp(6), paint);
+        }
+    }
 
     private void render() {
         int previousScroll = renderedTab == tab && contentScroll != null ? contentScroll.getScrollY() : 0;
@@ -267,12 +536,12 @@ public final class MainActivity extends Activity {
         header.addView(iconButton("menu", "Открыть профиль", R.id.menu_button, v -> showDrawer()), new LinearLayout.LayoutParams(dp(48), -1));
         if (tab == 0) {
             NotificationSwitch notificationSwitch = new NotificationSwitch(notificationsEnabled());
-            notificationSwitch.setId(R.id.status_button); notificationSwitch.setEnabled(connected && !notificationsUpdating);
-            notificationSwitch.setAlpha(notificationsUpdating ? .6f : 1f);
+            notificationSwitch.setId(R.id.status_button); notificationSwitch.setEnabled(connected && !notificationsUpdating && !tripSkipping);
+            notificationSwitch.setAlpha(notificationsUpdating || tripSkipping ? .6f : 1f);
             LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(0, dp(42), 1); statusParams.setMargins(dp(16), 0, dp(16), 0);
             header.addView(notificationSwitch, statusParams); notificationSwitch.setOnClickListener(v -> toggleNotifications());
         } else {
-            TextView title = text(tab == 1 ? "Доходы" : tab == 2 ? "Приоритет" : tab == 3 ? "Оплата" : "Симуляция", 24, TEXT, true);
+            TextView title = text(tab == 1 ? "Доходы" : tab == 2 ? "Приоритет" : tab == 3 ? "Оплата" : "Район", 24, TEXT, true);
             header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         }
         header.addView(iconButton("settings", "Настройки демонстрации", R.id.settings_button, v -> showSettings()), new LinearLayout.LayoutParams(dp(48), -1));
@@ -293,7 +562,7 @@ public final class MainActivity extends Activity {
         if (!connected) disconnected();
         else if (tab == 0) showOrders();
         else if (tab == 1) showIncome();
-        else if (tab == 4) showSimulation();
+        else if (tab == 4) showDistrict();
         else placeholder(tab == 2 ? "Приоритет" : "Оплата", "Этот раздел показан для знакомства с интерфейсом. В демонстрации он не подключён.");
         if (tab < 2) {
             LinearLayout assistant = row(); assistant.setGravity(Gravity.CENTER); assistant.setPadding(dp(18), 0, dp(22), 0);
@@ -308,7 +577,7 @@ public final class MainActivity extends Activity {
         screen.addView(bottom, new LinearLayout.LayoutParams(-1, dp(68)));
         nav("orders", "Заказы", 0, R.id.orders_tab); nav("income", "Доходы", 1, R.id.income_tab);
         nav("star", "Приоритет", 2, R.id.priority_tab); nav("wallet", "Оплата", 3, R.id.payment_tab);
-        nav("clock", "Симуляция", 4, R.id.simulation_tab);
+        nav("pin", "Район", 4, R.id.district_tab);
         if (previousScroll > 0) scroll.post(() -> scroll.scrollTo(0, previousScroll));
     }
 
@@ -338,18 +607,37 @@ public final class MainActivity extends Activity {
     }
 
     private void showOrders() {
+        if (queuedOrder != null) {
+            LinearLayout next = card(content); next.setId(R.id.smart_queued_order);
+            next.addView(text("Следующий заказ закреплён за вами", 17, CYAN, true));
+            paragraph(next, orderRoute(queuedOrder) + "\n" + money(queuedOrder.optDouble("offered_price")), TEXT);
+            next.addView(text("Подача начнётся после текущей высадки", 12, MUTED, false));
+        }
         if ("on_trip".equals(session.optString("status"))) {
             TextView trip = text("Текущая поездка выполняется", 13, ROSE, true);
             trip.setId(R.id.trip_status); trip.setPadding(dp(4), dp(6), dp(4), dp(6)); content.addView(trip);
         }
+        LinearLayout active = column(); active.setId(R.id.active_orders); content.addView(active);
+        int availableCount = 0;
+        for (int i = 0; i < orders.length(); i++) {
+            JSONObject order = orders.optJSONObject(i); if (order == null) continue;
+            if ("accepted".equals(order.optString("status"))) orderCard(active, order);
+            else if ("open".equals(order.optString("status", "open"))) availableCount++;
+        }
         LinearLayout label = row(); label.setPadding(dp(4), dp(6), dp(4), dp(10));
         label.addView(text("Доступные заказы", 15, MUTED, false), new LinearLayout.LayoutParams(0, -2, 1));
+        TextView count = text(String.valueOf(availableCount), 15, CYAN, true);
+        count.setId(R.id.orders_count); count.setContentDescription("Ожидают водителя: " + availableCount); label.addView(count);
         View refresh = iconButton("refresh", "Обновить заказы", R.id.refresh_button, v -> refresh()); label.addView(refresh, new LinearLayout.LayoutParams(dp(42), dp(36))); content.addView(label);
-        if (orders.length() == 0) {
+        TextView sorting = text("По расстоянию до точки А · оценка между районами по CSV", 12, MUTED, false);
+        sorting.setId(R.id.orders_sort); sorting.setPadding(dp(4), 0, dp(4), dp(10)); content.addView(sorting);
+        LinearLayout available = column(); available.setId(R.id.available_orders); content.addView(available);
+        if (availableCount == 0) {
             placeholder("Пока нет заказов", "Помощник подскажет район ожидания или подходящее время для смены."); return;
         }
         for (int i = 0; i < orders.length(); i++) {
-            JSONObject order = orders.optJSONObject(i); if (order != null) orderCard(content, order);
+            JSONObject order = orders.optJSONObject(i);
+            if (order != null && "open".equals(order.optString("status", "open"))) orderCard(available, order);
         }
         TextView note = text("Выгода рассчитана по заданным расходам", 11, MUTED, false); note.setGravity(Gravity.CENTER); content.addView(note);
     }
@@ -357,7 +645,8 @@ public final class MainActivity extends Activity {
         LinearLayout card = card(parent); card.setContentDescription("Заказ " + order.optString("order_id"));
         boolean accepted = "accepted".equals(order.optString("status"));
         LinearLayout headline = row();
-        boolean archived = "csv_replay".equals(order.optString("source_kind"));
+        boolean archived = "csv_replay".equals(order.optString("source_kind"))
+                || "csv_timeline".equals(order.optString("source_kind"));
         TextView avatar = text(archived ? "№" : initials(order.optString("passenger_name", "Пассажир")), 17, CYAN, true); avatar.setGravity(Gravity.CENTER); avatar.setBackground(background(BG, 24, 0));
         headline.addView(avatar, new LinearLayout.LayoutParams(dp(42), dp(42)));
         LinearLayout person = column(); person.setPadding(dp(10), 0, 0, 0);
@@ -373,8 +662,11 @@ public final class MainActivity extends Activity {
         route(card, "Б", order.optString("to_label", "Район " + order.optString("to_zone")), LIME);
         LinearLayout fare = row(); fare.setPadding(0, dp(6), 0, dp(4));
         fare.addView(text(money(order.optDouble("offered_price")), 23, order.optBoolean("profitable") ? LIME : TEXT, false));
-        TextView pickup = text("  •  " + number(order.optDouble("pickup_km"), 1) + " км до подачи", 12, MUTED, false); fare.addView(pickup);
         card.addView(fare);
+        double pickupKm = order.optDouble("pickup_km", Double.NaN);
+        TextView pickup = text(Double.isFinite(pickupKm) ? number(pickupKm, 1) + " км до подачи"
+                : "Расстояние до подачи неизвестно", 12, MUTED, false);
+        pickup.setId(R.id.order_pickup); card.addView(pickup);
         card.addView(text(accepted ? "Принятая цена" : "Цена пассажира", 11, MUTED, false));
         priceComparison(card, order);
         LinearLayout badges = row();
@@ -384,13 +676,28 @@ public final class MainActivity extends Activity {
         }
         if (badges.getChildCount() > 0) card.addView(badges);
         String comment = order.optString("comment"); if (!comment.isEmpty()) paragraph(card, comment, TEXT);
-        TextView estimate = text("≈ " + money(order.optDouble("estimated_net")) + " после расходов  •  " + Math.round(order.optDouble("trip_minutes")) + " мин в пути", 12, MUTED, false);
+        double tripMinutes = order.optDouble("trip_minutes", Double.NaN);
+        String tripEstimate = Double.isFinite(tripMinutes) ? Math.round(tripMinutes) + " мин в пути" : "Время в пути неизвестно";
+        double estimatedNet = order.optDouble("estimated_net", Double.NaN);
+        TextView estimate = text((Double.isFinite(estimatedNet) ? "≈ " + money(estimatedNet) + " после расходов"
+                : "Доход после расходов: нет оценки") + "  •  " + tripEstimate, 12, MUTED, false);
         estimate.setPadding(0, dp(10), 0, dp(4)); card.addView(estimate);
         if (accepted) {
             LinearLayout actions = row();
             addEqual(actions, button("После высадки", SURFACE, TEXT, v -> askAfterDropoff(order)));
-            addEqual(actions, button("Завершить", LIME, CARD, v -> complete(order)));
+            TextView finish = button("Завершить", LIME, CARD, v -> complete(order));
+            finish.setEnabled(!tripSkipping); addEqual(actions, finish);
             card.addView(actions);
+            if ("csv_timeline".equals(order.optString("source_kind"))) {
+                TextView skip = button("скип", SURFACE, CYAN, v -> skipToSmartOffer(order));
+                skip.setId(R.id.trip_skip); skip.setTextSize(12);
+                skip.setContentDescription("Скип до смарт-уведомления или завершения поездки");
+                skip.setEnabled(!tripSkipping && !notificationsUpdating);
+                skip.setAlpha(tripSkipping || notificationsUpdating ? .45f : 1f);
+                LinearLayout.LayoutParams skipLayout = new LinearLayout.LayoutParams(dp(72), dp(48));
+                skipLayout.gravity = Gravity.START; skipLayout.topMargin = dp(8);
+                card.addView(skip, skipLayout);
+            }
         } else {
             orderActions(card, order);
         }
@@ -433,7 +740,7 @@ public final class MainActivity extends Activity {
     private boolean notificationsEnabled() { return session.optBoolean("notifications_enabled", true); }
 
     private void toggleNotifications() {
-        if (!requireConnection() || notificationsUpdating) return;
+        if (!requireConnection() || notificationsUpdating || tripSkipping) return;
         boolean enabled = !notificationsEnabled();
         stateRevision++;
         notificationsUpdating = true;
@@ -474,136 +781,50 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private LocalDateTime parseSimulationTime(String value) {
-        try { return LocalDateTime.parse(value.replace('T', ' ').substring(0, 19), SERVER_TIME); }
-        catch (Exception ignored) { return null; }
+    private void showDistrict() {
+        LinearLayout location = card(content);
+        location.addView(text("Ваш текущий район", 16, MUTED, false));
+        TextView current = text("Район " + session.optString("zone", "—"), 30, CYAN, true);
+        current.setId(R.id.district_current_zone); current.setPadding(0, dp(12), 0, dp(12));
+        location.addView(current);
+        boolean onTrip = "on_trip".equals(session.optString("status"));
+        TextView choose = button(zoneUpdating ? "Меняем район…" : "Выбрать район", SURFACE, TEXT, v -> chooseDistrict());
+        choose.setId(R.id.district_select); choose.setEnabled(!onTrip && !zoneUpdating && !tripSkipping);
+        choose.setAlpha(choose.isEnabled() ? 1f : .45f); location.addView(choose);
+        paragraph(location, onTrip ? "Район можно изменить после завершения текущей поездки."
+                : "Выберите район, где вы ожидаете заказы. Состояние смены останется прежним.", MUTED);
+        LinearLayout clock = card(content);
+        clock.addView(text("Текущее время города", 16, MUTED, false));
+        TextView now = text(compactDate(session.optString("simulated_at")), 23, TEXT, true);
+        now.setId(R.id.district_current_time); now.setPadding(0, dp(12), 0, dp(4)); clock.addView(now);
+        paragraph(clock, "Время Якутска. Дату и скорость воспроизведения задают в панели сервера.", MUTED);
     }
 
-    private void showSimulation() {
-        LinearLayout state = card(content);
-        TextView now = text(compactDate(simulation.optString("simulated_at", session.optString("simulated_at"))), 23, TEXT, true);
-        now.setId(R.id.simulation_current_time); state.addView(now);
-        paragraph(state, "Время Якутска • " + (simulation.optBoolean("running") ? "Воспроизведение идёт" : "На паузе"), simulation.optBoolean("running") ? LIME : MUTED);
-        paragraph(state, "Город воспроизводится по CSV. Исходные файлы остаются без изменений.", MUTED);
-        TextView play = button(simulation.optBoolean("running") ? "Пауза" : "Запустить", CYAN, CARD,
-                v -> changeSimulation(obj("running", !simulation.optBoolean("running")), false));
-        play.setId(R.id.simulation_play); play.setEnabled(!simulationUpdating); state.addView(play);
-        LinearLayout speeds = row();
-        for (int speed : new int[]{1, 10, 60}) {
-            TextView choice = button(speed + "×", simulation.optInt("speed", 1) == speed ? CYAN : SURFACE,
-                    simulation.optInt("speed", 1) == speed ? CARD : TEXT,
-                    v -> changeSimulation(obj("speed", speed), false));
-            choice.setId(speed == 1 ? R.id.simulation_speed_1 : speed == 10 ? R.id.simulation_speed_10 : R.id.simulation_speed_60);
-            choice.setEnabled(!simulationUpdating); addEqual(speeds, choice);
-        }
-        state.addView(speeds);
-        LinearLayout advance = row();
-        TextView minute = button("+1 минута", SURFACE, TEXT, v -> changeSimulation(obj("advance_seconds", 60), false));
-        TextView fiveMinutes = button("+5 минут", SURFACE, TEXT, v -> changeSimulation(obj("advance_seconds", 300), false));
-        minute.setId(R.id.simulation_advance_1); fiveMinutes.setId(R.id.simulation_advance_5);
-        minute.setEnabled(!simulationUpdating); fiveMinutes.setEnabled(!simulationUpdating);
-        addEqual(advance, minute); addEqual(advance, fiveMinutes); state.addView(advance);
-
-        LinearLayout timeline = card(content); timeline.addView(text("Выбрать день и время", 19, TEXT, true));
-        paragraph(timeline, "Архив: " + compactDate(simulation.optString("source_start")) + " — " + compactDate(simulation.optString("source_end")), MUTED);
-        if (selectedSimulationTime == null) selectedSimulationTime = parseSimulationTime(simulation.optString("simulated_at"));
-        if (selectedSimulationTime != null) {
-            LinearLayout selection = row();
-            TextView date = button(selectedSimulationTime.format(DateTimeFormatter.ofPattern("dd.MM.yyyy")), SURFACE, TEXT, v -> chooseSimulationDate());
-            TextView time = button(selectedSimulationTime.format(DateTimeFormatter.ofPattern("HH:mm")), SURFACE, TEXT, v -> chooseSimulationTime());
-            date.setId(R.id.simulation_date); time.setId(R.id.simulation_time);
-            date.setEnabled(!simulationUpdating); time.setEnabled(!simulationUpdating);
-            addEqual(selection, date); addEqual(selection, time); timeline.addView(selection);
-            paragraph(timeline, "Новый прогон с выбранного времени. Предыдущий прогон сохранится.", MUTED);
-            TextView apply = button("Начать с выбранного времени", LIME, CARD, v -> applySimulationTime());
-            apply.setId(R.id.simulation_apply); apply.setEnabled(!simulationUpdating); timeline.addView(apply);
-        }
-
-        JSONObject stats = simulation.optJSONObject("stats");
-        if (stats != null) {
-            LinearLayout summary = card(content); summary.addView(text("Сейчас в городе", 19, TEXT, true));
-            String[][] labels = {{"current_open_orders", "Доступно заказов"}, {"available_drivers", "Свободных водителей"},
-                    {"active_trips", "В пути по известным событиям"}, {"taken_by_other_drivers", "Принято другими водителями"}, {"taken_by_user", "Принято вами"},
-                    {"excluded_unknown_lifecycle", "Неполные события • вне ленты"}, {"excluded_cancelled", "Отменённые заказы • вне ленты"}};
-            for (String[] label : labels) if (stats.has(label[0]))
-                metric(summary, label[1], stats.isNull(label[0]) ? "Нет данных" : stats.optString(label[0]));
-        }
-        JSONArray displaced = simulation.optJSONArray("displaced_drivers");
-        if (displaced != null && displaced.length() > 0) {
-            LinearLayout affected = card(content); affected.addView(text("Водители после перехвата", 19, TEXT, true));
-            for (int i = 0; i < Math.min(displaced.length(), 8); i++) {
-                JSONObject driver = displaced.optJSONObject(i); if (driver == null) continue;
-                String status = driver.optString("status");
-                String label = status.equals("idle") ? "Простаивает" : status.equals("available") ? "Свободен"
-                        : status.equals("on_trip") ? "В поездке" : status.equals("offline") ? "Не на линии" : "Состояние неизвестно";
-                paragraph(affected, "Водитель " + driver.optString("driver_id") + " • " + label
-                        + "\nПерехвачен заказ " + driver.optString("suppressed_order_id")
-                        + "\nСледующая архивная ставка: " + (driver.isNull("next_archive_bid_at") || driver.optString("next_archive_bid_at").isEmpty()
-                            ? "нет данных" : compactDate(driver.optString("next_archive_bid_at"))), status.equals("idle") ? LIME : TEXT);
-            }
-        }
-        JSONArray limitations = simulation.optJSONArray("limitations");
-        if (limitations != null && limitations.length() > 0) {
-            LinearLayout note = card(content); paragraph(note, limitations.optString(0), MUTED);
-        }
-        paragraph(content, "Ответы AI здесь — ретроспективная демонстрация на архивных датах.", MUTED);
-        LinearLayout journal = card(content); journal.addView(text("События города", 19, TEXT, true));
-        journal.setId(R.id.simulation_events);
-        JSONArray events = simulation.optJSONArray("events");
-        if (events == null || events.length() == 0) paragraph(journal, "На этом времени событий пока нет. Запустите воспроизведение или продвиньте время.", MUTED);
-        else for (int i = 0; i < Math.min(events.length(), 30); i++) {
-            JSONObject event = events.optJSONObject(i); if (event == null) continue;
-            String description = event.optString("description", "Событие архива");
-            paragraph(journal, time(event.optString("at")) + "  " + description, TEXT);
-        }
+    private void chooseDistrict() {
+        if (!requireConnection() || zoneUpdating || tripSkipping) return;
+        if ("on_trip".equals(session.optString("status"))) { toast("Завершите поездку перед сменой района"); return; }
+        String[] districts = new String[57];
+        for (int i = 0; i < districts.length; i++) districts[i] = "Район " + (i + 1);
+        int selected = session.optInt("zone", 1) - 1;
+        new AlertDialog.Builder(this).setTitle("Район ожидания заказов")
+                .setSingleChoiceItems(districts, selected >= 0 && selected < districts.length ? selected : -1,
+                        (dialog, which) -> { dialog.dismiss(); changeDistrict(String.valueOf(which + 1)); })
+                .setNegativeButton("Отмена", null).show();
     }
 
-    private void chooseSimulationDate() {
-        if (selectedSimulationTime == null) return;
-        LocalDateTime selected = selectedSimulationTime;
-        DatePickerDialog dialog = new DatePickerDialog(this, (picker, year, month, day) -> {
-            selectedSimulationTime = selectedSimulationTime.withYear(year).withMonth(month + 1).withDayOfMonth(1).withDayOfMonth(day);
-            simulationTimeEdited = true; render();
-        }, selected.getYear(), selected.getMonthValue() - 1, selected.getDayOfMonth());
-        LocalDateTime first = parseSimulationTime(simulation.optString("source_start")), last = parseSimulationTime(simulation.optString("source_end"));
-        Calendar date = Calendar.getInstance();
-        if (first != null) { date.clear(); date.set(first.getYear(), first.getMonthValue() - 1, first.getDayOfMonth()); dialog.getDatePicker().setMinDate(date.getTimeInMillis()); }
-        if (last != null) { date.clear(); date.set(last.getYear(), last.getMonthValue() - 1, last.getDayOfMonth(), 23, 59, 59); dialog.getDatePicker().setMaxDate(date.getTimeInMillis()); }
-        dialog.show();
-    }
-
-    private void chooseSimulationTime() {
-        if (selectedSimulationTime == null) return;
-        new TimePickerDialog(this, (picker, hour, minute) -> {
-            selectedSimulationTime = selectedSimulationTime.withHour(hour).withMinute(minute).withSecond(0).withNano(0);
-            simulationTimeEdited = true; render();
-        }, selectedSimulationTime.getHour(), selectedSimulationTime.getMinute(), true).show();
-    }
-
-    private void applySimulationTime() {
-        if (selectedSimulationTime == null || simulationUpdating) return;
-        LocalDateTime first = parseSimulationTime(simulation.optString("source_start")), last = parseSimulationTime(simulation.optString("source_end"));
-        if ((first != null && selectedSimulationTime.isBefore(first)) || (last != null && selectedSimulationTime.isAfter(last))) {
-            toast("Выберите время внутри диапазона архива"); return;
-        }
-        String at = selectedSimulationTime.format(SERVER_TIME);
-        new AlertDialog.Builder(this).setTitle("Начать новый прогон?")
-                .setMessage("Город начнёт воспроизведение с " + compactDate(at)
-                        + ". Текущая виртуальная поездка останется в прежнем прогоне и не перенесётся в новый. История сохранится; CSV не изменятся.")
-                .setNegativeButton("Отмена", null).setPositiveButton("Начать", (dialog, which) -> changeSimulation(obj("at", at), true)).show();
-    }
-
-    private void changeSimulation(JSONObject change, boolean reset) {
-        if (!requireConnection() || simulationUpdating) return;
-        stateRevision++;
-        simulationUpdating = true; render();
-        ApiClient client = api;
-        work(() -> client.post("/demo/simulation", change), result -> {
-            simulationUpdating = false; simulation = result;
-            if (reset) { simulationTimeEdited = false; selectedOrder = ""; lastNotification = 0; }
-            if (!simulationTimeEdited) selectedSimulationTime = parseSimulationTime(result.optString("simulated_at"));
-            render(); refresh();
-        }, error -> { simulationUpdating = false; render(); showError(readable(error)); });
+    private void changeDistrict(String zone) {
+        if (!requireConnection() || zoneUpdating || tripSkipping) return;
+        if ("on_trip".equals(session.optString("status"))) { toast("Завершите поездку перед сменой района"); return; }
+        if (zone.equals(session.optString("zone"))) return;
+        zoneUpdating = true;
+        final int revision = ++stateRevision;
+        JSONObject change = obj("status", session.optString("status", "available"), "zone", zone);
+        ApiClient client = api; render();
+        work(() -> client.post("/demo/state", change), result -> {
+            zoneUpdating = false;
+            if (revision == stateRevision) session = result;
+            render(); refresh(); toast("Район изменён");
+        }, error -> { zoneUpdating = false; render(); refresh(); showError(readable(error)); });
     }
 
     private void confirmAccept(JSONObject order, Double price) {
@@ -752,6 +973,7 @@ public final class MainActivity extends Activity {
                 && Math.abs(price * 100 - Math.rint(price * 100)) <= .00001;
     }
     private void complete(JSONObject order) {
+        if (tripSkipping) return;
         new AlertDialog.Builder(this).setTitle("Завершить поездку?")
                 .setMessage("Демонстрационное время продвинется до высадки. Заказ появится в доходах.")
                 .setNegativeButton("Отмена", null).setPositiveButton("Завершить", (dialog, which) ->
@@ -760,6 +982,27 @@ public final class MainActivity extends Activity {
                         if (recommendation != null) showResult(recommendation, obj("action", "after_dropoff", "dropoff_zone", order.optString("to_zone"), "dropoff_ts", recommendation.optString("available_from")));
                         else toast("Поездка завершена");
                     })).show();
+    }
+    private void skipToSmartOffer(JSONObject order) {
+        if (!requireConnection() || tripSkipping || notificationsUpdating || zoneUpdating) return;
+        stateRevision++;
+        tripSkipping = true;
+        stopSpeechPlayback(); holdVoice("Переходим к смарт-уведомлению…"); render();
+        ApiClient client = api;
+        work(() -> client.post("/demo/orders/" + order.optString("order_id") + "/skip", new JSONObject()), result -> {
+            tripSkipping = false;
+            put(session, "simulated_at", result.optString("simulated_at"));
+            JSONObject offer = result.optJSONObject("smart_offer");
+            render(); refresh();
+            if ("smart_offer".equals(result.optString("outcome")) && offer != null) {
+                showSmartOffer(offer);
+            } else {
+                resumeVoice();
+                toast("Подходящего смарт-уведомления нет. Поездка завершена");
+            }
+        }, error -> {
+            tripSkipping = false; render(); refresh(); resumeVoice(); showError(readable(error));
+        });
     }
     private void mutate(String path, JSONObject body, Done<JSONObject> done) {
         if (!requireConnection()) return;
@@ -793,7 +1036,8 @@ public final class MainActivity extends Activity {
                 String token = result.optString("access_token");
                 if (token.isEmpty()) { message.setText("Сервер не выдал токен"); dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true); return; }
                 generation++; lastNotification = 0; refreshing = false; polling = false;
-                simulationTimeEdited = false; selectedSimulationTime = null;
+                tripSkipping = false; notificationsUpdating = false; zoneUpdating = false; smartPolling = false;
+                closeSmartOffer(); queuedOrder = null;
                 voice.stop(); stopSpeechPlayback(); voiceBusy = false;
                 preferences.edit().putString("server", base).putString("driver", driverId).putString("token", token).apply();
                 api = new ApiClient(base, token); dialog.dismiss(); refresh();
@@ -803,18 +1047,11 @@ public final class MainActivity extends Activity {
 
     private void showSettings() {
         LinearLayout panel = column(); panel.setPadding(dp(20), dp(6), dp(20), dp(10));
-        paragraph(panel, "День, время и скорость воспроизведения CSV доступны во вкладке «Симуляция».", MUTED);
+        paragraph(panel, "Настройки водителя и подключения к серверу.", MUTED);
         ScrollView settingsScroll = new ScrollView(this); settingsScroll.addView(panel);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Настройки демонстрации").setView(settingsScroll).setNegativeButton("Закрыть", null).create();
-        panel.addView(button("Открыть симуляцию", SURFACE, CYAN, v -> { dialog.dismiss(); tab = 4; render(); }));
+        panel.addView(button("Выбрать район", SURFACE, CYAN, v -> { dialog.dismiss(); tab = 4; render(); }));
         panel.addView(button("Состояние смены", SURFACE, TEXT, v -> { dialog.dismiss(); showState(); }));
-        EditText zone = input("Текущий район (1–57)", session.optString("zone", "1")); zone.setInputType(InputType.TYPE_CLASS_NUMBER); panel.addView(zone);
-        panel.addView(button("Изменить район", SURFACE, CYAN, v -> {
-            String value = zone.getText().toString().trim();
-            try { int id = Integer.parseInt(value); if (id < 1 || id > 57) throw new NumberFormatException(); } catch (Exception error) { zone.setError("Район от 1 до 57"); return; }
-            if ("on_trip".equals(session.optString("status"))) { toast("Завершите поездку перед сменой района"); return; }
-            dialog.dismiss(); mutate("/demo/state", obj("status", session.optString("status", "available"), "zone", value), result -> refresh());
-        }));
         panel.addView(button("Подключение к компьютеру", CARD, TEXT, v -> { dialog.dismiss(); showConnection(true); }));
         dialog.show();
         if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
@@ -868,7 +1105,10 @@ public final class MainActivity extends Activity {
     }
 
     private void ensureVoiceStarted(boolean allowInitialPermission) {
+        if (smartDialog != null) return;
         if (!visible || !connected || api == null || !voiceEnabled || voiceBusy || audioPending || player != null || orderDialog != null) return;
+        if (voiceFailureClient != api) { voiceFailureClient = api; voiceFailures = 0; voiceRetryNotBefore = 0; }
+        if (SystemClock.uptimeMillis() < voiceRetryNotBefore) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             voiceState = "Для «Эй, драйви» нужен доступ к микрофону";
             updateVoiceViews();
@@ -890,14 +1130,14 @@ public final class MainActivity extends Activity {
         boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
         voiceEnabled = granted;
         preferences.edit().putBoolean("voice_enabled", granted).apply();
-        if (granted) { voiceFailures = 0; ensureVoiceStarted(false); }
+        if (granted) { voiceFailures = 0; voiceRetryNotBefore = 0; ensureVoiceStarted(false); }
         else { voice.stop(); voiceState = "Доступ к микрофону не разрешён. Быстрые действия доступны."; toast(voiceState); }
         updateVoiceViews();
     }
 
     private void enableVoice() {
         if (!requireConnection()) return;
-        voiceEnabled = true; voiceFailures = 0;
+        voiceEnabled = true; voiceFailures = 0; voiceRetryNotBefore = 0;
         preferences.edit().putBoolean("voice_enabled", true).apply();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             ensureVoiceStarted(false);
@@ -918,13 +1158,18 @@ public final class MainActivity extends Activity {
     }
 
     private void resumeVoice() {
+        if (smartDialog != null) { startSmartListening(); return; }
         if (orderDialog != null && orderDialog.isShowing()) return;
         voiceBusy = false;
         listeningForQuestion = false;
         handler.removeCallbacks(voiceAckReset); voiceAcknowledgedUntil = 0;
         if (!visible || !voiceEnabled) return;
+        if (voiceRetryNotBefore == Long.MAX_VALUE) {
+            voiceState = "Микрофон приостановлен • включите его снова"; updateVoiceViews(); return;
+        }
         voiceState = "Возвращаемся к «Эй, драйви»…"; updateVoiceViews();
-        handler.removeCallbacks(voiceRetry); handler.postDelayed(voiceRetry, 650);
+        handler.removeCallbacks(voiceRetry);
+        handler.postDelayed(voiceRetry, Math.max(650, voiceRetryNotBefore - SystemClock.uptimeMillis()));
     }
 
     /** Only an accepted trip or a deliberately selected order is context for a spoken question. */
@@ -1045,6 +1290,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showResult(JSONObject result, JSONObject request) {
+        if (smartDialog != null) return;
         holdVoice("Готовим голосовой ответ • микрофон на паузе");
         LinearLayout panel = column(); panel.setId(R.id.assistant_result); panel.setPadding(dp(22), dp(20), dp(22), dp(24));
         String action = result.optString("action", request.optString("action"));
@@ -1200,7 +1446,10 @@ public final class MainActivity extends Activity {
         if (error instanceof java.net.ConnectException || error instanceof java.net.UnknownHostException || error instanceof java.net.NoRouteToHostException) return "Не удалось связаться с компьютером. Проверьте IP, общую Wi-Fi сеть и запущенный демосервер.";
         return error.getMessage() == null ? "Ошибка соединения с сервером" : error.getMessage();
     }
-    private void showError(String message) { new AlertDialog.Builder(this).setTitle("Не удалось выполнить действие").setMessage(message).setPositiveButton("Понятно", null).show(); }
+    private void showError(String message) {
+        if (smartDialog != null && smartMessage != null) { smartMessage.setText(message); return; }
+        new AlertDialog.Builder(this).setTitle("Не удалось выполнить действие").setMessage(message).setPositiveButton("Понятно", null).show();
+    }
     private void toast(String message) { Toast.makeText(this, message, Toast.LENGTH_SHORT).show(); }
     private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
     private LinearLayout column() { LinearLayout view = new LinearLayout(this); view.setOrientation(LinearLayout.VERTICAL); return view; }
@@ -1224,7 +1473,10 @@ public final class MainActivity extends Activity {
         BigDecimal rounded = BigDecimal.valueOf(value).setScale(2, RoundingMode.HALF_UP);
         return String.format(RU, rounded.stripTrailingZeros().scale() <= 0 ? "%,.0f ₽" : "%,.2f ₽", rounded);
     }
-    private static String optionalMoney(JSONObject object, String key) { return !object.has(key) || object.isNull(key) ? "Нет оценки" : money(object.optDouble(key)); }
+    private static String optionalMoney(JSONObject object, String key) {
+        double value = object.optDouble(key, Double.NaN);
+        return Double.isFinite(value) ? money(value) : "Нет оценки";
+    }
     private static String number(double value, int decimals) { if (Double.isNaN(value)) return "—"; return String.format(RU, "%." + decimals + "f", value); }
     private static String duration(double minutes) { return ((int)minutes / 60) + " ч " + ((int)minutes % 60) + " мин"; }
     private static String time(String value) { return value.length() >= 16 ? value.substring(11,16) : value; }
@@ -1283,7 +1535,7 @@ public final class MainActivity extends Activity {
             else if (kind.equals("star")) { path(c,12,1,15,8,23,9,17,15,18,23,12,19,5,23,7,15,1,9,9,8,12,1); }
             else if (kind.equals("settings")) { c.drawCircle(12,12,4,p); for(int i=0;i<8;i++){double a=i*Math.PI/4;float x=(float)Math.cos(a),y=(float)Math.sin(a);c.drawLine(12+8*x,12+8*y,12+11*x,12+11*y,p);} c.drawCircle(12,12,8,p); }
             else if(kind.equals("refresh")){c.drawArc(3,3,21,21,45,290,false,p);path(c,16,2,21,3,22,8);}
-            else if(kind.equals("clock")){c.drawCircle(12,12,10,p);path(c,12,5,12,12,17,15);}
+            else if(kind.equals("pin")){c.drawArc(4,1,20,17,180,180,false,p);path(c,4,9,5,14,12,24,19,14,20,9);c.drawCircle(12,9,3,p);}
             else if(kind.equals("person")){c.drawCircle(12,6,4,p);c.drawArc(3,13,21,31,180,180,false,p);}
             else if(kind.equals("car")){path(c,2,17,2,11,5,5,18,5,22,11,22,17,2,17);c.drawLine(3,11,21,11,p);c.drawCircle(6,18,2,p);c.drawCircle(18,18,2,p);}
             else if(kind.equals("globe")){c.drawCircle(12,12,10,p);c.drawOval(7,2,17,22,p);c.drawLine(2,12,22,12,p);}

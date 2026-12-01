@@ -12,6 +12,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,9 @@ import time
 import uuid
 
 from fastapi import Depends, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
+
+from .smart_commands import parse_smart_reply, smart_reply_grammar
 
 
 SAMPLE_RATE = 16000
@@ -82,6 +86,24 @@ class VoskRecognizerFactory:
                     503, "Не удалось открыть голосовой канал. Повторите позже."
                 ) from exc
 
+    def create_smart_reply(self):
+        """Use a short-response grammar only after the offer was authorized."""
+        recognizer = self()
+        # Ignore out-of-vocabulary spelling variants, keeping the explicit
+        # unknown-speech arc instead of substituting a valid command.
+        vocabulary = [
+            word
+            for word in smart_reply_grammar()
+            if word == "[unk]" or self.model.vosk_model_find_word(word) >= 0
+        ]
+        try:
+            recognizer.SetGrammar(json.dumps(vocabulary, ensure_ascii=False))
+        except Exception as exc:
+            raise HTTPException(
+                503, "Не удалось открыть распознавание ответа на заказ."
+            ) from exc
+        return recognizer
+
 
 @dataclass
 class VoiceSession:
@@ -96,6 +118,8 @@ class VoiceSession:
     wake_audio_at: float = 0.0
     wake_in_current_utterance: bool = False
     closed: bool = False
+    smart_offer_id: str | None = None
+    reply_deadline: float = 0.0
     lock: threading.Lock = field(default_factory=threading.Lock)
     replies: OrderedDict = field(default_factory=OrderedDict)
 
@@ -109,12 +133,14 @@ class VoiceSessions:
         idle_ttl=90.0,
         max_sessions=16,
         per_driver=2,
+        smart_offer_validator=None,
     ):
         self.recognizer_factory = recognizer_factory
         self.clock = clock
         self.idle_ttl = idle_ttl
         self.max_sessions = max_sessions
         self.per_driver = per_driver
+        self.smart_offer_validator = smart_offer_validator
         self.sessions: dict[str, VoiceSession] = {}
         self.lock = threading.Lock()
 
@@ -133,11 +159,32 @@ class VoiceSessions:
             "command": None,
             "utterance_id": None,
             "next_sequence": session.next_sequence,
+            "response_mode": "smart_reply" if session.smart_offer_id else "wake",
+            "smart_offer_id": session.smart_offer_id,
             **changes,
         }
 
-    def create(self, driver):
+    def _validate_smart_offer(self, driver, offer_id):
+        if self.smart_offer_validator is None:
+            raise HTTPException(
+                409, "Нет активного смарт-уведомления для голосового ответа."
+            )
+        context = self.smart_offer_validator(driver, offer_id)
+        try:
+            remaining = float(context["remaining_seconds"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(409, "Смарт-уведомление уже недоступно.") from exc
+        if not math.isfinite(remaining) or remaining <= 0:
+            raise HTTPException(409, "Время ответа на смарт-уведомление истекло.")
+        return min(20.0, remaining)
+
+    def create(self, driver, smart_offer_id=None):
         now = self.clock()
+        remaining = (
+            self._validate_smart_offer(driver, smart_offer_id)
+            if smart_offer_id is not None
+            else 0.0
+        )
         with self.lock:
             self._cleanup(now)
             if (
@@ -151,9 +198,17 @@ class VoiceSessions:
                 raise HTTPException(
                     503, "Все голосовые каналы заняты. Повторите позже."
                 )
-            session = VoiceSession(
-                uuid.uuid4().hex, driver, self.recognizer_factory(), now
-            )
+            factory = self.recognizer_factory
+            if smart_offer_id is not None:
+                factory = getattr(factory, "create_smart_reply", factory)
+            session = VoiceSession(uuid.uuid4().hex, driver, factory(), now)
+            if smart_offer_id is not None:
+                # The model may take time to load. Revalidate before allowing
+                # capture, so that model loading never extends the offer TTL.
+                remaining = self._validate_smart_offer(driver, smart_offer_id)
+                session.smart_offer_id = smart_offer_id
+                session.reply_deadline = self.clock() + remaining
+                session.state = "listening_reply"
             self.sessions[session.session_id] = session
         return self._response(
             session,
@@ -161,6 +216,7 @@ class VoiceSessions:
             channels=1,
             format="pcm_s16le",
             wake_phrase="Эй, драйви",
+            remaining_seconds=remaining if smart_offer_id is not None else None,
         )
 
     def _get(self, session_id, driver):
@@ -197,6 +253,16 @@ class VoiceSessions:
             if session.closed:
                 raise HTTPException(404, "Голосовая сессия закрыта.")
             session.last_activity = now = self.clock()
+            if session.smart_offer_id is not None:
+                try:
+                    self._validate_smart_offer(driver, session.smart_offer_id)
+                    if now >= session.reply_deadline or session.audio_seconds >= 20:
+                        raise HTTPException(
+                            409, "Время ответа на смарт-уведомление истекло."
+                        )
+                except HTTPException:
+                    session.closed = True
+                    raise
             cached = session.replies.get(sequence)
             if cached:
                 if cached[0] != digest:
@@ -208,6 +274,8 @@ class VoiceSessions:
                 raise HTTPException(
                     409, f"Ожидается фрагмент sequence={session.next_sequence}."
                 )
+            if session.state == "reply_complete":
+                raise HTTPException(409, "Ответ на смарт-уведомление уже распознан.")
 
             reason = None
             if session.state == "listening" and (
@@ -226,7 +294,12 @@ class VoiceSessions:
                     if final
                     else session.recognizer.PartialResult()
                 )
-                heard = normalized(result.get("text" if final else "partial", ""))[:500]
+                raw_heard = str(result.get("text" if final else "partial", ""))[:500]
+                heard = (
+                    " ".join(raw_heard.lower().replace("ё", "е").split())
+                    if session.smart_offer_id is not None
+                    else normalized(raw_heard)
+                )
             except Exception as exc:
                 # A failed decoder may already have consumed bytes. Do not let a
                 # retry append those bytes a second time to an uncertain state.
@@ -239,7 +312,27 @@ class VoiceSessions:
             wake_detected = False
             command = None
             utterance_id = None
-            if wake_match is not None:
+            smart_reply = None
+            if session.smart_offer_id is not None:
+                if final and heard:
+                    # Both sides parse again: ASR never executes an action and
+                    # the response endpoint rechecks the live offer atomically.
+                    # Only a leading address is optional. Never discard an
+                    # earlier negation or instruction to salvage a command.
+                    leading_wake = wake_match and not heard[: wake_match.start()].strip(
+                        " ,.!?:;"
+                    )
+                    reply_text = (
+                        heard[wake_match.end() :].strip() if leading_wake else heard
+                    )
+                    smart_reply = parse_smart_reply(reply_text)
+                    if smart_reply["action"] == "clarify":
+                        reason = "clarify"
+                    else:
+                        command = reply_text
+                        utterance_id = uuid.uuid4().hex
+                        session.state = "reply_complete"
+            elif wake_match is not None:
                 if session.state == "waiting_wake":
                     session.state = "listening"
                     session.wake_at = now
@@ -269,6 +362,8 @@ class VoiceSessions:
                 command=command,
                 utterance_id=utterance_id,
             )
+            if smart_reply is not None:
+                response["smart_reply"] = smart_reply
             if reason:
                 response["reason"] = reason
             session.replies[sequence] = (digest, response)
@@ -277,14 +372,29 @@ class VoiceSessions:
             return dict(response)
 
 
-def register_voice_routes(app, current_driver, model_path=None, *, manager=None):
+class VoiceSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    smart_offer_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+def register_voice_routes(
+    app, current_driver, model_path=None, *, manager=None, smart_offer_validator=None
+):
     """Register authenticated routes, lazily loading model at first session."""
-    sessions = manager or VoiceSessions(VoskRecognizerFactory(model_path))
+    sessions = manager or VoiceSessions(
+        VoskRecognizerFactory(model_path), smart_offer_validator=smart_offer_validator
+    )
+    if manager is not None and smart_offer_validator is not None:
+        sessions.smart_offer_validator = smart_offer_validator
     app.state.voice_sessions = sessions
 
     @app.post("/me/voice/sessions")
-    async def create_voice_session(driver=Depends(current_driver)):
-        return await asyncio.to_thread(sessions.create, driver)
+    async def create_voice_session(
+        body: VoiceSessionRequest | None = None, driver=Depends(current_driver)
+    ):
+        return await asyncio.to_thread(
+            sessions.create, driver, body.smart_offer_id if body is not None else None
+        )
 
     @app.post("/me/voice/sessions/{session_id}/audio")
     async def voice_audio(

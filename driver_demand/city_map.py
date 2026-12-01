@@ -142,7 +142,7 @@ def map_routes(snapshot):
                 {
                     **trip,
                     "kind": "client",
-                    "label": "Клиент · поездка",
+                    "label": "Водитель приложения · поездка",
                     "key": "client:" + str(trip["order_id"]),
                 }
             )

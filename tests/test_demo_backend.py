@@ -247,10 +247,11 @@ def test_accept_complete_income_assignment_and_after_dropoff(demo):
     )
     active = client.get("/demo/orders", headers=headers).json()["orders"]
     assert (
-        len(active) == 1
+        len(active) == 8
         and active[0]["status"] == "accepted"
         and active[0]["offered_price"] == 500
     )
+    assert all(row["status"] == "open" for row in active[1:])
     assert pd.Timestamp(active[0]["estimated_dropoff_ts"]) == pd.Timestamp(
         accepted.json()["simulated_at"]
     ) + pd.Timedelta(minutes=expected_minutes)
@@ -274,6 +275,92 @@ def test_accept_complete_income_assignment_and_after_dropoff(demo):
         ).status_code
         == 409
     )
+
+
+def test_legacy_feed_shows_every_open_order_by_pickup_distance(demo, monkeypatch):
+    _, _, _, app, client = demo
+    headers = connect(client)
+    runtime = app.state.demo
+    at = runtime.now()
+    with runtime.store.connect() as db:
+        template = dict(
+            db.execute("SELECT * FROM orders WHERE status='open' LIMIT 1").fetchone()
+        )
+        display = db.execute(
+            "SELECT payload FROM demo_order_display WHERE order_id=?",
+            (template["order_id"],),
+        ).fetchone()[0]
+        columns = list(template)
+        rows = []
+        for index in range(60):
+            row = dict(
+                template,
+                order_id=f"feed-{index:03d}",
+                from_zone="2",
+                created_ts=str(at),
+            )
+            rows.append(tuple(row[column] for column in columns))
+        db.executemany(
+            f"INSERT INTO orders ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
+            rows,
+        )
+        db.executemany(
+            "INSERT INTO demo_order_display VALUES(?,?)",
+            [(f"feed-{index:03d}", display) for index in range(60)],
+        )
+    calls = []
+
+    def distance(origin, destination, profile):
+        calls.append((origin, destination))
+        return (0, 0) if destination == origin else (100, 120)
+
+    monkeypatch.setattr(runtime.assistant, "distance", distance)
+    response = client.get("/demo/orders", headers=headers)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert len(result["orders"]) == result["available_count"] == 68
+    assert result["sort"] == "pickup_distance_asc"
+    assert [row["pickup_km"] for row in result["orders"]] == sorted(
+        row["pickup_km"] for row in result["orders"]
+    )
+    assert sorted(calls) == [("1", "1"), ("1", "2")]
+    assert all(
+        not row["profitable"]
+        for row in result["orders"]
+        if row["from_zone"] == "2"
+    )
+
+
+def test_legacy_unknown_routes_remain_visible_without_prices_and_cannot_be_accepted(
+    demo, monkeypatch
+):
+    _, _, _, app, client = demo
+    headers = connect(client)
+    runtime = app.state.demo
+    monkeypatch.setattr(
+        runtime.assistant,
+        "distance",
+        lambda origin, zone, profile: (0, 0) if origin == zone else (float("nan"), 2),
+    )
+    response = client.get("/demo/orders", headers=headers)
+    assert response.status_code == 200, response.text
+    feed = response.json()["orders"]
+    assert len(feed) == 8
+    unknown = [row for row in feed if row["from_zone"] == "2"]
+    assert len(unknown) == 4
+    assert feed[-4:] == unknown
+    assert all(
+        row["pickup_km"] is None
+        and row["pickup_minutes"] is None
+        and row["ai_recommended_price"] is None
+        and row["ai_price_status"] == "unknown_pickup_distance"
+        and not row["profitable"]
+        for row in unknown
+    )
+    response = client.post(
+        f"/demo/orders/{unknown[0]['order_id']}/accept", headers=headers, json={}
+    )
+    assert response.status_code in (400, 422)
 
 
 def test_expired_order_cannot_be_accepted_and_new_batch_appears(demo):

@@ -21,11 +21,12 @@ from typing import Literal
 from fastapi import Depends, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 import pandas as pd
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ..data import DataError, identifier, timestamp
 from .api import create_backend
 from .archive_replay import load_archive_examples, select_examples
+from .order_feed import pickup_order_key, usable_pickup
 from .schemas import (
     BidInput,
     DriverProfile,
@@ -58,6 +59,31 @@ class StateRequest(StrictModel):
 
 class AcceptRequest(StrictModel):
     price: float | None = Field(default=None, gt=0, le=100000)
+
+
+class SmartOfferRequest(StrictModel):
+    action: Literal["accept", "bid", "skip"] | None = None
+    price: float | None = Field(default=None, gt=0, le=100000)
+    text: str | None = Field(default=None, min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def one_command(self):
+        if self.text is not None:
+            if self.action is not None or self.price is not None:
+                raise ValueError("Передайте либо text, либо action с ценой")
+        elif self.action is None:
+            raise ValueError("Укажите команду или текст ответа")
+        elif self.action == "bid":
+            if self.price is None:
+                raise ValueError("Для ставки нужна цена")
+        elif self.price is not None:
+            raise ValueError("Цена допускается только для своей ставки")
+        if (
+            self.price is not None
+            and abs(self.price * 100 - round(self.price * 100)) > 1e-7
+        ):
+            raise ValueError("В цене допускается не больше двух знаков после запятой")
+        return self
 
 
 class NotificationsRequest(StrictModel):
@@ -380,18 +406,25 @@ class DemoRuntime:
                 """SELECT o.*,d.payload,a.driver_id AS assigned_driver FROM orders o
                         JOIN demo_order_display d USING(order_id) LEFT JOIN order_assignments a USING(order_id)
                         WHERE (o.status='open' AND o.created_ts<=? AND o.expires_ts>?) OR (o.status='accepted' AND a.driver_id=?)
-                        ORDER BY CASE WHEN o.status='accepted' THEN 0 ELSE 1 END, o.created_ts DESC LIMIT 20""",
+                        ORDER BY CASE WHEN o.status='accepted' THEN 0 ELSE 1 END, o.created_ts,o.order_id""",
                 (str(at), str(at), driver),
+            )
+            pickups = {}
+            for row in rows:
+                destination = row["from_zone"]
+                if destination not in pickups:
+                    pickups[destination] = usable_pickup(
+                        self.assistant.distance(zone, destination, profile)
+                    )
+            rows.sort(
+                key=lambda row: (
+                    row["status"] != "accepted",
+                    *pickup_order_key(row, pickups[row["from_zone"]]),
+                )
             )
             output = []
             for row in rows:
-                if (
-                    state
-                    and state["status"] == "on_trip"
-                    and row["status"] != "accepted"
-                ):
-                    continue
-                km, minutes = self.assistant.distance(zone, row["from_zone"], profile)
+                km, minutes = pickups[row["from_zone"]]
                 busy = minutes + row["trip_duration_s"] / 60 if km is not None else None
                 price = (
                     row["final_price"]
@@ -459,6 +492,8 @@ class DemoRuntime:
                         "ai_price_status": (
                             ai_quote["status"]
                             if ai_quote
+                            else "unknown_pickup_distance"
+                            if row["status"] == "open"
                             else "not_available_for_accepted_order"
                         ),
                         "profitable": bool(
@@ -474,7 +509,13 @@ class DemoRuntime:
                         "simulation": True,
                     }
                 )
-            return {"orders": output, "simulation": True, "simulated_at": str(at)}
+            return {
+                "orders": output,
+                "available_count": sum(row["status"] == "open" for row in rows),
+                "sort": "pickup_distance_asc",
+                "simulation": True,
+                "simulated_at": str(at),
+            }
 
     def income(self, driver):
         with self.lock:
@@ -555,8 +596,8 @@ class DemoRuntime:
                 raise HTTPException(409, "Учебный заказ уже недоступен")
             order = rows[0]
             profile = self.store.profile(driver)
-            km, minutes = self.assistant.distance(
-                state["zone"], order["from_zone"], profile
+            km, minutes = usable_pickup(
+                self.assistant.distance(state["zone"], order["from_zone"], profile)
             )
             if km is None:
                 raise DataError("Неизвестно расстояние подачи")
@@ -780,6 +821,8 @@ def create_demo_app(
                 profile.model_copy(update={"notifications_enabled": request.enabled}),
             )
             if not request.enabled:
+                if replay:
+                    runtime.dismiss_smart_offer(current)
                 with runtime.store.connect() as db:
                     db.execute(
                         "UPDATE notifications SET acknowledged_ts=? WHERE driver_id=?",
@@ -803,6 +846,22 @@ def create_demo_app(
     def orders(current=Depends(driver)):
         return runtime.orders(current)
 
+    @app.get("/demo/smart-offer")
+    def smart_offer(current=Depends(driver)):
+        if not replay:
+            return {"offer": None, "queued_order": None}
+        return runtime.smart_offer(current)
+
+    @app.post("/demo/smart-offer/{offer_id}/respond")
+    def smart_offer_response(
+        offer_id: str, request: SmartOfferRequest, current=Depends(driver)
+    ):
+        if not replay:
+            raise HTTPException(
+                409, "Смарт-уведомления доступны в воспроизведении архива"
+            )
+        return runtime.respond_smart_offer(current, offer_id, request)
+
     @app.get("/demo/income")
     def income(current=Depends(driver)):
         return runtime.income(current)
@@ -818,6 +877,12 @@ def create_demo_app(
     @app.post("/demo/orders/{order_id}/complete")
     def complete(order_id: str, current=Depends(driver)):
         return runtime.complete(current, identifier(order_id))
+
+    @app.post("/demo/orders/{order_id}/skip")
+    def skip_order(order_id: str, current=Depends(driver)):
+        if not replay:
+            raise HTTPException(409, "Промотка доступна в воспроизведении архива")
+        return runtime.skip(current, identifier(order_id))
 
     @app.post("/demo/scenario")
     def scenario(request: ScenarioRequest, current=Depends(driver)):

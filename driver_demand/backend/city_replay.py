@@ -42,12 +42,19 @@ CREATE INDEX IF NOT EXISTS demo_replay_bid_time ON demo_replay_bid_events(bid_ts
 CREATE INDEX IF NOT EXISTS demo_replay_driver_bid ON demo_replay_bid_events(driver_id,bid_ts);
 CREATE TABLE IF NOT EXISTS demo_replay_runs(
  run_id TEXT PRIMARY KEY,at TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS demo_replay_run_periods(
+ run_id TEXT PRIMARY KEY,start_at TEXT NOT NULL,start_known INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS demo_replay_control(id INTEGER PRIMARY KEY CHECK(id=1),run_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS demo_replay_claims(
  run_id TEXT NOT NULL,order_id TEXT NOT NULL,driver_id TEXT NOT NULL,
  claimed_ts TEXT NOT NULL,price REAL NOT NULL,pickup_km REAL,pickup_seconds REAL,
  done_ts TEXT,PRIMARY KEY(run_id,order_id));
 CREATE INDEX IF NOT EXISTS demo_replay_driver_claim ON demo_replay_claims(run_id,driver_id,claimed_ts);
+CREATE TABLE IF NOT EXISTS demo_replay_queue(
+ run_id TEXT NOT NULL,order_id TEXT NOT NULL,driver_id TEXT NOT NULL,
+ after_order_id TEXT NOT NULL,started_ts TEXT,PRIMARY KEY(run_id,order_id));
+CREATE UNIQUE INDEX IF NOT EXISTS demo_replay_one_queued
+ ON demo_replay_queue(run_id,driver_id) WHERE started_ts IS NULL;
 """
 
 
@@ -124,6 +131,13 @@ class CityReplay:
                 )
             if not db.execute("SELECT 1 FROM demo_replay_control").fetchone():
                 self._new_run(db, self._bounds["start"])
+            # Earlier versions did not save the initial archive-clock instant.
+            # Preserve their current run and make the chart baseline explicit,
+            # rather than inventing a start or resetting the simulation.
+            db.execute(
+                """INSERT OR IGNORE INTO demo_replay_run_periods
+                SELECT run_id,at,0 FROM demo_replay_runs"""
+            )
 
     @contextmanager
     def connect(self):
@@ -284,6 +298,7 @@ class CityReplay:
             (run_id, at, str(pd.Timestamp.now(tz="UTC"))),
         )
         db.execute("INSERT OR REPLACE INTO demo_replay_control VALUES(1,?)", (run_id,))
+        db.execute("INSERT INTO demo_replay_run_periods VALUES(?,?,1)", (run_id, at))
         return CityReplay._snapshot(db)
 
     def seek(self, at):
@@ -329,6 +344,10 @@ class CityReplay:
             return "completed"
         if row.get("cancel_ts") and row["cancel_ts"] <= at:
             return "cancelled"
+        if row.get("after_order_id") and (
+            row.get("started_ts") is None or row["started_ts"] > at
+        ):
+            return "queued"
         return "accepted"
 
     def _order(self, db, order_id, run_id, at, *, include_excluded=False):
@@ -365,7 +384,9 @@ class CityReplay:
         )
         row["historical"] = 0
         claim = db.execute(
-            "SELECT * FROM demo_replay_claims WHERE run_id=? AND order_id=? AND claimed_ts<=?",
+            """SELECT c.*,q.after_order_id,q.started_ts FROM demo_replay_claims c
+            LEFT JOIN demo_replay_queue q ON q.run_id=c.run_id AND q.order_id=c.order_id
+            WHERE c.run_id=? AND c.order_id=? AND c.claimed_ts<=?""",
             (run_id, order_id, at),
         ).fetchone()
         if claim:
@@ -374,7 +395,9 @@ class CityReplay:
             row.update(
                 status=self._claim_status(claim, at),
                 assigned_driver_id=claim["driver_id"],
-                claimed_ts=claim["claimed_ts"],
+                claimed_ts=claim["started_ts"] or claim["claimed_ts"],
+                reserved_ts=claim["claimed_ts"] if claim["after_order_id"] else None,
+                queue_after_order_id=claim["after_order_id"],
                 offered_price=claim["price"],
                 replay_claim=True,
                 replay_done_ts=claim["done_ts"],
@@ -384,7 +407,7 @@ class CityReplay:
             row.update(
                 driver_id=claim["driver_id"],
                 price=claim["price"],
-                claimed_at=claim["claimed_ts"],
+                claimed_at=claim["started_ts"] or claim["claimed_ts"],
                 done_at=claim["done_ts"],
                 pickup_km=claim["pickup_km"],
                 pickup_seconds=claim["pickup_seconds"],
@@ -406,7 +429,8 @@ class CityReplay:
             return self._order(db, str(order_id), run_id, at)
 
     def orders(self, at=None, *, limit=200, zone=None, priority_zone=None):
-        limit = max(0, min(int(limit), 10000))
+        if limit is not None:
+            limit = max(0, min(int(limit), 10000))
         with self.connect() as db:
             run_id, at = self._read_context(db, at)
             where = "l.created_ts<=? AND l.close_ts>? AND (l.accept_ts IS NULL OR l.accept_ts>?)"
@@ -419,17 +443,27 @@ class CityReplay:
             if priority_zone is not None:
                 priority = "CASE WHEN l.from_zone=? THEN 0 ELSE 1 END,"
                 params.append(str(priority_zone))
-            params.append(limit)
+            limit_sql = ""
+            if limit is not None:
+                limit_sql = " LIMIT ?"
+                params.append(limit)
             ids = db.execute(
                 f"""SELECT l.order_id FROM demo_replay_lifecycles l WHERE {where}
               AND NOT EXISTS(SELECT 1 FROM demo_replay_claims c WHERE c.run_id=? AND c.order_id=l.order_id AND c.claimed_ts<=?)
-              ORDER BY {priority}l.created_ts DESC,l.order_id LIMIT ?""",
+              ORDER BY {priority}l.created_ts DESC,l.order_id{limit_sql}""",
                 params,
             )
             return [self._order(db, row[0], run_id, at) for row in ids.fetchall()]
 
     def claim(
-        self, order_id, driver_id, price=None, *, pickup_km=None, pickup_seconds=None
+        self,
+        order_id,
+        driver_id,
+        price=None,
+        *,
+        pickup_km=None,
+        pickup_seconds=None,
+        after_order_id=None,
     ):
         driver_id = identifier(driver_id)
         order_id = identifier(order_id)
@@ -447,13 +481,27 @@ class CityReplay:
             if not row or row["status"] != "open" or not row["lifecycle_complete"]:
                 raise DataError("Заказ уже недоступен в выбранный момент архива")
             active = db.execute(
-                """SELECT c.*,CASE WHEN l.close_status='cancelled' THEN l.close_ts END cancel_ts
+                """SELECT c.*,q.after_order_id,q.started_ts,
+                CASE WHEN l.close_status='cancelled' THEN l.close_ts END cancel_ts
               FROM demo_replay_claims c LEFT JOIN demo_replay_lifecycles l ON l.order_id=c.order_id
+              LEFT JOIN demo_replay_queue q ON q.run_id=c.run_id AND q.order_id=c.order_id
               WHERE c.run_id=? AND c.driver_id=? AND c.claimed_ts<=?
               AND EXISTS(SELECT 1 FROM archive.orders o WHERE o.order_id=c.order_id AND o.status<>'cancelled')""",
                 (run_id, driver_id, at),
             ).fetchall()
-            if any(self._claim_status(dict(item), at) == "accepted" for item in active):
+            active = [dict(item) for item in active]
+            current = [
+                item for item in active if self._claim_status(item, at) == "accepted"
+            ]
+            queued = [
+                item for item in active if self._claim_status(item, at) == "queued"
+            ]
+            if after_order_id is not None:
+                if len(current) != 1 or current[0]["order_id"] != str(after_order_id):
+                    raise DataError("Текущая поездка уже изменилась")
+                if queued:
+                    raise DataError("Следующий заказ уже зарезервирован")
+            elif current or queued:
                 raise DataError("Водитель уже выполняет заказ в этом запуске")
             amount = row["passenger_price"] if price is None else float(price)
             if not math.isfinite(amount) or not 0 < amount <= 100000:
@@ -462,6 +510,11 @@ class CityReplay:
                 "INSERT INTO demo_replay_claims VALUES(?,?,?,?,?,?,?,NULL)",
                 (run_id, order_id, driver_id, at, amount, pickup_km, pickup_seconds),
             )
+            if after_order_id is not None:
+                db.execute(
+                    "INSERT INTO demo_replay_queue VALUES(?,?,?,?,NULL)",
+                    (run_id, order_id, driver_id, str(after_order_id)),
+                )
             return self._order(db, order_id, run_id, at)
 
     def complete(self, order_id, driver_id, at=None):
@@ -482,6 +535,13 @@ class CityReplay:
             db.execute(
                 "UPDATE demo_replay_claims SET done_ts=? WHERE run_id=? AND order_id=?",
                 (at, run_id, str(order_id)),
+            )
+            # A reservation steals the original NPC trip immediately, but its
+            # travel and earnings start only after this passenger is dropped off.
+            db.execute(
+                """UPDATE demo_replay_queue SET started_ts=?
+                WHERE run_id=? AND driver_id=? AND after_order_id=? AND started_ts IS NULL""",
+                (at, run_id, str(driver_id), str(order_id)),
             )
             return self._order(db, str(order_id), run_id, at)
 
@@ -529,8 +589,10 @@ class CityReplay:
                 params,
             ).fetchone()[0]
             owned = db.execute(
-                """SELECT c.*,CASE WHEN l.close_status='cancelled' THEN l.close_ts END cancel_ts
+                """SELECT c.*,q.after_order_id,q.started_ts,
+                CASE WHEN l.close_status='cancelled' THEN l.close_ts END cancel_ts
               FROM demo_replay_claims c LEFT JOIN demo_replay_lifecycles l ON l.order_id=c.order_id
+              LEFT JOIN demo_replay_queue q ON q.run_id=c.run_id AND q.order_id=c.order_id
               WHERE c.run_id=:run AND c.claimed_ts<=:at
               AND EXISTS(SELECT 1 FROM archive.orders o WHERE o.order_id=c.order_id AND o.status<>'cancelled')""",
                 params,
@@ -542,6 +604,9 @@ class CityReplay:
                 "current_open_orders": open_count,
                 "available_drivers": None,
                 "active_trips": active_npc + active_owned,
+                "queued_orders": sum(
+                    self._claim_status(dict(row), at) == "queued" for row in owned
+                ),
                 "taken_by_other_drivers": taken_npc,
                 "taken_by_user": len(owned),
                 "taken_by_other_drivers_since": day_start,
@@ -588,9 +653,15 @@ class CityReplay:
                   WHERE l.close_status='cancelled' AND l.close_ts>:since AND l.close_ts<=:until
                   AND (c.done_ts IS NULL OR c.done_ts>l.close_ts)
                 UNION ALL
-                SELECT c.claimed_ts,'order_claimed',c.order_id,c.driver_id,c.price FROM demo_replay_claims c
+                SELECT c.claimed_ts,CASE WHEN q.order_id IS NULL THEN 'order_claimed' ELSE 'order_reserved' END,
+                  c.order_id,c.driver_id,c.price FROM demo_replay_claims c
+                  LEFT JOIN demo_replay_queue q ON q.run_id=c.run_id AND q.order_id=c.order_id
                   WHERE c.run_id=:run AND c.claimed_ts>:since AND c.claimed_ts<=:until
                   AND EXISTS(SELECT 1 FROM archive.orders o WHERE o.order_id=c.order_id AND o.status<>'cancelled')
+                UNION ALL
+                SELECT q.started_ts,'reserved_trip_started',c.order_id,c.driver_id,c.price FROM demo_replay_queue q
+                  JOIN demo_replay_claims c ON c.run_id=q.run_id AND c.order_id=q.order_id
+                  WHERE q.run_id=:run AND q.started_ts>:since AND q.started_ts<=:until
                 UNION ALL
                 SELECT c.done_ts,'claim_completed',c.order_id,c.driver_id,c.price FROM demo_replay_claims c
                   WHERE c.run_id=:run AND c.done_ts>:since AND c.done_ts<=:until

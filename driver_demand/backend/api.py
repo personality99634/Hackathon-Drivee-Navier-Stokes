@@ -122,7 +122,15 @@ def create_backend(
             raise HTTPException(401, "Invalid driver credential")
         return driver
 
-    register_voice_routes(app, current_driver)
+    def validate_smart_voice(driver, offer_id):
+        runtime = getattr(app.state, "demo", None)
+        if runtime is None or not hasattr(runtime, "validate_smart_offer"):
+            raise HTTPException(409, "Смарт-уведомление недоступно")
+        return runtime.validate_smart_offer(driver, offer_id)
+
+    register_voice_routes(
+        app, current_driver, smart_offer_validator=validate_smart_voice
+    )
 
     @app.get("/health")
     def health():

@@ -629,12 +629,12 @@ def test_upgrade_releases_excluded_claim_but_preserves_its_audit(replay):
 
 
 @pytest.mark.parametrize("replay", ["bulk"], indirect=True)
-def test_same_zone_first_before_feed_and_assistant_caps_without_relabeling_profit(
+def test_all_orders_feed_nearest_first_without_changing_assistant_caps(
     replay,
 ):
     seek(replay, "12:01:30")
     feed = cards(replay)
-    assert len(feed) == 50
+    assert len(feed) == 302
     assert {row["order_id"] for row in feed[:2]} == {"100", "105"}
     assert all(row["from_zone"] == "1" for row in feed[:2])
     assert all(row["from_zone"] == "2" for row in feed[2:])
@@ -644,11 +644,148 @@ def test_same_zone_first_before_feed_and_assistant_caps_without_relabeling_profi
     assert all(row["from_zone"] == "2" and row["profitable"] for row in offers[2:])
     # The current district, not the profile home district, drives the ranking.
     post(replay, "/demo/state", {"status": "available", "zone": "2"})
-    assert all(row["from_zone"] == "2" for row in cards(replay))
+    feed = cards(replay)
+    assert len(feed) == 302
+    assert all(row["from_zone"] == "2" for row in feed[:300])
+    assert all(row["from_zone"] == "1" for row in feed[300:])
     assert all(
         row["from_zone"] == "2"
         for row in post(replay, "/me/assistant", {"action": "orders"})["orders"]
     )
+
+
+@pytest.mark.parametrize("replay", ["bulk"], indirect=True)
+def test_feed_includes_distant_orders_and_uses_one_distance_per_zone(
+    replay, monkeypatch
+):
+    seek(replay, "12:01:30")
+    runtime = replay["app"].state.demo
+    calls = []
+
+    def distance(origin, destination, profile):
+        calls.append((origin, destination))
+        return (0, 0) if origin == destination else (100, 120)
+
+    monkeypatch.setattr(runtime.assistant, "distance", distance)
+    result = replay["client"].get("/demo/orders").json()
+    assert result["available_count"] == len(result["orders"]) == 302
+    assert result["sort"] == "pickup_distance_asc"
+    assert sorted(calls) == [("1", "1"), ("1", "2")]
+    assert all(row["pickup_km"] == 100 for row in result["orders"][2:])
+    assert all(not row["profitable"] for row in result["orders"][2:])
+
+
+def test_feed_orders_raw_distances_and_keeps_unknown_routes_last(replay, monkeypatch):
+    runtime = replay["app"].state.demo
+    template = runtime.engine.orders()[0]
+    inputs = [
+        ("older-far", "2", DAY + "11:58:00"),
+        ("near-b", "3", DAY + "11:59:00"),
+        ("near-a", "3", DAY + "11:59:00"),
+        ("unknown", "4", DAY + "11:57:00"),
+        ("nan", "5", DAY + "11:57:00"),
+        ("infinite", "6", DAY + "11:57:00"),
+        ("no-time", "7", DAY + "11:57:00"),
+    ]
+    rows = [
+        dict(template, order_id=key, from_zone=zone, created_ts=at)
+        for key, zone, at in inputs
+    ]
+    pickups = {
+        "2": (1.234, 2),
+        "3": (1.231, 2),
+        "4": (None, None),
+        "5": (float("nan"), 2),
+        "6": (float("inf"), 2),
+        "7": (1, None),
+    }
+    reads, quotes = [], []
+
+    def orders(at=None, *, limit=200, **kwargs):
+        reads.append((at, limit))
+        return list(rows)
+
+    def quote(row, profile, km, minutes, at):
+        quotes.append((row["order_id"], str(at)))
+        return {"recommended_price": 400}
+
+    monkeypatch.setattr(runtime.engine, "orders", orders)
+    monkeypatch.setattr(
+        runtime.assistant, "distance", lambda origin, zone, profile: pickups[zone]
+    )
+    monkeypatch.setattr(runtime.assistant.pricing, "quote", quote)
+    response = replay["client"].get("/demo/orders")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    feed = result["orders"]
+    assert [row["order_id"] for row in feed[:3]] == ["near-a", "near-b", "older-far"]
+    assert all(row["pickup_km"] == 1.23 for row in feed[:3])
+    assert {row["order_id"] for row in feed[3:]} == {
+        "unknown", "nan", "infinite", "no-time"
+    }
+    assert all(
+        row["pickup_km"] is None
+        and row["pickup_minutes"] is None
+        and row["ai_recommended_price"] is None
+        and not row["profitable"]
+        for row in feed[3:]
+    )
+    assert len(reads) == 1 and reads[0][1] is None
+    assert str(reads[0][0]) == result["simulated_at"]
+    assert quotes == [(row["order_id"], result["simulated_at"]) for row in feed[:3]]
+
+
+@pytest.mark.parametrize("replay", ["bulk"], indirect=True)
+def test_active_trip_keeps_all_available_orders_visible_but_not_acceptible(replay):
+    seek(replay, "12:01:30")
+    post(replay, "/demo/orders/100/accept", {})
+    response = replay["client"].get("/demo/orders").json()
+    assert response["orders"][0]["order_id"] == "100"
+    assert response["orders"][0]["status"] == "accepted"
+    assert response["available_count"] == 301
+    assert len(response["orders"]) == 302
+    assert all(row["status"] == "open" for row in response["orders"][1:])
+    assert replay["client"].post("/demo/orders/105/accept", json={}).status_code == 409
+
+
+def test_unlimited_engine_query_crosses_10000_without_changing_bounded_queries(
+    replay, monkeypatch
+):
+    engine = replay["app"].state.demo.engine
+    # Exercise the SQL selection with a large lifecycle index without making
+    # 10,001 model evaluations. Source CSV and archive tables stay untouched.
+    with engine.connect() as db:
+        template = dict(
+            db.execute(
+                "SELECT * FROM demo_replay_lifecycles WHERE order_id='100'"
+            ).fetchone()
+        )
+        columns = list(template)
+        rows = []
+        for index in range(10001):
+            row = dict(template, order_id=f"large-{index:05d}")
+            rows.append(tuple(row[column] for column in columns))
+        db.executemany(
+            f"INSERT INTO demo_replay_lifecycles ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
+            rows,
+        )
+    monkeypatch.setattr(engine, "_order", lambda db, key, run, at: {"order_id": key})
+    assert len(engine.orders(limit=None)) == 10002
+    assert len(engine.orders(limit=20000)) == 10000
+    assert len(engine.orders(limit=50)) == 50
+    assert engine.orders(limit=0) == []
+
+
+@pytest.mark.parametrize(
+    "pickup",
+    [(None, None), (float("nan"), 1), (1, None), (1, float("inf"))],
+)
+def test_unknown_pickup_never_accepts_order(replay, monkeypatch, pickup):
+    runtime = replay["app"].state.demo
+    monkeypatch.setattr(runtime.assistant, "distance", lambda *args: pickup)
+    response = replay["client"].post("/demo/orders/100/accept", json={})
+    assert response.status_code in (400, 422)
+    assert runtime.active_order("23357") is None
 
 
 @pytest.mark.parametrize("replay", ["bulk"], indirect=True)
