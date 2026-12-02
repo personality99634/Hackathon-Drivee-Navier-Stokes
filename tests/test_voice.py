@@ -311,6 +311,32 @@ def test_smart_reply_unknown_and_negative_keep_listening_without_command():
     }
 
 
+@pytest.mark.parametrize(
+    "echo",
+    [
+        "Район 2, 500 рублей, до подачи не менее 2 минут.",
+        "район двадцать шесть пятьсот рублей до подачи примерно три минуты",
+        "пятьсот рублей",
+        "до подачи не менее двух минут",
+        "район два пятьсот рублей ставь двести",
+    ],
+)
+def test_smart_reply_narration_echo_cannot_submit_or_consume_the_reply(echo):
+    # Audio cancellation isolates the driver's voice on the phone. If echo
+    # still reaches ASR, neither narration nor a mixed/ambiguous sentence may
+    # execute an order. The same channel must accept the next clean reply.
+    manager, created, *_ = reply_session([(True, echo), (True, "ставь двести")])
+    sid = created["session_id"]
+    result = manager.feed(sid, "23357", 0, PCM)
+    assert result["command"] is None
+    assert result["state"] == "listening_reply"
+    assert result["smart_reply"]["action"] == "clarify"
+    assert manager.feed(sid, "23357", 1, PCM)["smart_reply"] == {
+        "action": "bid",
+        "price": 200.0,
+    }
+
+
 def test_smart_offer_invalidation_blocks_already_open_voice_session():
     manager, created, valid, _, _, recognizer = reply_session([(True, "бери")])
     valid[0] = False
@@ -406,6 +432,12 @@ def test_vosk_reply_grammar_is_offer_only_and_preserves_negative_unknown_speech(
         "бери",
         "двести",
         "тысяч",
+        "район",
+        "до",
+        "подачи",
+        "примерно",
+        "менее",
+        "минут",
     }.issubset(vocabulary)
     assert "выстави" not in vocabulary
     assert manager.feed(smart["session_id"], "23357", 0, PCM)["smart_reply"] == {

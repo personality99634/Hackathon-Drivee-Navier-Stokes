@@ -105,6 +105,10 @@ def smart_reply_grammar() -> list[str]:
         "не нет ни надо нельзя минус плюс отмена отменить я передумал передумала "
         "и или если может можно наверное потом".split()
     )
+    # Keep leaked offer narration recognizable while the microphone remains
+    # open during TTS. The strict parser rejects these words and bare amounts;
+    # do not force speaker echo into the smaller action-only vocabulary.
+    words.update("район до подачи примерно менее минут минута минуты".split())
     words.add("берём")
     return sorted(words) + ["[unk]"]
 

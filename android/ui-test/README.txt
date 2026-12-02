@@ -19,7 +19,7 @@ the test needs available AI-priced offers and does not fabricate them.
 Run against that isolated server:
   .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
 
-UI regression checks for APK 1.14:
+UI regression checks for APK 1.17:
   - Verify every available card is included in the displayed count and pickup
     distances are ordered nearest first, with unknown distances last. Check
     that the active trip has its own section before the available feed and
@@ -72,12 +72,32 @@ Additional manual smart-offer checks (not covered by the smoke automation):
     appear in this order; no separate Close/Skip buttons appear.
   - Confirm +30/+50 use the passenger price and blue AI uses the server quote.
     Check the displayed state during TTS, microphone connection, listening,
-    submission and network failure. Speak Accept, a price, and Skip separately.
+    submission and network failure. With voice enabled and permission granted,
+    confirm microphone capture is ready before smart TTS starts. Speak Accept,
+    a price, and Skip separately while the offer is still being spoken. Each
+    recognized reply must interrupt playback and submit once without a wake
+    phrase; responses after playback must work as well. The deadline stays at
+    the original 20 seconds, including ASR connection and TTS download time.
+  - Verify the AudioRecord input stays open across wake -> smart reply -> wake.
+    During ASR startup, early PCM uses a bounded in-memory queue, not a file;
+    test a prompt answer while the ASR connection is still being established.
+    Retry/expiry must not submit stale audio to the next offer or driver.
+    Hardware acoustic echo cancellation and noise suppression are enabled
+    where supported. Test with the phone speaker at realistic volumes and
+    without speaking: the announcement itself must never submit a response.
   - Open custom price, reject zero, cancel and confirm listening resumes.
+    Recognition/transport pauses during custom price, button submission and
+    an ordinary assistant recommendation. The input stays open and discards
+    those frames; speech from the pause must not become a later command.
     On a separate offer leave custom price open until expiry; both windows
-    must close within the original 20-second deadline and stop recording.
+    must close within the original deadline and return to wake listening.
+    Backgrounding, microphone off and server disconnect must fully release
+    the microphone; returning to the foreground must not revive an old offer.
   - Check a missing map/retry, long description, narrow screen, keyboard,
     backgrounding and simulation reset. Map loading must not reset the timer.
+These simultaneous-speech and microphone-lifetime checks still require a real
+device. Synthetic SAPI -> Vosk tests verify recognition and conservative command
+parsing; they do not prove phone echo cancellation or acoustic barge-in.
 
 Grant RECORD_AUDIO before this unattended UI test to avoid the permission dialog:
   .tools\android-sdk\platform-tools\adb.exe shell pm grant ru.drive.demo android.permission.RECORD_AUDIO

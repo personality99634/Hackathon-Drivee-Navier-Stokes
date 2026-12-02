@@ -85,6 +85,7 @@ public final class MainActivity extends Activity {
     private ApiClient mapClient;
     private boolean mapLoading;
     private MediaPlayer player;
+    private MediaPlayer smartPreparedAudio;
     private File audioFile;
     private VoiceController voice;
     private volatile boolean visible;
@@ -123,11 +124,14 @@ public final class MainActivity extends Activity {
                 if (state.equals("transport_recovered")) { voiceFailures = 0; voiceRetryNotBefore = 0; return; }
                 boolean delayed = state.equals("transport_delayed");
                 if (smartDialog != null) {
+                    tryStartSmartSpeech();
                     if (!smartSubmitting && smartPriceDialog == null) {
-                        if (state.equals("connecting")) setSmartVoiceState("Подключаем микрофон", "Можно выбрать действие кнопкой", false);
+                        if (state.equals("connecting") && !voice.isMicrophoneReady()) setSmartVoiceState("Готовим голосовой канал", "Можно выбрать действие кнопкой", false);
                         else if (delayed) setSmartVoiceState("Передаём голос", "Соединение задерживается…", false);
                         else if (state.equals("clarify")) setSmartVoiceState("Слушаю вас", "Скажите «Бери», «Ставь 200» или «Пропустить»", true);
-                        else setSmartVoiceState("Слушаю вас", heard.isEmpty() ? "Произнесите запрос" : "Вы говорите: «" + heard + "»", true);
+                        else setSmartVoiceState("Слушаю вас", heard.isEmpty()
+                                ? (audioPending || player != null ? "Можно ответить во время озвучки" : "Произнесите запрос")
+                                : "Вы говорите: «" + heard + "»", voice.isMicrophoneReady());
                     }
                     return;
                 }
@@ -175,6 +179,7 @@ public final class MainActivity extends Activity {
                         ? "Соединение прервалось. Повторите запрос." : readable(error);
                 if (smartDialog != null) {
                     setSmartVoiceState("Микрофон недоступен", failure + " Нажмите здесь, чтобы повторить.", false);
+                    tryStartSmartSpeech();
                     return;
                 }
                 listeningForQuestion = false;
@@ -373,7 +378,7 @@ public final class MainActivity extends Activity {
         closeSmartOffer();
         if (orderDialog != null) orderDialog.dismiss();
         closeOrderDetails();
-        dismissSheet(); holdVoice("Смарт-уведомление • озвучиваем заказ");
+        dismissSheet(); holdVoice("Смарт-уведомление • можно ответить сразу");
         smartOffer = offer; smartSubmitting = false;
         preferences.edit().putString("last_smart_offer", offer.optString("id")).apply();
         smartDeadline = SystemClock.elapsedRealtime() + (long)(Math.min(20, offer.optDouble("ttl_seconds")) * 1000);
@@ -409,10 +414,10 @@ public final class MainActivity extends Activity {
         smartVoicePanel.getStatusView().setId(R.id.smart_voice_status);
         smartVoicePanel.setOnClickListener(v -> {
             if (smartSubmitting || smartPriceDialog != null) return;
-            stopSpeechPlayback(); voice.stop(); startSmartListening();
+            stopSpeechPlayback(); voice.pauseRecognition(); startSmartListening();
         });
         smartActions.addView(smartVoicePanel, new LinearLayout.LayoutParams(-1, -2));
-        setSmartVoiceState("Озвучиваем заказ", "После озвучки можно ответить голосом", false);
+        setSmartVoiceState("Готовим голосовой канал", "Можно ответить во время озвучки", false);
 
         LinearLayout bids = row();
         LinearLayout.LayoutParams bidsParams = new LinearLayout.LayoutParams(-1, -2); bidsParams.topMargin = dp(8);
@@ -454,7 +459,7 @@ public final class MainActivity extends Activity {
                 (int)(getResources().getDisplayMetrics().heightPixels * .88));
         updateSmartMap(); loadCityMap(true);
         wrapper.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-        handler.post(smartTick); speakSmartOffer(offer);
+        handler.post(smartTick); startSmartListening(); speakSmartOffer(offer);
     }
 
     private void setSmartVoiceState(String title, String subtitle, boolean listening) {
@@ -477,7 +482,7 @@ public final class MainActivity extends Activity {
     private void showSmartPriceDialog() {
         if (smartOffer == null || smartSubmitting || smartPriceDialog != null || !isCurrentSmartOffer(smartOffer.optString("id"))) return;
         final String offerId = smartOffer.optString("id");
-        stopSpeechPlayback(); voice.stop();
+        stopSpeechPlayback(); voice.pauseRecognition();
         setSmartVoiceState("Ваша цена", "Введите сумму. Таймер продолжает идти.", false);
         LinearLayout content = column(); content.setPadding(dp(20), dp(8), dp(20), 0);
         EditText amount = input("Ваша ставка, ₽", ""); amount.setId(R.id.smart_price_input);
@@ -513,7 +518,7 @@ public final class MainActivity extends Activity {
     }
 
     private void speakSmartOffer(JSONObject offer) {
-        stopSpeechPlayback(); holdVoice("Смарт-уведомление • озвучиваем заказ");
+        stopSpeechPlayback();
         audioPending = true; final int attempt = ++audioGeneration;
         final String id = offer.optString("id"); ApiClient client = api;
         work(() -> client.audio(obj("text", offer.optString("speech_text"))), wav -> {
@@ -522,25 +527,47 @@ public final class MainActivity extends Activity {
                 releaseAudio(); audioFile = File.createTempFile("smart-offer-", ".wav", getCacheDir());
                 try (FileOutputStream stream = new FileOutputStream(audioFile)) { stream.write(wav); }
                 MediaPlayer media = new MediaPlayer(); player = media;
+                // Playback uses the assistant/media route; echo processing belongs to AudioRecord.
                 media.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
                 media.setDataSource(audioFile.getAbsolutePath());
                 media.setOnPreparedListener(prepared -> {
-                    if (player == prepared && attempt == audioGeneration && isCurrentSmartOffer(id)) { audioPending = false; prepared.start(); }
+                    if (player == prepared && attempt == audioGeneration && isCurrentSmartOffer(id)) {
+                        smartPreparedAudio = prepared; tryStartSmartSpeech();
+                    }
                 });
                 media.setOnCompletionListener(finished -> {
                     if (player != finished) return;
-                    stopSpeechPlayback(); startSmartListening();
+                    stopSpeechPlayback(); showSmartListeningReady();
                 });
                 media.setOnErrorListener((failed, what, extra) -> {
-                    if (player == failed) { stopSpeechPlayback(); startSmartListening(); }
+                    if (player == failed) { stopSpeechPlayback(); showSmartListeningReady(); }
                     return true;
                 });
                 media.prepareAsync();
-            } catch (Exception error) { stopSpeechPlayback(); startSmartListening(); }
+            } catch (Exception error) { stopSpeechPlayback(); showSmartListeningReady(); }
         }, error -> {
             if (attempt != audioGeneration || !isCurrentSmartOffer(id)) return;
-            stopSpeechPlayback(); startSmartListening();
+            stopSpeechPlayback(); showSmartListeningReady();
         });
+    }
+
+    /** Wait for capture before narration; disabled/unavailable microphones retain button-only playback. */
+    private void tryStartSmartSpeech() {
+        MediaPlayer prepared = smartPreparedAudio;
+        if (prepared == null || prepared != player || smartOffer == null || smartSubmitting || smartPriceDialog != null
+                || !isCurrentSmartOffer(smartOffer.optString("id"))) return;
+        boolean microphoneEnabled = voiceEnabled && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        if (microphoneEnabled && voice.isReplyFor(smartOffer.optString("id")) && !voice.isMicrophoneReady()) return;
+        smartPreparedAudio = null; audioPending = false;
+        try { prepared.start(); }
+        catch (Exception error) { stopSpeechPlayback(); }
+        showSmartListeningReady();
+    }
+
+    private void showSmartListeningReady() {
+        if (smartOffer != null && !smartSubmitting && smartPriceDialog == null
+                && voice.isReplyFor(smartOffer.optString("id")) && voice.isMicrophoneReady())
+            setSmartVoiceState("Слушаю вас", audioPending || player != null ? "Можно ответить во время озвучки" : "Произнесите запрос", true);
     }
 
     private boolean isCurrentSmartOffer(String id) {
@@ -549,21 +576,22 @@ public final class MainActivity extends Activity {
     }
 
     private void startSmartListening() {
-        if (smartDialog == null || smartOffer == null || smartSubmitting || smartPriceDialog != null || audioPending || player != null || !visible) return;
+        if (smartDialog == null || smartOffer == null || smartSubmitting || smartPriceDialog != null || !visible) return;
         if (!voiceEnabled || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             setSmartVoiceState("Микрофон выключен", "Выберите действие кнопкой", false); return;
         }
         if (SystemClock.elapsedRealtime() >= smartDeadline) { closeSmartOffer(); return; }
-        if (voice.isRunning()) return;
+        if (voice.isReplyFor(smartOffer.optString("id"))) { showSmartListeningReady(); return; }
         voiceBusy = false;
-        setSmartVoiceState("Подключаем микрофон", "Можно отвечать без «Эй, драйви»", false);
+        setSmartVoiceState(voice.isMicrophoneReady() ? "Слушаю вас" : "Готовим голосовой канал",
+                "Можно ответить во время озвучки", voice.isMicrophoneReady());
         voice.startReply(api, smartOffer.optString("id"));
     }
 
     private void submitSmartReply(JSONObject reply) {
         if (smartOffer == null || smartSubmitting || !isCurrentSmartOffer(smartOffer.optString("id"))) return;
         smartSubmitting = true; stateRevision++;
-        closeSmartPriceDialog(); stopSpeechPlayback(); voice.stop();
+        closeSmartPriceDialog(); stopSpeechPlayback(); voice.pauseRecognition();
         String id = smartOffer.optString("id"), runId = smartOffer.optString("run_id"); ApiClient client = api;
         setSmartControlsEnabled(smartActions, false); setSmartVoiceState("Отправляем ответ", "Закрепляем следующий заказ…", false);
         work(() -> client.post("/demo/smart-offer/" + id + "/respond", reply), result -> {
@@ -609,7 +637,7 @@ public final class MainActivity extends Activity {
         Dialog previous = smartDialog; smartDialog = null; smartOffer = null; smartSubmitting = false;
         closeSmartPriceDialog();
         smartVoicePanel = null; smartTimer = null; smartActions = null; smartMap = null; smartMapStatus = null;
-        if (previous != null) { voice.stop(); stopSpeechPlayback(); previous.dismiss(); resumeVoice(); }
+        if (previous != null) { voice.pauseRecognition(); stopSpeechPlayback(); previous.dismiss(); resumeVoice(); }
     }
 
     private final class SmartTimer extends View {
@@ -849,7 +877,7 @@ public final class MainActivity extends Activity {
     private void showOrderDetails(String orderId) {
         if (!requireConnection() || findOrder(orderId) == null) return;
         closeOrderDetails(); dismissSheet(); stopSpeechPlayback();
-        holdVoice("Подробности заказа • микрофон на паузе");
+        holdVoice("Подробности заказа • распознавание на паузе");
         detailOrderId = orderId; detailRunId = session.optString("run_id"); selectedOrder = orderId;
         Dialog dialog = new Dialog(this); dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         orderDetailsDialog = dialog;
@@ -1198,7 +1226,7 @@ public final class MainActivity extends Activity {
     private void confirmAccept(JSONObject order, Double price, boolean aiQuote) {
         if (price != null && !validOfferPrice(price)) { toast(aiQuote ? "Для этого заказа нет доступной ставки AI" : "Эта ставка недоступна"); return; }
         if (!requireOrderAvailable(order)) return;
-        stopSpeechPlayback(); holdVoice("Подтвердите заказ • микрофон на паузе");
+        stopSpeechPlayback(); holdVoice("Подтвердите заказ • распознавание на паузе");
         selectedOrder = order.optString("order_id");
         LinearLayout panel = column(); panel.setPadding(dp(22), dp(8), dp(22), dp(16));
         paragraph(panel, orderRoute(order) + "\n\n" + money(price == null ? order.optDouble("offered_price") : price)
@@ -1211,7 +1239,7 @@ public final class MainActivity extends Activity {
     }
     private void proposePrice(JSONObject order) {
         if (!requireOrderAvailable(order)) return;
-        stopSpeechPlayback(); holdVoice("Введите свою ставку • микрофон на паузе");
+        stopSpeechPlayback(); holdVoice("Введите свою ставку • распознавание на паузе");
         selectedOrder = order.optString("order_id");
         LinearLayout panel = column(); panel.setPadding(dp(22), dp(8), dp(22), dp(16));
         paragraph(panel, orderRoute(order) + "\nЦена пассажира: " + money(order.optDouble("offered_price")), TEXT);
@@ -1348,7 +1376,7 @@ public final class MainActivity extends Activity {
         if (tripSkipping || order == null || !"accepted".equals(order.optString("status"))) return;
         final String orderId = order.optString("order_id"), runId = session.optString("run_id");
         final ApiClient orderClient = api;
-        holdVoice("Подтвердите завершение • микрофон на паузе");
+        holdVoice("Подтвердите завершение • распознавание на паузе");
         AlertDialog confirm = new AlertDialog.Builder(this).setTitle("Завершить поездку?")
                 .setMessage("Демонстрационное время продвинется до высадки. Заказ появится в доходах.")
                 .setNegativeButton("Отмена", null).setPositiveButton("Завершить", (dialog, which) -> {
@@ -1535,7 +1563,7 @@ public final class MainActivity extends Activity {
 
     private void holdVoice(String message) {
         handler.removeCallbacks(voiceRetry);
-        voice.stop(); listeningForQuestion = false; voiceBusy = true; voiceState = message; updateVoiceViews();
+        voice.pauseRecognition(); listeningForQuestion = false; voiceBusy = true; voiceState = message; updateVoiceViews();
     }
 
     private void resumeVoice() {
@@ -1550,7 +1578,7 @@ public final class MainActivity extends Activity {
         }
         voiceState = "Возвращаемся к «Эй, драйви»…"; updateVoiceViews();
         handler.removeCallbacks(voiceRetry);
-        handler.postDelayed(voiceRetry, Math.max(650, voiceRetryNotBefore - SystemClock.uptimeMillis()));
+        handler.postDelayed(voiceRetry, Math.max(0, voiceRetryNotBefore - SystemClock.uptimeMillis()));
     }
 
     /** Only an accepted trip or a deliberately selected order is context for a spoken question. */
@@ -1570,7 +1598,7 @@ public final class MainActivity extends Activity {
         voicePanelStatus.setPadding(0, dp(12), 0, dp(12)); panel.addView(voicePanelStatus);
         voiceTranscript = text("", 15, TEXT, false); voiceTranscript.setId(R.id.voice_transcript);
         voiceTranscript.setPadding(0, dp(4), 0, dp(12)); panel.addView(voiceTranscript);
-        paragraph(panel, "Микрофон работает только пока приложение открыто. Звук передаётся вашему компьютеру. Во время голосового ответа прослушивание приостанавливается.", MUTED);
+        paragraph(panel, "Микрофон готов к работе, пока приложение открыто и голос включён. Звук для распознавания передаётся вашему компьютеру. На смарт-уведомление можно ответить прямо во время озвучки. При подтверждении кнопками и прослушивании обычных рекомендаций распознавание приостановлено.", MUTED);
         voiceToggle = button("", SURFACE, TEXT, v -> {
             if (voiceEnabled) {
                 voiceEnabled = false; preferences.edit().putBoolean("voice_enabled", false).apply();
@@ -1658,7 +1686,7 @@ public final class MainActivity extends Activity {
     }
     private void requestAdvice(JSONObject body) {
         if (!requireConnection()) return;
-        holdVoice("Рассчитываем рекомендацию • микрофон на паузе");
+        holdVoice("Рассчитываем рекомендацию • распознавание на паузе");
         LinearLayout loading = column(); loading.setPadding(dp(24), dp(30), dp(24), dp(30));
         sheetHeading(loading, "Рассчитываем рекомендацию", "Учитываем спрос, район и ваши условия"); openSheet(loading);
         Dialog pending = currentSheet; ApiClient client = api;
@@ -1672,7 +1700,7 @@ public final class MainActivity extends Activity {
 
     private void showResult(JSONObject result, JSONObject request) {
         if (smartDialog != null) return;
-        holdVoice("Готовим голосовой ответ • микрофон на паузе");
+        holdVoice("Готовим голосовой ответ • распознавание на паузе");
         LinearLayout panel = column(); panel.setId(R.id.assistant_result); panel.setPadding(dp(22), dp(20), dp(22), dp(24));
         String action = result.optString("action", request.optString("action"));
         String title = action.equals("clarify") ? "Уточните запрос" : action.equals("shift_plan") ? "План смены" : action.equals("break") ? "Ритм работы" : action.equals("daily_report") ? "Итог дня" : action.equals("orders") ? "Выгодные заказы" : result.has("recommended_price") ? "Рекомендуемая ставка" : action.equals("after_dropoff") ? "После высадки" : "Где ждать заказ";
@@ -1767,7 +1795,7 @@ public final class MainActivity extends Activity {
     private JSONObject findOrder(String id) { for (int i = 0; i < orders.length(); i++) { JSONObject item = orders.optJSONObject(i); if (item != null && item.optString("order_id").equals(id)) return item; } return null; }
     private void playAudio(JSONObject request, TextView button) {
         if (player != null || audioPending) { stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Прослушать ответ"); resumeVoice(); return; }
-        holdVoice("Голосовой ответ • микрофон на паузе");
+        holdVoice("Голосовой ответ • распознавание на паузе");
         audioPending = true;
         final int attempt = ++audioGeneration;
         button.setEnabled(false); button.setText("Готовим голосовой ответ…"); ApiClient client = api; Dialog sheet = currentSheet;
@@ -1790,7 +1818,7 @@ public final class MainActivity extends Activity {
         });
     }
     private void releaseAudio() { if (player != null) { player.release(); player = null; } if (audioFile != null) { audioFile.delete(); audioFile = null; } }
-    private void stopSpeechPlayback() { audioGeneration++; audioPending = false; releaseAudio(); }
+    private void stopSpeechPlayback() { audioGeneration++; audioPending = false; smartPreparedAudio = null; releaseAudio(); }
     private void closeSheet() { dismissSheet(); resumeVoice(); }
     private void dismissSheet() {
         Dialog previous = currentSheet; currentSheet = null;
@@ -1897,7 +1925,7 @@ public final class MainActivity extends Activity {
             setBackground(background(active ? LIME : acknowledged ? CYAN : CARD, 14, active ? LIME : 0));
             heading.setText(active ? "СЛУШАЮ ВАС" : acknowledged ? "ЗАПРОС ПРИНЯТ" : "Эй, драйви"); heading.setTextSize(highlighted ? 20 : 14);
             heading.setTextColor(highlighted ? CARD : CYAN);
-            status.setText(active ? "Говорите вопрос сейчас" : acknowledged ? "Обрабатываю запрос • микрофон на паузе" : message);
+            status.setText(active ? "Говорите вопрос сейчас" : acknowledged ? "Обрабатываю запрос • распознавание на паузе" : message);
             status.setTextColor(highlighted ? CARD : MUTED);
             microphone.setColor(highlighted ? CARD : CYAN);
             LinearLayout.LayoutParams size = (LinearLayout.LayoutParams)microphone.getLayoutParams();

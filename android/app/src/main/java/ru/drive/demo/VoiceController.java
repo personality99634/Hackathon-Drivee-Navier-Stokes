@@ -6,11 +6,14 @@ import android.content.pm.PackageManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.NoiseSuppressor;
 import android.os.Handler;
 import android.os.SystemClock;
 import org.json.JSONObject;
 import java.io.IOException;
 import java.net.ProtocolException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -25,11 +28,13 @@ final class VoiceController {
 
     private static final int SAMPLE_RATE = 16000;
     private static final int FRAME_SAMPLES = 8000; // 500 ms, 16000 bytes PCM16 little endian.
+    private static final int READ_SAMPLES = 320; // 20 ms: discard only the boundary block when changing channels.
     private final Context context;
     private final Handler handler;
     private final Listener listener;
     private final ExecutorService workers = Executors.newCachedThreadPool();
     private volatile Run active;
+    private volatile Input microphone;
     private volatile boolean closed;
 
     private static final class Run {
@@ -40,7 +45,6 @@ final class VoiceController {
         volatile boolean cancelled;
         long healthySince;
         boolean reportedHealthy;
-        AudioRecord recorder;
         Run(ApiClient client, String smartOfferId) {
             this.client = client.fork();
             this.smartOfferId = smartOfferId;
@@ -50,11 +54,37 @@ final class VoiceController {
             cancelled = true;
             client.close();
             transport.cancel();
+        }
+    }
+
+    /** Hardware capture outlives individual wake/reply HTTP sessions, but never the foreground owner. */
+    private static final class Input {
+        final CountDownLatch started = new CountDownLatch(1);
+        volatile boolean cancelled, ready;
+        volatile Exception failure;
+        AudioRecord recorder;
+        AcousticEchoCanceler echoCanceler;
+        NoiseSuppressor noiseSuppressor;
+
+        synchronized void release() {
+            cancelled = true;
+            ready = false;
             if (recorder != null) {
                 try { recorder.stop(); } catch (Exception ignored) { }
+            }
+            if (echoCanceler != null) {
+                try { echoCanceler.release(); } catch (Exception ignored) { }
+                echoCanceler = null;
+            }
+            if (noiseSuppressor != null) {
+                try { noiseSuppressor.release(); } catch (Exception ignored) { }
+                noiseSuppressor = null;
+            }
+            if (recorder != null) {
                 try { recorder.release(); } catch (Exception ignored) { }
                 recorder = null;
             }
+            started.countDown();
         }
     }
 
@@ -65,45 +95,72 @@ final class VoiceController {
     }
 
     boolean isRunning() { Run run = active; return run != null && !run.cancelled; }
+    boolean isReplyFor(String offerId) {
+        Run run = active;
+        return run != null && !run.cancelled && offerId != null && offerId.equals(run.smartOfferId);
+    }
+    boolean isMicrophoneReady() {
+        Input input = microphone;
+        return input != null && input.ready && !input.cancelled;
+    }
 
-    void start(ApiClient client) {
-        if (closed || isRunning()) return;
+    synchronized void start(ApiClient client) {
+        if (closed || (isRunning() && active.smartOfferId == null)) return;
         begin(client, null);
     }
 
-    /** A temporary reply channel, authorized by the server for one live offer only.
-     * The activity calls this after spoken notification playback has completed.
-     */
-    void startReply(ApiClient client, String offerId) {
+    /** One offer-authorized reply channel; capture stays live while the announcement plays. */
+    synchronized void startReply(ApiClient client, String offerId) {
         if (closed) return;
         if (offerId == null || offerId.isEmpty()) throw new IllegalArgumentException("Нет смарт-уведомления");
+        if (isReplyFor(offerId)) return;
         begin(client, offerId);
     }
 
     private void begin(ApiClient client, String offerId) {
-        stop();
+        pauseRecognition();
         Run run = new Run(client, offerId);
         active = run;
         listener.onState("connecting", "", false);
-        workers.submit(() -> stream(run));
+        Input input = microphone;
+        if (input == null || input.cancelled) {
+            input = new Input();
+            microphone = input;
+            final Input opened = input;
+            workers.submit(() -> capture(opened));
+        }
+        final Input currentInput = input;
+        workers.submit(() -> stream(run, currentInput));
     }
 
-    /** Stops capture synchronously, before the Activity can leave the foreground or play speech. */
-    void stop() {
+    /** Pause recognition/network only. Captured audio is discarded, never saved for a later request. */
+    synchronized void pauseRecognition() {
         Run previous = active;
         active = null;
         if (previous != null) previous.cancel();
     }
 
-    void close() { closed = true; stop(); workers.shutdownNow(); }
+    /** Release the microphone synchronously when leaving the foreground or disabling voice. */
+    synchronized void stop() {
+        pauseRecognition();
+        Input previous = microphone;
+        microphone = null;
+        if (previous != null) previous.release();
+    }
 
-    private void stream(Run run) {
+    synchronized void close() { closed = true; stop(); workers.shutdownNow(); }
+
+    private void stream(Run run, Input input) {
         String sessionId = null;
         Runnable replyTimeout = null;
         try {
             if (run.cancelled) return;
-            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-                throw new SecurityException("Нужен доступ к микрофону в настройках приложения");
+            input.started.await();
+            if (run.cancelled || input.cancelled) return;
+            if (input.failure != null) throw input.failure;
+            if (!input.ready) throw new IOException("Не удалось открыть микрофон");
+            // Early replies already enter the bounded PCM queue while HTTP creates its session.
+            state(run, "buffering", "", false);
             long sessionRequestStarted = SystemClock.elapsedRealtime();
             JSONObject created = run.smartOfferId == null ? run.client.startVoice() : run.client.startVoice(run.smartOfferId);
             sessionId = created.getString("session_id");
@@ -116,21 +173,7 @@ final class VoiceController {
                 replyTimeout = () -> { if (active == run && !run.cancelled) fail(run, new PcmTransport.ExpiredException()); };
                 handler.postDelayed(replyTimeout, Math.max(1, replyExpiresAt - SystemClock.elapsedRealtime()));
             }
-            int minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            if (minimum <= 0) throw new IOException("Микрофон не поддерживает запись 16 кГц");
-            final AudioRecord recorder;
-            synchronized (run) {
-                if (run.cancelled) return;
-                recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
-                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minimum * 2, FRAME_SAMPLES * 4));
-                run.recorder = recorder;
-                if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IOException("Не удалось открыть микрофон");
-                recorder.startRecording();
-                if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
-                    throw new IOException("Микрофон занят другим приложением");
-            }
             state(run, created.optString("state", "waiting_wake"), "", false);
-            workers.submit(() -> capture(run, recorder));
             while (!run.cancelled) {
                 if (SystemClock.elapsedRealtime() >= replyExpiresAt)
                     throw new PcmTransport.ExpiredException();
@@ -156,7 +199,7 @@ final class VoiceController {
                 }
                 String command = result.isNull("command") ? "" : result.optString("command", "").trim();
                 if (!command.isEmpty()) {
-                    // Release the microphone before notifying the UI: it will request and play a spoken answer.
+                    // Finish this channel, keeping hardware capture warm for the next foreground action.
                     run.cancel();
                     handler.post(() -> {
                         if (active != run) return;
@@ -177,33 +220,105 @@ final class VoiceController {
             if (replyTimeout != null) handler.removeCallbacks(replyTimeout);
             run.cancel();
             if (sessionId != null) {
-                try { run.client.fork().endVoice(sessionId); } catch (Exception ignored) { }
+                ApiClient cleanup = run.client.fork();
+                try { cleanup.endVoice(sessionId); } catch (Exception ignored) { }
+                finally { cleanup.close(); }
             }
         }
     }
 
-    private void capture(Run run, AudioRecord recorder) {
+    private void capture(Input input) {
         try {
-            while (!run.cancelled) {
-                long capturedAt = SystemClock.elapsedRealtime();
-                short[] samples = new short[FRAME_SAMPLES];
-                int filled = 0;
-                while (filled < samples.length && !run.cancelled) {
-                    int count = recorder.read(samples, filled, samples.length - filled, AudioRecord.READ_BLOCKING);
-                    if (count <= 0) throw new IOException("Запись микрофона прервалась (" + count + ")");
-                    filled += count;
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                throw new SecurityException("Нужен доступ к микрофону в настройках приложения");
+            int minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            if (minimum <= 0) throw new IOException("Микрофон не поддерживает запись 16 кГц");
+            final AudioRecord recorder;
+            final Run initialOwner;
+            final int drainLimit;
+            synchronized (input) {
+                if (input.cancelled) return;
+                recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minimum * 2, FRAME_SAMPLES * 4));
+                input.recorder = recorder;
+                if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IOException("Не удалось открыть микрофон");
+                // Effects are device capabilities: unsupported or failed effects must not prevent capture.
+                try {
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        input.echoCanceler = AcousticEchoCanceler.create(recorder.getAudioSessionId());
+                        if (input.echoCanceler != null) input.echoCanceler.setEnabled(true);
+                    }
+                } catch (RuntimeException ignored) { }
+                try {
+                    if (NoiseSuppressor.isAvailable()) {
+                        input.noiseSuppressor = NoiseSuppressor.create(recorder.getAudioSessionId());
+                        if (input.noiseSuppressor != null) input.noiseSuppressor.setEnabled(true);
+                    }
+                } catch (RuntimeException ignored) { }
+                initialOwner = active;
+                drainLimit = Math.max(READ_SAMPLES, recorder.getBufferSizeInFrames());
+                recorder.startRecording();
+                if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
+                    throw new IOException("Микрофон занят другим приложением");
+                input.ready = true;
+                input.started.countDown();
+            }
+            short[] samples = new short[READ_SAMPLES];
+            byte[] pcm = new byte[FRAME_SAMPLES * 2];
+            Run frameOwner = initialOwner;
+            int filled = 0;
+            long capturedAt = 0;
+            while (!input.cancelled) {
+                Run owner = active;
+                if (owner != null && owner.cancelled) owner = null;
+                if (frameOwner != owner) {
+                    frameOwner = owner; filled = 0;
+                    // A suspended capture thread can leave old PCM in AudioRecord's native buffer.
+                    // Drain that bounded backlog at the mode boundary, keeping the recorder running.
+                    int drained = 0;
+                    while (drained < drainLimit && !input.cancelled) {
+                        int count = recorder.read(samples, 0, Math.min(samples.length, drainLimit - drained), AudioRecord.READ_NON_BLOCKING);
+                        if (count < 0) throw new IOException("Запись микрофона прервалась (" + count + ")");
+                        if (count == 0) break;
+                        drained += count;
+                    }
+                    if (input.cancelled) return;
+                    if (owner != active && !(owner == null && active != null && active.cancelled)) continue;
                 }
-                if (run.cancelled) return;
-                byte[] pcm = new byte[filled * 2];
-                for (int i = 0; i < filled; i++) {
-                    pcm[i * 2] = (byte)(samples[i] & 0xff);
-                    pcm[i * 2 + 1] = (byte)((samples[i] >>> 8) & 0xff);
+                long readStarted = SystemClock.elapsedRealtime();
+                int count = recorder.read(samples, 0, samples.length, AudioRecord.READ_BLOCKING);
+                if (input.cancelled) return;
+                if (count <= 0) throw new IOException("Запись микрофона прервалась (" + count + ")");
+                // Audio crossing a session change belongs to neither request. Paused audio is discarded.
+                if (owner == null || owner.cancelled || owner != active) {
+                    filled = 0; continue;
                 }
-                run.transport.enqueue(pcm, capturedAt);
+                if (filled == 0) capturedAt = readStarted;
+                for (int i = 0; i < count; i++) {
+                    pcm[filled++] = (byte)(samples[i] & 0xff);
+                    pcm[filled++] = (byte)((samples[i] >>> 8) & 0xff);
+                    if (filled == pcm.length) {
+                        try { owner.transport.enqueue(pcm, capturedAt); }
+                        catch (Exception error) { if (!owner.cancelled) fail(owner, error); }
+                        pcm = new byte[FRAME_SAMPLES * 2]; filled = 0;
+                        capturedAt = readStarted;
+                    }
+                }
             }
         } catch (Exception error) {
-            if (!run.cancelled) fail(run, error);
+            input.failure = error;
+            if (!input.cancelled) failCapture(input, error);
+        } finally {
+            input.release();
         }
+    }
+
+    private synchronized void failCapture(Input input, Exception error) {
+        if (microphone != input || input.cancelled) return;
+        microphone = null;
+        input.release();
+        Run run = active;
+        if (run != null) fail(run, error);
     }
 
     private void state(Run run, String state, String heard, boolean wakeDetected) {

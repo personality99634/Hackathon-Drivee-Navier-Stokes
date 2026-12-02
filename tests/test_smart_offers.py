@@ -79,6 +79,18 @@ def test_other_district_and_unprofitable_candidates_are_not_notified(replay):
     assert poll(replay)["offer"] is None
 
 
+def test_generated_narration_is_never_an_order_reply(replay):
+    rt = begin(replay)
+    offer = poll(replay)["offer"]
+    # Use the actual runtime text, so a change in spoken notification wording
+    # cannot silently turn speaker echo into a bid/acceptance command.
+    response = respond(replay, offer, {"text": offer["speech_text"]})
+    assert response.status_code == 422
+    assert rt.engine.order(offer["order"]["order_id"])["status"] == "open"
+    assert poll(replay)["offer"]["id"] == offer["id"]
+    assert respond(replay, offer, {"text": "бери"}).json()["status"] == "queued"
+
+
 def test_twenty_wall_seconds_expiry_does_not_restart_on_poll(replay, monkeypatch):
     rt = begin(replay)
     clock = [1000.0]
