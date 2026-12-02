@@ -19,7 +19,7 @@ the test needs available AI-priced offers and does not fabricate them.
 Run against that isolated server:
   .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
 
-UI regression checks for APK 1.13:
+UI regression checks for APK 1.14:
   - Verify every available card is included in the displayed count and pickup
     distances are ordered nearest first, with unknown distances last. Check
     that the active trip has its own section before the available feed and
@@ -66,6 +66,19 @@ or set application state to simulate a successful wake phrase.
 Optional playback-control check: add -e audio true.
 The test checks voice controls and the absence of the old question EditText;
 it does not inject microphone audio or claim to test real wake phrase capture.
+Additional manual smart-offer checks (not covered by the smoke automation):
+  - Use the CSV scenario in docs/smart-notifications.md and the active trip's
+    skip action. Confirm map, summary, timer, voice panel, four bids, Accept
+    appear in this order; no separate Close/Skip buttons appear.
+  - Confirm +30/+50 use the passenger price and blue AI uses the server quote.
+    Check the displayed state during TTS, microphone connection, listening,
+    submission and network failure. Speak Accept, a price, and Skip separately.
+  - Open custom price, reject zero, cancel and confirm listening resumes.
+    On a separate offer leave custom price open until expiry; both windows
+    must close within the original 20-second deadline and stop recording.
+  - Check a missing map/retry, long description, narrow screen, keyboard,
+    backgrounding and simulation reset. Map loading must not reset the timer.
+
 Grant RECORD_AUDIO before this unattended UI test to avoid the permission dialog:
   .tools\android-sdk\platform-tools\adb.exe shell pm grant ru.drive.demo android.permission.RECORD_AUDIO
 Test actual speech separately: say "Эй, драйви, где выгодный район поблизости?",

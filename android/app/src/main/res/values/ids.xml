@@ -13,6 +13,14 @@
     <item type="id" name="order_actions_plus30" />
     <item type="id" name="order_actions_plus50" />
     <item type="id" name="smart_offer" />
+    <item type="id" name="smart_scroll" />
+    <item type="id" name="smart_summary" />
+    <item type="id" name="smart_description" />
+    <item type="id" name="smart_map" />
+    <item type="id" name="smart_footer" />
+    <item type="id" name="smart_voice_panel" />
+    <item type="id" name="smart_plus30" />
+    <item type="id" name="smart_plus50" />
     <item type="id" name="smart_timer" />
     <item type="id" name="smart_countdown" />
     <item type="id" name="smart_passenger_price" />

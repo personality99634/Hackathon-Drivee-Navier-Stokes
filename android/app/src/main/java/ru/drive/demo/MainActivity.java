@@ -103,9 +103,11 @@ public final class MainActivity extends Activity {
     private int tab = 0;
     private long lastNotification = 0;
     private String errorText = "", selectedOrder = "";
-    private Dialog smartDialog;
+    private Dialog smartDialog, smartPriceDialog;
     private JSONObject smartOffer, queuedOrder;
-    private TextView smartMessage, smartCountdown;
+    private SmartVoiceView smartVoicePanel;
+    private OrderMapView smartMap;
+    private TextView smartMapStatus;
     private SmartTimer smartTimer;
     private LinearLayout smartActions;
     private long smartDeadline;
@@ -121,11 +123,12 @@ public final class MainActivity extends Activity {
                 if (state.equals("transport_recovered")) { voiceFailures = 0; voiceRetryNotBefore = 0; return; }
                 boolean delayed = state.equals("transport_delayed");
                 if (smartDialog != null) {
-                    if (smartMessage != null && !smartSubmitting) smartMessage.setText(
-                            state.equals("connecting") ? "Подключаем микрофон…"
-                            : delayed ? "Соединение задерживается, передаём голос…"
-                            : state.equals("clarify") ? "Не понял ответ. Скажите «Бери», «Ставь 200» или «Пропустить»."
-                            : heard.isEmpty() ? "Слушаю ответ без «Эй, драйви»…" : "Вы говорите: «" + heard + "»");
+                    if (!smartSubmitting && smartPriceDialog == null) {
+                        if (state.equals("connecting")) setSmartVoiceState("Подключаем микрофон", "Можно выбрать действие кнопкой", false);
+                        else if (delayed) setSmartVoiceState("Передаём голос", "Соединение задерживается…", false);
+                        else if (state.equals("clarify")) setSmartVoiceState("Слушаю вас", "Скажите «Бери», «Ставь 200» или «Пропустить»", true);
+                        else setSmartVoiceState("Слушаю вас", heard.isEmpty() ? "Произнесите запрос" : "Вы говорите: «" + heard + "»", true);
+                    }
                     return;
                 }
                 boolean wasListening = listeningForQuestion;
@@ -171,7 +174,7 @@ public final class MainActivity extends Activity {
                         || error instanceof java.net.UnknownHostException || status == 502 || status == 504
                         ? "Соединение прервалось. Повторите запрос." : readable(error);
                 if (smartDialog != null) {
-                    if (smartMessage != null) smartMessage.setText("Микрофон: " + failure + " Можно нажать кнопку.");
+                    setSmartVoiceState("Микрофон недоступен", failure + " Нажмите здесь, чтобы повторить.", false);
                     return;
                 }
                 listeningForQuestion = false;
@@ -281,7 +284,7 @@ public final class MainActivity extends Activity {
                     || !notificationsEnabled())) closeSmartOffer();
             if (orders == null) orders = new JSONArray();
             if (drawer == null) render();
-            updateOrderDetails();
+            updateOrderDetails(); updateSmartMap();
             loadCityMap(false);
             ensureVoiceStarted(true);
         }, error -> {
@@ -344,7 +347,7 @@ public final class MainActivity extends Activity {
                     if (revision != stateRevision || smartDialog == null || smartSubmitting) return;
                     int status = error instanceof ApiClient.ApiException ? ((ApiClient.ApiException)error).status : 0;
                     if (status == 401 || status == 404 || status == 409) closeSmartOffer();
-                    else if (smartMessage != null) smartMessage.setText("Связь нестабильна. Таймер продолжает идти; можно повторить действие.");
+                    else setSmartVoiceState("Связь нестабильна", "Таймер идёт. Можно повторить действие.", false);
                 });
             }
             handler.postDelayed(this, 2000);
@@ -356,8 +359,10 @@ public final class MainActivity extends Activity {
             if (smartDialog == null) return;
             long remaining = Math.max(0, smartDeadline - SystemClock.elapsedRealtime());
             if (remaining == 0) { closeSmartOffer(); return; }
-            if (smartTimer != null) { smartTimer.fraction = Math.min(1f, remaining / 20000f); smartTimer.invalidate(); }
-            if (smartCountdown != null) smartCountdown.setText("На ответ " + ((remaining + 999) / 1000) + " с");
+            if (smartTimer != null) {
+                smartTimer.fraction = Math.min(1f, remaining / 20000f); smartTimer.invalidate();
+                smartTimer.setContentDescription("На ответ " + ((remaining + 999) / 1000) + " секунд");
+            }
             handler.postDelayed(this, 80);
         }
     };
@@ -375,64 +380,66 @@ public final class MainActivity extends Activity {
         Dialog dialog = new Dialog(this); dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         smartDialog = dialog;
         LinearLayout wrapper = column(); wrapper.setId(R.id.smart_offer);
-        wrapper.setBackground(background(BG, 22, 0)); wrapper.setPadding(dp(18), dp(8), dp(18), dp(12));
-        smartTimer = new SmartTimer(); smartTimer.setId(R.id.smart_timer);
-        wrapper.addView(smartTimer, new LinearLayout.LayoutParams(-1, dp(18)));
-        LinearLayout heading = row();
-        heading.addView(text("Следующий выгодный заказ", 20, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
-        wrapper.addView(heading);
-        smartCountdown = text("На ответ 20 с", 13, CYAN, true); smartCountdown.setId(R.id.smart_countdown);
-        smartCountdown.setPadding(0, dp(6), 0, dp(6)); wrapper.addView(smartCountdown);
-        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true);
+        wrapper.setBackground(background(BG, 20, 0)); wrapper.setClipToOutline(true);
+        ScrollView scroll = new ScrollView(this); scroll.setId(R.id.smart_scroll); scroll.setFillViewport(true);
         LinearLayout panel = column(); scroll.addView(panel);
         wrapper.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        paragraph(panel, "В районе вашей высадки · до завершения ≈ "
-                + Math.max(1, (int)Math.ceil(offer.optDouble("remaining_seconds") / 60)) + " мин", MUTED);
-        route(panel, "А", order.optString("from_label", "Район " + order.optString("from_zone")), CYAN);
-        route(panel, "Б", order.optString("to_label", "Район " + order.optString("to_zone")), LIME);
-        TextView fare = text(money(order.optDouble("offered_price")), 32, LIME, true);
-        fare.setId(R.id.smart_passenger_price); panel.addView(fare);
-        panel.addView(text("Цена пассажира · выгодный", 12, MUTED, false));
-        paragraph(panel, "До подачи ≈ " + Math.max(1, (int)Math.ceil(offer.optDouble("total_pickup_minutes")))
-                + " мин, включая текущую высадку\nПосле высадки ≈ " + number(offer.optDouble("pickup_minutes"), 1)
-                + " мин", TEXT);
-        panel.addView(text(offer.optString("pickup_estimate_description", "Оценка по CSV; точных координат подачи нет"), 11, MUTED, false));
-        smartActions = column(); panel.addView(smartActions);
-        LinearLayout quoteRow = row();
-        quoteRow.addView(text("AI ставка: " + optionalMoney(order, "ai_recommended_price"), 16, CYAN, true), new LinearLayout.LayoutParams(0, -2, 1));
-        double aiPrice = order.optDouble("ai_recommended_price", Double.NaN);
-        TextView proposeAi = button("Предложить", SURFACE, CYAN, v -> submitSmartReply(obj("action", "bid", "price", aiPrice)));
-        proposeAi.setId(R.id.smart_ai_propose); proposeAi.setEnabled(validOfferPrice(aiPrice));
-        if (!proposeAi.isEnabled()) proposeAi.setAlpha(.45f);
-        quoteRow.addView(proposeAi, new LinearLayout.LayoutParams(-2, -2)); smartActions.addView(quoteRow);
-        LinearLayout actions = row();
-        TextView accept = button("Принять за\n" + money(order.optDouble("offered_price")), CYAN, CARD,
-                v -> submitSmartReply(obj("action", "accept"))); accept.setId(R.id.smart_accept);
-        TextView custom = button("Своя цена", SURFACE, TEXT, null); custom.setId(R.id.smart_custom);
-        accept.setMinHeight(dp(64)); custom.setMinHeight(dp(64));
-        addEqual(actions, accept); addEqual(actions, custom); smartActions.addView(actions);
-        LinearLayout customRow = row(); customRow.setVisibility(View.GONE);
-        EditText amount = input("Ваша ставка, ₽", ""); amount.setId(R.id.smart_price_input);
-        amount.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
-        customRow.addView(amount, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView send = button("Предложить", CYAN, CARD, v -> {
-            double price;
-            try { price = Double.parseDouble(amount.getText().toString().trim().replace(',', '.')); }
-            catch (NumberFormatException error) { amount.setError("Введите сумму"); return; }
-            if (!validOfferPrice(price)) { amount.setError("От 0,01 до 100 000 ₽, до двух знаков после запятой"); return; }
-            submitSmartReply(obj("action", "bid", "price", price));
-        }); send.setId(R.id.smart_price_submit); customRow.addView(send, new LinearLayout.LayoutParams(-2, -2)); smartActions.addView(customRow);
-        custom.setOnClickListener(v -> {
-            stopSpeechPlayback(); voice.stop();
-            customRow.setVisibility(View.VISIBLE); amount.requestFocus();
-            ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(amount, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
-            if (smartMessage != null) smartMessage.setText("Введите цену. Таймер продолжает идти.");
+
+        FrameLayout mapFrame = new FrameLayout(this); mapFrame.setMinimumHeight(dp(240));
+        panel.addView(mapFrame, new LinearLayout.LayoutParams(-1, 0, 1));
+        smartMap = new OrderMapView(this); smartMap.setId(R.id.smart_map);
+        mapFrame.addView(smartMap, new FrameLayout.LayoutParams(-1, -1));
+        TextView title = text("Заказ", 27, TEXT, true); title.setGravity(Gravity.CENTER); title.setPadding(0, dp(8), 0, dp(8));
+        mapFrame.addView(title, new FrameLayout.LayoutParams(-1, dp(52), Gravity.TOP));
+        smartMapStatus = text("Загружаем карту…", 12, TEXT, false);
+        smartMapStatus.setPadding(dp(10), dp(6), dp(10), dp(6)); smartMapStatus.setGravity(Gravity.CENTER);
+        smartMapStatus.setBackground(background(ORDER_CARD, 8, 0));
+        FrameLayout.LayoutParams mapStatusParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        mapStatusParams.bottomMargin = dp(8); mapFrame.addView(smartMapStatus, mapStatusParams);
+        smartMapStatus.setOnClickListener(v -> loadCityMap(true));
+        appendOrderSummary(panel, order, false, true);
+
+        LinearLayout footer = column(); footer.setId(R.id.smart_footer); footer.setPadding(dp(14), dp(4), dp(14), dp(12));
+        wrapper.addView(footer, new LinearLayout.LayoutParams(-1, -2));
+        smartTimer = new SmartTimer(); smartTimer.setId(R.id.smart_timer);
+        smartTimer.fraction = Math.min(1f, (smartDeadline - SystemClock.elapsedRealtime()) / 20000f);
+        footer.addView(smartTimer, new LinearLayout.LayoutParams(-1, dp(20)));
+        smartActions = column(); footer.addView(smartActions, new LinearLayout.LayoutParams(-1, -2));
+        smartVoicePanel = new SmartVoiceView(this); smartVoicePanel.setId(R.id.smart_voice_panel);
+        smartVoicePanel.getStatusView().setId(R.id.smart_voice_status);
+        smartVoicePanel.setOnClickListener(v -> {
+            if (smartSubmitting || smartPriceDialog != null) return;
+            stopSpeechPlayback(); voice.stop(); startSmartListening();
         });
-        TextView skip = button("Пропустить", CARD, MUTED, v -> submitSmartReply(obj("action", "skip")));
-        skip.setId(R.id.smart_skip); smartActions.addView(skip);
-        smartMessage = text("Озвучиваем заказ…", 14, CYAN, true); smartMessage.setId(R.id.smart_voice_status);
-        smartMessage.setPadding(0, dp(10), 0, dp(6)); panel.addView(smartMessage);
-        paragraph(panel, "После озвучки: «Бери», «Ставь 200» или «Пропустить».\nЗаказ будет следующим после текущей поездки.", MUTED);
+        smartActions.addView(smartVoicePanel, new LinearLayout.LayoutParams(-1, -2));
+        setSmartVoiceState("Озвучиваем заказ", "После озвучки можно ответить голосом", false);
+
+        LinearLayout bids = row();
+        LinearLayout.LayoutParams bidsParams = new LinearLayout.LayoutParams(-1, -2); bidsParams.topMargin = dp(8);
+        smartActions.addView(bids, bidsParams);
+        double plus30Price = quickOfferPrice(order, 30), plus50Price = quickOfferPrice(order, 50);
+        TextView plus30 = detailBidButton(money(plus30Price), FREE_SWITCH, R.id.smart_plus30,
+                "Предложить " + money(plus30Price) + ": цена пассажира плюс 30 рублей",
+                v -> submitSmartReply(obj("action", "bid", "price", plus30Price)));
+        TextView plus50 = detailBidButton(money(plus50Price), FREE_SWITCH, R.id.smart_plus50,
+                "Предложить " + money(plus50Price) + ": цена пассажира плюс 50 рублей",
+                v -> submitSmartReply(obj("action", "bid", "price", plus50Price)));
+        enable(plus30, validOfferPrice(plus30Price)); enable(plus50, validOfferPrice(plus50Price));
+        addDetailBid(bids, plus30, 0); addDetailBid(bids, plus50, 1);
+        double aiPrice = order.optDouble("ai_recommended_price", Double.NaN);
+        TextView proposeAi = detailBidButton(money(aiPrice), ORDER_AI, R.id.smart_ai_propose,
+                validOfferPrice(aiPrice) ? "Предложить ставку AI " + money(aiPrice) : "Ставка AI недоступна",
+                v -> submitSmartReply(obj("action", "bid", "price", aiPrice)));
+        enable(proposeAi, validOfferPrice(aiPrice)); addDetailBid(bids, proposeAi, 2);
+        FrameLayout custom = new FrameLayout(this); custom.setBackground(background(FREE_SWITCH, 14, 0));
+        custom.setId(R.id.smart_custom); custom.setContentDescription("Предложить свою цену"); custom.setFocusable(true);
+        custom.addView(new Icon("edit", CARD), new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
+        custom.setOnClickListener(v -> showSmartPriceDialog()); addDetailBid(bids, custom, 3);
+        TextView accept = detailActionButton("Принять за " + money(order.optDouble("offered_price")), FREE_SWITCH, CARD,
+                v -> submitSmartReply(obj("action", "accept"))); accept.setId(R.id.smart_accept);
+        LinearLayout.LayoutParams acceptParams = new LinearLayout.LayoutParams(-1, dp(48)); acceptParams.topMargin = dp(8);
+        smartActions.addView(accept, acceptParams);
+
         dialog.setContentView(wrapper); dialog.setCanceledOnTouchOutside(false);
         dialog.setOnCancelListener(d -> submitSmartReply(obj("action", "skip")));
         dialog.setOnDismissListener(d -> { if (smartDialog == dialog) closeSmartOffer(); });
@@ -443,9 +450,66 @@ public final class MainActivity extends Activity {
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         }
         dialog.show();
-        if (window != null) window.setLayout(-1, (int)(getResources().getDisplayMetrics().heightPixels * .88));
+        if (window != null) window.setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - dp(12), dp(652)),
+                (int)(getResources().getDisplayMetrics().heightPixels * .88));
+        updateSmartMap(); loadCityMap(true);
         wrapper.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
         handler.post(smartTick); speakSmartOffer(offer);
+    }
+
+    private void setSmartVoiceState(String title, String subtitle, boolean listening) {
+        if (smartVoicePanel != null) smartVoicePanel.setState(title, subtitle, listening);
+    }
+
+    private void updateSmartMap() {
+        if (smartDialog == null || smartMap == null || smartOffer == null) return;
+        JSONObject order = smartOffer.optJSONObject("order");
+        if (order == null) return;
+        smartMap.setData(mapClient == api ? mapLayout : null, session.optString("zone"), order.optString("from_zone"), order.optString("to_zone"));
+        boolean ready = mapClient == api && mapLayout != null;
+        if (smartMapStatus != null) {
+            smartMapStatus.setVisibility(ready ? View.GONE : View.VISIBLE);
+            smartMapStatus.setText(mapError.isEmpty() ? "Загружаем карту…" : "Карта недоступна · повторить");
+            smartMapStatus.setContentDescription(mapError.isEmpty() ? "Загружаем карту" : mapError + ". Повторить загрузку карты");
+        }
+    }
+
+    private void showSmartPriceDialog() {
+        if (smartOffer == null || smartSubmitting || smartPriceDialog != null || !isCurrentSmartOffer(smartOffer.optString("id"))) return;
+        final String offerId = smartOffer.optString("id");
+        stopSpeechPlayback(); voice.stop();
+        setSmartVoiceState("Ваша цена", "Введите сумму. Таймер продолжает идти.", false);
+        LinearLayout content = column(); content.setPadding(dp(20), dp(8), dp(20), 0);
+        EditText amount = input("Ваша ставка, ₽", ""); amount.setId(R.id.smart_price_input);
+        amount.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        content.addView(amount, new LinearLayout.LayoutParams(-1, -2));
+        AlertDialog priceDialog = new AlertDialog.Builder(this).setTitle("Предложить свою цену").setView(content)
+                .setPositiveButton("Предложить", null).setNegativeButton("Отмена", null).create();
+        smartPriceDialog = priceDialog;
+        priceDialog.setOnDismissListener(d -> {
+            if (smartPriceDialog != priceDialog) return;
+            smartPriceDialog = null;
+            if (isCurrentSmartOffer(offerId) && !smartSubmitting) startSmartListening();
+        });
+        priceDialog.setOnShowListener(d -> {
+            TextView send = priceDialog.getButton(AlertDialog.BUTTON_POSITIVE); send.setId(R.id.smart_price_submit);
+            send.setOnClickListener(v -> {
+                if (!isCurrentSmartOffer(offerId)) { closeSmartPriceDialog(); return; }
+                double price;
+                try { price = Double.parseDouble(amount.getText().toString().trim().replace(',', '.')); }
+                catch (NumberFormatException error) { amount.setError("Введите сумму"); return; }
+                if (!validOfferPrice(price)) { amount.setError("От 0,01 до 100 000 ₽, до двух знаков после запятой"); return; }
+                submitSmartReply(obj("action", "bid", "price", price));
+            });
+            amount.requestFocus();
+            if (priceDialog.getWindow() != null) priceDialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        });
+        priceDialog.show();
+    }
+
+    private void closeSmartPriceDialog() {
+        Dialog previous = smartPriceDialog; smartPriceDialog = null;
+        if (previous != null) previous.dismiss();
     }
 
     private void speakSmartOffer(JSONObject offer) {
@@ -485,49 +549,56 @@ public final class MainActivity extends Activity {
     }
 
     private void startSmartListening() {
-        if (smartDialog == null || smartOffer == null || smartSubmitting || audioPending || player != null || !visible) return;
+        if (smartDialog == null || smartOffer == null || smartSubmitting || smartPriceDialog != null || audioPending || player != null || !visible) return;
         if (!voiceEnabled || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            smartMessage.setText("Микрофон выключен. Выберите действие кнопкой."); return;
+            setSmartVoiceState("Микрофон выключен", "Выберите действие кнопкой", false); return;
         }
         if (SystemClock.elapsedRealtime() >= smartDeadline) { closeSmartOffer(); return; }
+        if (voice.isRunning()) return;
         voiceBusy = false;
-        smartMessage.setText("Слушаю ответ без «Эй, драйви»…");
+        setSmartVoiceState("Подключаем микрофон", "Можно отвечать без «Эй, драйви»", false);
         voice.startReply(api, smartOffer.optString("id"));
     }
 
     private void submitSmartReply(JSONObject reply) {
         if (smartOffer == null || smartSubmitting || !isCurrentSmartOffer(smartOffer.optString("id"))) return;
         smartSubmitting = true; stateRevision++;
-        stopSpeechPlayback(); voice.stop();
-        String id = smartOffer.optString("id"); ApiClient client = api;
-        setSmartControlsEnabled(smartActions, false); smartMessage.setText("Отправляем ответ…");
+        closeSmartPriceDialog(); stopSpeechPlayback(); voice.stop();
+        String id = smartOffer.optString("id"), runId = smartOffer.optString("run_id"); ApiClient client = api;
+        setSmartControlsEnabled(smartActions, false); setSmartVoiceState("Отправляем ответ", "Закрепляем следующий заказ…", false);
         work(() -> client.post("/demo/smart-offer/" + id + "/respond", reply), result -> {
-            if ("clarify".equals(result.optString("status")) && isCurrentSmartOffer(id)) {
-                smartSubmitting = false; setSmartControlsEnabled(smartActions, true);
-                startSmartListening();
-                if (smartMessage != null) smartMessage.setText(result.optString("message", "Скажите «Бери», «Ставь 200» или «Пропустить».")); return;
+            if (client != api || !runId.equals(session.optString("run_id"))) return;
+            if ("clarify".equals(result.optString("status"))) {
+                if (isCurrentSmartOffer(id)) {
+                    smartSubmitting = false; setSmartControlsEnabled(smartActions, true);
+                    startSmartListening();
+                    setSmartVoiceState("Уточните ответ", result.optString("message", "Скажите «Бери», «Ставь 200» или «Пропустить»."), false);
+                }
+                return;
             }
             if (smartOffer != null && smartOffer.optString("id").equals(id)) closeSmartOffer();
             if (result.optJSONObject("queued_order") != null) queuedOrder = result.optJSONObject("queued_order");
             toast("queued".equals(result.optString("status")) ? "Следующий заказ закреплён за вами" : "Заказ пропущен");
             refresh();
         }, error -> {
-            if (!isCurrentSmartOffer(id)) return;
+            if (client != api || !runId.equals(session.optString("run_id")) || !isCurrentSmartOffer(id)) return;
             int status = error instanceof ApiClient.ApiException ? ((ApiClient.ApiException)error).status : 0;
             if (status == 409 || status == 404 || status == 401) {
                 closeSmartOffer(); toast(readable(error)); refresh(); return;
             }
             smartSubmitting = false; setSmartControlsEnabled(smartActions, true);
-            startSmartListening(); if (smartMessage != null) smartMessage.setText(readable(error));
+            startSmartListening(); setSmartVoiceState("Не удалось отправить", readable(error), false);
         });
     }
 
     private void setSmartControlsEnabled(View view, boolean enabled) {
         if (view == null) return;
         view.setEnabled(enabled);
-        if (enabled && view.getId() == R.id.smart_ai_propose && smartOffer != null) {
+        if (enabled && smartOffer != null && (view.getId() == R.id.smart_ai_propose || view.getId() == R.id.smart_plus30 || view.getId() == R.id.smart_plus50)) {
             JSONObject order = smartOffer.optJSONObject("order");
-            view.setEnabled(order != null && validOfferPrice(order.optDouble("ai_recommended_price", Double.NaN)));
+            double price = order == null ? Double.NaN : view.getId() == R.id.smart_ai_propose
+                    ? order.optDouble("ai_recommended_price", Double.NaN) : quickOfferPrice(order, view.getId() == R.id.smart_plus30 ? 30 : 50);
+            enable(view, validOfferPrice(price));
         }
         if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup)view).getChildCount(); i++)
             setSmartControlsEnabled(((ViewGroup)view).getChildAt(i), enabled);
@@ -536,7 +607,8 @@ public final class MainActivity extends Activity {
     private void closeSmartOffer() {
         handler.removeCallbacks(smartTick);
         Dialog previous = smartDialog; smartDialog = null; smartOffer = null; smartSubmitting = false;
-        smartMessage = null; smartTimer = null; smartCountdown = null; smartActions = null;
+        closeSmartPriceDialog();
+        smartVoicePanel = null; smartTimer = null; smartActions = null; smartMap = null; smartMapStatus = null;
         if (previous != null) { voice.stop(); stopSpeechPlayback(); previous.dismiss(); resumeVoice(); }
     }
 
@@ -545,11 +617,11 @@ public final class MainActivity extends Activity {
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         SmartTimer() { super(MainActivity.this); setContentDescription("Оставшееся время ответа на заказ"); }
         @Override protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas); float y = getHeight() / 2f, r = dp(4), inset = dp(6), width = getWidth() - inset * 2;
-            paint.setColor(SURFACE); canvas.drawRoundRect(inset, y - r, inset + width, y + r, r, r, paint);
-            paint.setColor(fraction < .25f ? ROSE : CYAN);
+            super.onDraw(canvas); float y = getHeight() / 2f, r = dp(3), inset = dp(4), width = getWidth() - inset * 2;
+            paint.setColor(ORDER_CARD); canvas.drawRoundRect(inset, y - r, inset + width, y + r, r, r, paint);
+            paint.setColor(ORDER_AI);
             canvas.drawRoundRect(inset, y - r, inset + width * fraction, y + r, r, r, paint);
-            canvas.drawCircle(inset + width * fraction, y, dp(6), paint);
+            canvas.drawCircle(inset + width * fraction, y, dp(4), paint);
         }
     }
 
@@ -740,12 +812,16 @@ public final class MainActivity extends Activity {
 
     /** Displayed age comes from the shared simulation clock, never from the phone clock. */
     private String orderAge(JSONObject order) {
+        return orderAge(order, ordersSimulatedAt);
+    }
+
+    private String orderAge(JSONObject order, String simulatedAt) {
         String created = order.optString("created_ts");
         if ((created.isEmpty() || created.equals("null")) && "csv_timeline".equals(order.optString("source_kind")))
             created = order.optString("source_created_ts");
         try {
             LocalDateTime start = LocalDateTime.parse(created.replace(' ', 'T'), DateTimeFormatter.ISO_DATE_TIME);
-            LocalDateTime now = LocalDateTime.parse(ordersSimulatedAt.replace(' ', 'T'), DateTimeFormatter.ISO_DATE_TIME);
+            LocalDateTime now = LocalDateTime.parse(simulatedAt.replace(' ', 'T'), DateTimeFormatter.ISO_DATE_TIME);
             long seconds = Math.max(0, java.time.Duration.between(start, now).getSeconds());
             if (seconds < 60) return seconds + " сек.";
             if (seconds < 3600) return (seconds / 60) + " мин.";
@@ -798,7 +874,7 @@ public final class MainActivity extends Activity {
             resumeVoice();
         });
         dialog.show();
-        if (window != null) window.setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - dp(24), dp(640)),
+        if (window != null) window.setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - dp(12), dp(652)),
                 (int)(getResources().getDisplayMetrics().heightPixels * .93));
         updateOrderDetails(); loadCityMap(true);
     }
@@ -817,10 +893,10 @@ public final class MainActivity extends Activity {
         mapLoading = true; mapError = ""; ApiClient client = api;
         work(() -> client.get("/demo/map"), result -> {
             if (client != api || mapClient != client) return;
-            mapLoading = false; mapLayout = result; updateOrderDetails();
+            mapLoading = false; mapLayout = result; updateOrderDetails(); updateSmartMap();
         }, error -> {
             if (client != api || mapClient != client) return;
-            mapLoading = false; mapError = "Не удалось загрузить карту. " + readable(error); updateOrderDetails();
+            mapLoading = false; mapError = "Не удалось загрузить карту. " + readable(error); updateOrderDetails(); updateSmartMap();
         });
     }
 
@@ -851,47 +927,7 @@ public final class MainActivity extends Activity {
             statusParams.bottomMargin = dp(8); mapFrame.addView(status, statusParams);
             if (!mapError.isEmpty()) { status.setContentDescription(mapError + ". Повторить загрузку карты"); status.setOnClickListener(v -> loadCityMap(true)); }
         }
-        LinearLayout summary = column(); summary.setId(R.id.order_details_summary);
-        summary.setBackgroundColor(ORDER_CARD); summary.setPadding(dp(12), dp(14), dp(14), dp(16));
-        panel.addView(summary, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout identityAndRoute = row(); identityAndRoute.setGravity(Gravity.TOP); summary.addView(identityAndRoute);
-        LinearLayout person = column(); person.setGravity(Gravity.CENTER_HORIZONTAL);
-        identityAndRoute.addView(person, new LinearLayout.LayoutParams(dp(72), -2));
-        person.addView(new PassengerAvatar(), new LinearLayout.LayoutParams(dp(60), dp(60)));
-        boolean hasPassenger = order.has("passenger_id") && !order.isNull("passenger_id") && !order.optString("passenger_id").trim().isEmpty();
-        String identity = hasPassenger ? order.optString("passenger_id") : order.optString("source_order_id", order.optString("order_id"));
-        if (identity.isEmpty() || identity.equals("null")) identity = order.optString("order_id", "—");
-        TextView identifier = text("№ " + identity, 12, TEXT, false); identifier.setGravity(Gravity.CENTER); identifier.setPadding(0, dp(6), 0, dp(4));
-        identifier.setContentDescription((hasPassenger ? "Номер пассажира " : "Номер заказа из CSV ") + identity);
-        person.addView(identifier, new LinearLayout.LayoutParams(-1, -2));
-        TextView stars = text("★★★★★", 13, ORDER_STARS, false); stars.setGravity(Gravity.CENTER);
-        stars.setContentDescription("Демонстрационный рейтинг: 5 из 5"); person.addView(stars);
-        TextView age = text(orderAge(order), 12, MUTED, false); age.setPadding(0, dp(6), 0, 0); age.setGravity(Gravity.CENTER);
-        age.setContentDescription("Возраст заказа по времени симуляции: " + orderAge(order)); person.addView(age, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout routeInfo = column(); routeInfo.setPadding(dp(10), 0, 0, 0);
-        identityAndRoute.addView(routeInfo, new LinearLayout.LayoutParams(0, -2, 1));
-        detailRoute(routeInfo, "А", order.optString("from_label", "Район " + order.optString("from_zone")), ORDER_AI, true);
-        detailRoute(routeInfo, "Б", order.optString("to_label", "Район " + order.optString("to_zone")), FREE_SWITCH, false);
-        LinearLayout priceRow = row(); priceRow.setPadding(0, dp(8), 0, 0); routeInfo.addView(priceRow);
-        String price = money(order.optDouble("offered_price"));
-        TextView amount = text(price, 28, ORDER_FARE, true); amount.setMaxLines(1);
-        amount.setAutoSizeTextTypeUniformWithConfiguration(14, 28, 1, TypedValue.COMPLEX_UNIT_SP);
-        SpannableString fare = new SpannableString(price);
-        int ruble = price.indexOf('₽'); if (ruble >= 0) fare.setSpan(new ForegroundColorSpan(Color.WHITE), ruble, ruble + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        amount.setText(fare); amount.setContentDescription((accepted ? "Принятая цена " : "Цена пассажира ") + price);
-        priceRow.addView(amount, new LinearLayout.LayoutParams(0, -2, 1));
-        if (accepted || order.optBoolean("profitable")) {
-            TextView badge = text(accepted ? "В поездке" : "Выгодный", 11, CARD, true);
-            badge.setPadding(dp(8), dp(5), dp(8), dp(5)); badge.setBackground(background(accepted ? BUSY_SWITCH : FREE_SWITCH, 6, 0));
-            LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(-2, -2); badgeParams.leftMargin = dp(6); priceRow.addView(badge, badgeParams);
-        }
-        String comment = order.isNull("description") ? "" : order.optString("description");
-        if (comment.trim().isEmpty()) comment = order.isNull("comment") ? "" : order.optString("comment");
-        if (!comment.trim().isEmpty()) {
-            TextView note = text(comment, 16, TEXT, false); note.setId(R.id.order_details_description);
-            note.setPadding(0, dp(12), 0, 0); note.setLineSpacing(dp(2), 1);
-            summary.addView(note, new LinearLayout.LayoutParams(-1, -2));
-        }
+        appendOrderSummary(panel, order, accepted, false);
         if (accepted) {
             TextView finish = detailActionButton("Завершить", FREE_SWITCH, CARD, v -> complete(findOrder(detailOrderId)));
             finish.setId(R.id.order_details_complete); enable(finish, connected && !tripSkipping); addDetailAction(finish);
@@ -938,6 +974,51 @@ public final class MainActivity extends Activity {
     }
 
     private void enable(View view, boolean enabled) { view.setEnabled(enabled); view.setAlpha(enabled ? 1f : .45f); }
+
+    private void appendOrderSummary(LinearLayout panel, JSONObject order, boolean accepted, boolean smart) {
+        LinearLayout summary = column(); summary.setId(smart ? R.id.smart_summary : R.id.order_details_summary);
+        summary.setBackgroundColor(ORDER_CARD); summary.setPadding(dp(12), dp(14), dp(14), dp(16));
+        panel.addView(summary, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout identityAndRoute = row(); identityAndRoute.setGravity(Gravity.TOP); summary.addView(identityAndRoute);
+        LinearLayout person = column(); person.setGravity(Gravity.CENTER_HORIZONTAL);
+        identityAndRoute.addView(person, new LinearLayout.LayoutParams(dp(72), -2));
+        person.addView(new PassengerAvatar(), new LinearLayout.LayoutParams(dp(60), dp(60)));
+        boolean hasPassenger = order.has("passenger_id") && !order.isNull("passenger_id") && !order.optString("passenger_id").trim().isEmpty();
+        String identity = hasPassenger ? order.optString("passenger_id") : order.optString("source_order_id", order.optString("order_id"));
+        if (identity.isEmpty() || identity.equals("null")) identity = order.optString("order_id", "—");
+        TextView identifier = text("№ " + identity, 12, TEXT, false); identifier.setGravity(Gravity.CENTER); identifier.setPadding(0, dp(6), 0, dp(4));
+        identifier.setContentDescription((hasPassenger ? "Номер пассажира " : "Номер заказа из CSV ") + identity);
+        person.addView(identifier, new LinearLayout.LayoutParams(-1, -2));
+        TextView stars = text("★★★★★", 13, ORDER_STARS, false); stars.setGravity(Gravity.CENTER);
+        stars.setContentDescription("Демонстрационный рейтинг: 5 из 5"); person.addView(stars);
+        TextView age = text(orderAge(order, smart ? session.optString("simulated_at") : ordersSimulatedAt), 12, MUTED, false); age.setPadding(0, dp(6), 0, 0); age.setGravity(Gravity.CENTER);
+        age.setContentDescription("Возраст заказа по времени симуляции: " + orderAge(order, smart ? session.optString("simulated_at") : ordersSimulatedAt)); person.addView(age, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout routeInfo = column(); routeInfo.setPadding(dp(10), 0, 0, 0);
+        identityAndRoute.addView(routeInfo, new LinearLayout.LayoutParams(0, -2, 1));
+        detailRoute(routeInfo, "А", order.optString("from_label", "Район " + order.optString("from_zone")), ORDER_AI, true);
+        detailRoute(routeInfo, "Б", order.optString("to_label", "Район " + order.optString("to_zone")), FREE_SWITCH, false);
+        LinearLayout priceRow = row(); priceRow.setPadding(0, dp(8), 0, 0); routeInfo.addView(priceRow);
+        String price = money(order.optDouble("offered_price"));
+        TextView amount = text(price, 28, ORDER_FARE, true); amount.setMaxLines(1);
+        amount.setAutoSizeTextTypeUniformWithConfiguration(14, 28, 1, TypedValue.COMPLEX_UNIT_SP);
+        SpannableString fare = new SpannableString(price);
+        int ruble = price.indexOf('₽'); if (ruble >= 0) fare.setSpan(new ForegroundColorSpan(Color.WHITE), ruble, ruble + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        if (smart) amount.setId(R.id.smart_passenger_price);
+        amount.setText(fare); amount.setContentDescription((accepted ? "Принятая цена " : "Цена пассажира ") + price);
+        priceRow.addView(amount, new LinearLayout.LayoutParams(0, -2, 1));
+        if (!smart && (accepted || order.optBoolean("profitable"))) {
+            TextView badge = text(accepted ? "В поездке" : "Выгодный", 11, CARD, true);
+            badge.setPadding(dp(8), dp(5), dp(8), dp(5)); badge.setBackground(background(accepted ? BUSY_SWITCH : FREE_SWITCH, 6, 0));
+            LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(-2, -2); badgeParams.leftMargin = dp(6); priceRow.addView(badge, badgeParams);
+        }
+        String comment = order.isNull("description") ? "" : order.optString("description");
+        if (comment.trim().isEmpty()) comment = order.isNull("comment") ? "" : order.optString("comment");
+        if (!comment.trim().isEmpty()) {
+            TextView note = text(comment, 16, TEXT, false); note.setId(smart ? R.id.smart_description : R.id.order_details_description);
+            note.setPadding(0, dp(12), 0, 0); note.setLineSpacing(dp(2), 1);
+            summary.addView(note, new LinearLayout.LayoutParams(-1, -2));
+        }
+    }
 
     private void detailRoute(LinearLayout parent, String letter, String address, int color, boolean bold) {
         LinearLayout row = row(); row.setPadding(0, dp(7), 0, dp(7));
@@ -1747,7 +1828,7 @@ public final class MainActivity extends Activity {
         return error.getMessage() == null ? "Ошибка соединения с сервером" : error.getMessage();
     }
     private void showError(String message) {
-        if (smartDialog != null && smartMessage != null) { smartMessage.setText(message); return; }
+        if (smartDialog != null) { setSmartVoiceState("Ответ на заказ", message, false); return; }
         new AlertDialog.Builder(this).setTitle("Не удалось выполнить действие").setMessage(message).setPositiveButton("Понятно", null).show();
     }
     private void toast(String message) { Toast.makeText(this, message, Toast.LENGTH_SHORT).show(); }
