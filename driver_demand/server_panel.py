@@ -22,12 +22,12 @@ from .trip_log_view import TripLogWindow, log_path
 
 
 BG = "#111824"
-SURFACE = "#1b2636"
-RAISED = "#253247"
+SURFACE = "#46505E"
+RAISED = "#46505E"
 TEXT = "#eef3fa"
 MUTED = "#9dadc3"
-ACCENT = "#79dfa8"
-BLUE = "#76b9ff"
+ACCENT = "#9CEB27"
+BLUE = "#40BEF6"
 RED = "#ff8b9a"
 STATUS = {
     "available": "Свободен",
@@ -234,13 +234,13 @@ class ServerPanel:
         )
         style.map(
             "TButton",
-            background=[("active", "#344763"), ("disabled", "#1b2533")],
+            background=[("disabled", BG), ("active", "#536171")],
             foreground=[("disabled", "#66758b")],
         )
         style.configure("Accent.TButton", background=ACCENT, foreground=BG)
         style.map(
             "Accent.TButton",
-            background=[("active", "#a3f1c4"), ("disabled", "#263b36")],
+            background=[("disabled", BG), ("active", ACCENT)],
         )
         style.configure(
             "TEntry",
@@ -288,8 +288,8 @@ class ServerPanel:
         )
         style.map(
             "Treeview",
-            background=[("selected", "#314e71")],
-            foreground=[("selected", TEXT)],
+            background=[("selected", BLUE)],
+            foreground=[("selected", BG)],
         )
         style.configure(
             "Vertical.TScrollbar",
@@ -410,6 +410,7 @@ class ServerPanel:
         self.city_map = CityMapView(
             pages["Карта"], self.controller.root / "runs/city-map"
         )
+        pages["Карта"].configure(style="CityMap.TFrame")
         self.city_map.pack(fill="both", expand=True)
         self._orders(pages["Заказы"])
         self._drivers(pages["Водители"])

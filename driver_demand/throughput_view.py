@@ -10,12 +10,12 @@ from .data import timestamp
 
 
 BG = "#111824"
-SURFACE = "#1b2636"
-GRID = "#35445a"
+SURFACE = "#46505E"
+GRID = "#687A89"
 TEXT = "#eef3fa"
 MUTED = "#9dadc3"
-STARTED = "#76b9ff"
-COMPLETED = "#79dfa8"
+STARTED = "#40BEF6"
+COMPLETED = "#9CEB27"
 
 
 def count(value):
@@ -250,7 +250,7 @@ class ThroughputView(ttk.Frame):
             x = left + index * cell
             if index == self.selected_index:
                 canvas.create_rectangle(
-                    x, top, x + cell, bottom, fill="#263d54", outline=""
+                    x, top, x + cell, bottom, fill=BG, outline=STARTED
                 )
             gutter = max(0.5, min(3, cell * 0.1))
             bar = (cell - gutter * 3) / 2

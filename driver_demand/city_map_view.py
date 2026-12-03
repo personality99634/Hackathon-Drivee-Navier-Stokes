@@ -213,6 +213,51 @@ class CityMapView(ttk.Frame):
         self._set_info(
             "Центры районов восстановлены из расстояний. Это условная схема города, без улиц и географической привязки."
         )
+        self._apply_palette()
+
+    def _apply_palette(self):
+        """Keep the map and its controls independent of the operator panel palette."""
+        style = ttk.Style(self)
+        raised = "#253247"
+        for name, options in {
+            "TFrame": {"background": BG},
+            "TLabel": {"background": BG, "foreground": TEXT},
+            "TCheckbutton": {"background": BG, "foreground": TEXT},
+            "TButton": {"background": raised, "foreground": TEXT},
+            "TCombobox": {"fieldbackground": SURFACE, "background": raised},
+            "TNotebook": {"background": BG},
+            "TNotebook.Tab": {"background": BG, "foreground": MUTED},
+            "Treeview": {"background": SURFACE, "fieldbackground": SURFACE},
+            "Treeview.Heading": {"background": raised},
+            "Vertical.TScrollbar": {"background": raised, "troughcolor": BG},
+        }.items():
+            style.configure("CityMap." + name, **options)
+        style.map(
+            "CityMap.TButton",
+            background=[("active", "#344763"), ("disabled", "#1b2533")],
+        )
+        style.map("CityMap.TCombobox", fieldbackground=[("readonly", SURFACE)])
+        style.map(
+            "CityMap.TNotebook.Tab",
+            background=[("selected", SURFACE)],
+            foreground=[("selected", TEXT)],
+        )
+        style.map(
+            "CityMap.Treeview",
+            background=[("selected", "#314e71")],
+            foreground=[("selected", TEXT)],
+        )
+
+        def apply(widget):
+            if isinstance(widget, ttk.Widget):
+                name = widget.winfo_class()
+                if isinstance(widget, ttk.Scrollbar):
+                    name = "Vertical.TScrollbar"
+                widget.configure(style="CityMap." + name)
+            for child in widget.winfo_children():
+                apply(child)
+
+        apply(self)
 
     def _build_legend(self, parent):
         """A scrollable explanation outside the map, with matching symbols."""
