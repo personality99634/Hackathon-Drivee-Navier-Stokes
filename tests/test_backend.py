@@ -564,7 +564,8 @@ def test_background_worker_recovers_pending_work_on_restart(backend):
     with store.connect() as db:
         db.execute("UPDATE jobs SET state='processing'")
     app = create_backend(
-        store.path, store.path.parent / "models", ADMIN, worker_interval=0.03
+        store.path, store.path.parent / "models", ADMIN, worker_interval=0.03,
+        voice_warmup=False,
     )
     app.state.assistant.now = lambda: AT
     with TestClient(app) as running:

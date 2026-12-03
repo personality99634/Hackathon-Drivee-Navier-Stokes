@@ -28,7 +28,8 @@ public final class PcmTransportTest {
     public static void main(String[] args) throws Exception {
         test("fast link sends captured PCM immediately", PcmTransportTest::fastLink);
         test("FIFO coalescing and one in-flight batch", PcmTransportTest::coalescing);
-        test("500 ms capture with 0.8-1.2 s RTT and 3 s jitter", PcmTransportTest::slowLink);
+        test("200 ms capture with 0.8-1.2 s RTT and 3 s jitter", PcmTransportTest::slowLink);
+        test("serial uploads survive one-second final recognition with capture backlog", PcmTransportTest::finalProcessing);
         test("backlog counts both queue and in-flight bytes", PcmTransportTest::bufferBound);
         test("oldest PCM expires after ten seconds", PcmTransportTest::oldestAge);
         test("late response cannot acknowledge stale PCM", PcmTransportTest::stalledResponse);
@@ -83,12 +84,12 @@ public final class PcmTransportTest {
         PcmTransport transport = new PcmTransport(clock);
         require(transport.poll() == null, "Empty queue produced PCM");
         for (int index = 0; index < 8; index++) {
-            clock.value = 100 + index * 500;
+            clock.value = 100 + index * 200;
             transport.enqueue(frame(index), clock.now());
             long before = System.nanoTime();
             PcmTransport.Batch batch = transport.awaitBatch(5000);
             require(System.nanoTime() - before < TimeUnit.SECONDS.toNanos(1), "Ready PCM waited for an extra batching window");
-            require(batch.sequence == index && batch.pcm.length == 16000, "Fast link changed packet size or sequence");
+            require(batch.sequence == index && batch.pcm.length == 6400, "Fast link changed the 200 ms packet size or sequence");
             require(batch.capturedAt == clock.now(), "Capture timestamp changed");
             final int expected = index;
             transport.upload(batch, Long.MAX_VALUE, (sequence, pcm, timeout) -> {
@@ -102,16 +103,16 @@ public final class PcmTransportTest {
     private static void coalescing() throws Exception {
         FakeClock clock = new FakeClock(0);
         PcmTransport transport = new PcmTransport(clock);
-        for (int index = 0; index < 6; index++) transport.enqueue(frame(index), 0);
+        for (int index = 0; index < 12; index++) transport.enqueue(frame(index), 0);
         PcmTransport.Batch first = transport.poll();
         require(first.sequence == 0 && first.pcm.length == 64000, "Backlog was not coalesced to the maximum chunk");
-        require(transport.pendingBytes() == 96000, "Dequeue incorrectly released unacknowledged bytes");
+        require(transport.pendingBytes() == 76800, "Dequeue incorrectly released unacknowledged bytes");
         expect(IllegalStateException.class, transport::poll);
-        for (int index = 0; index < 4; index++) require((first.pcm[index * 16000] & 255) == index, "Merged PCM order changed");
+        for (int index = 0; index < 10; index++) require((first.pcm[index * 6400] & 255) == index, "Ten-frame merged PCM order changed");
         acknowledge(transport, first);
         PcmTransport.Batch second = transport.poll();
-        require(second.sequence == 1 && second.pcm.length == 32000, "Remainder was dropped or sequence skipped");
-        require(second.pcm[0] == 4 && second.pcm[16000] == 5, "Remainder order changed");
+        require(second.sequence == 1 && second.pcm.length == 12800, "Remainder was dropped or sequence skipped");
+        require(second.pcm[0] == 10 && second.pcm[6400] == 11, "Remainder order changed");
         acknowledge(transport, second);
         require(transport.pendingBytes() == 0 && transport.poll() == null, "Coalescing left duplicate audio");
     }
@@ -125,8 +126,8 @@ public final class PcmTransportTest {
             this.clock = clock; this.transport = transport; this.total = total;
         }
         void until(long end) throws IOException {
-            while (produced < total && produced * 500L <= end) {
-                clock.value = produced * 500L;
+            while (produced < total && produced * 200L <= end) {
+                clock.value = produced * 200L;
                 transport.enqueue(frame(produced), clock.now());
                 produced++;
                 peakBytes = Math.max(peakBytes, transport.pendingBytes());
@@ -136,50 +137,75 @@ public final class PcmTransportTest {
     }
 
     private static void slowLink() throws Exception {
+        simulateLink(false);
+    }
+
+    private static void finalProcessing() throws Exception {
+        simulateLink(true);
+    }
+
+    private static void simulateLink(boolean finalRecognition) throws Exception {
         FakeClock clock = new FakeClock(0);
         PcmTransport transport = new PcmTransport(clock);
-        Producer producer = new Producer(clock, transport, 60);
+        Producer producer = new Producer(clock, transport, 150);
         producer.until(0);
         List<Integer> received = new ArrayList<>();
-        int[] calls = {0}, maxChunk = {0}, delayHints = {0};
+        int[] calls = {0}, maxChunk = {0}, delayHints = {0}, finalResponses = {0};
         long[] rtt = {800, 1200, 1000};
         while (producer.produced < producer.total || transport.pendingBytes() > 0) {
-            if (transport.pendingBytes() == 0) producer.until(producer.produced * 500L);
+            if (transport.pendingBytes() == 0) producer.until(producer.produced * 200L);
             PcmTransport.Batch batch = transport.poll();
-            transport.upload(batch, Long.MAX_VALUE, (sequence, pcm, timeout) -> {
+            String result = transport.upload(batch, Long.MAX_VALUE, (sequence, pcm, timeout) -> {
                 require(sequence == calls[0], "Network sequence skipped or duplicated");
-                require(pcm.length <= 64000 && pcm.length % 16000 == 0, "PCM chunk exceeded protocol limit");
+                require(pcm.length <= 64000 && pcm.length % 6400 == 0, "PCM chunk exceeded protocol limit");
                 maxChunk[0] = Math.max(maxChunk[0], pcm.length);
-                for (int offset = 0; offset < pcm.length; offset += 16000) {
+                for (int offset = 0; offset < pcm.length; offset += 6400) {
                     int id = pcm[offset] & 255;
-                    for (int byteIndex = offset; byteIndex < offset + 16000; byteIndex++)
+                    for (int byteIndex = offset; byteIndex < offset + 6400; byteIndex++)
                         require((pcm[byteIndex] & 255) == id, "Frame contents were corrupted");
                     received.add(id);
                 }
                 long duration = rtt[calls[0] % rtt.length] + (calls[0] == 7 ? 3000 : 0);
+                // Final recognition follows the jitter burst while capture remains active.
+                boolean finalizing = finalRecognition && calls[0] == 8;
+                if (finalizing) {
+                    require(transport.pendingBytes() > pcm.length, "Final recognition did not exercise a queued backlog");
+                    duration += 1000;
+                }
+                require(timeout >= duration, "Request timeout prematurely interrupts RTT or final recognition");
+                require(timeout <= 8000, "Network timeout exceeded its existing upper bound");
+                int pendingBefore = transport.pendingBytes(), producedBefore = producer.produced;
                 calls[0]++;
                 producer.until(clock.now() + duration);
-                return null;
+                require(transport.pendingBytes() == pendingBefore + (producer.produced - producedBefore) * 6400,
+                        "Capture or in-flight bytes vanished before the response");
+                expect(IllegalStateException.class, transport::poll);
+                return finalizing ? "recognized" : null;
             }, NO_RETRY, (delayed, retrying) -> {
                 require(!retrying, "Successful connection retried");
                 if (delayed) delayHints[0]++;
             });
+            if (result != null) {
+                require("recognized".equals(result), "Final response was changed");
+                finalResponses[0]++;
+            }
         }
-        require(received.size() == 60, "Slow connection lost or duplicated captured frames");
+        require(received.size() == 150, "Slow connection lost or duplicated captured frames");
         for (int index = 0; index < received.size(); index++) require(received.get(index) == index, "Slow connection reordered frames");
         require(maxChunk[0] == 64000, "Three-second jitter was not drained using larger requests");
         require(producer.peakBytes <= 320000, "Backlog grew beyond ten-second capacity");
         require(delayHints[0] > 0, "Buffered delay was not reported");
         require(transport.pendingBytes() == 0, "Completed simulation left pending bytes");
+        require(finalResponses[0] == (finalRecognition ? 1 : 0), "Final response was lost or duplicated");
     }
 
     private static void bufferBound() throws Exception {
         FakeClock clock = new FakeClock(0);
         PcmTransport transport = new PcmTransport(clock);
-        for (int index = 0; index < 20; index++) transport.enqueue(frame(index), 0);
+        for (int index = 0; index < 50; index++) transport.enqueue(frame(index), 0);
         PcmTransport.Batch batch = transport.poll();
         require(transport.pendingBytes() == 320000, "In-flight bytes vanished from capacity");
-        expect(PcmTransport.StalledException.class, () -> transport.enqueue(frame(20), 0));
+        expect(PcmTransport.StalledException.class, () -> transport.enqueue(frame(50), 0));
         require(transport.pendingBytes() == 320000, "Rejected audio changed capacity");
         acknowledge(transport, batch);
         require(transport.pendingBytes() == 256000, "ACK released wrong byte count");
@@ -194,7 +220,7 @@ public final class PcmTransportTest {
         clock.value = 10000;
         expect(PcmTransport.StalledException.class, transport::poll);
         expect(PcmTransport.StalledException.class, () -> transport.enqueue(frame(1), clock.now()));
-        require(transport.pendingBytes() == 16000, "Expired enqueue silently discarded old audio");
+        require(transport.pendingBytes() == 6400, "Expired enqueue silently discarded old audio");
     }
 
     private static void stalledResponse() throws Exception {
@@ -206,7 +232,7 @@ public final class PcmTransportTest {
         expect(PcmTransport.StalledException.class, () -> transport.upload(batch, Long.MAX_VALUE, (sequence, pcm, timeout) -> {
             calls[0]++; clock.value = 10001; return "late";
         }, RETRY_IO, QUIET));
-        require(calls[0] == 1 && transport.pendingBytes() == 16000, "Stale response was acknowledged or retried");
+        require(calls[0] == 1 && transport.pendingBytes() == 6400, "Stale response was acknowledged or retried");
     }
 
     private static void retryIdentity() throws Exception {
@@ -334,7 +360,7 @@ public final class PcmTransportTest {
             calls[0]++; require(timeout > 0 && timeout <= 500, "Request timeout exceeds smart reply deadline");
             clock.value = 20001; return "accept";
         }, RETRY_IO, QUIET));
-        require(calls[0] == 1 && transport.pendingBytes() == 16000, "Expired smart action was acknowledged");
+        require(calls[0] == 1 && transport.pendingBytes() == 6400, "Expired smart action was acknowledged");
         expect(PcmTransport.ExpiredException.class, () -> transport.upload(batch, 20000, (sequence, pcm, timeout) -> {
             calls[0]++; return "accept";
         }, RETRY_IO, QUIET));

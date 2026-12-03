@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -48,6 +49,72 @@ class SpeechRequest(StrictModel):
     text: str = Field(min_length=1, max_length=4000)
 
 
+class _VoiceLifecycle:
+    """Optional model preload uses its own thread, independent of request workers."""
+
+    def __init__(self, sessions, enabled):
+        self.sessions = sessions
+        self.factory = sessions.recognizer_factory
+        self.enabled = enabled
+        self.stopped = threading.Event()
+        self.thread = None
+        self.state = "idle" if enabled else "disabled"
+        self.error = None
+
+    def start(self):
+        warmup = getattr(self.factory, "warmup", None)
+        if not self.enabled or not callable(warmup):
+            if self.enabled:
+                self.state = "lazy"
+            return
+        self.state = "loading"
+
+        def load():
+            try:
+                warmup()
+            except Exception as error:
+                if not self.stopped.is_set():
+                    self.error = str(getattr(error, "detail", error))[:512]
+                    self.state = "error"
+                    logging.getLogger(__name__).warning("Voice model warmup unavailable: %s", self.error)
+            else:
+                if not self.stopped.is_set():
+                    self.state = "ready"
+
+        # A long native model load must not hold notification threads or server shutdown.
+        self.thread = threading.Thread(target=load, name="voice-warmup", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stopped.set()
+        self.state = "closed"
+
+    def status(self):
+        status = getattr(self.factory, "status", None)
+        result = {
+            "engine": getattr(self.factory, "engine", "vosk"),
+            "ready": getattr(self.factory, "model", None) is not None,
+            "error": self.error,
+        }
+        if callable(status):
+            try:
+                snapshot = status()
+                if isinstance(snapshot, dict):
+                    result.update({key: snapshot[key] for key in result if key in snapshot})
+            except Exception:
+                result["ready"] = False
+        result["ready"] = bool(result["ready"]) and not self.stopped.is_set()
+        recovered = result["ready"] and not result["error"]
+        if self.error and not result["error"] and not recovered:
+            result["error"] = self.error
+        result["warmup"] = (
+            "closed" if self.stopped.is_set()
+            else "ready" if recovered and self.state in {"loading", "error"}
+            else self.state
+        )
+        return result
+
+
 def create_backend(
     database,
     models,
@@ -55,6 +122,7 @@ def create_backend(
     timezone="Asia/Yakutsk",
     worker_interval=1.0,
     intent_router=None,
+    voice_warmup=None,
 ):
     if not admin_key or len(admin_key) < 24:
         raise DataError(
@@ -80,14 +148,22 @@ def create_backend(
 
     @asynccontextmanager
     async def lifespan(app):
-        with store.connect() as db:
-            db.execute("UPDATE jobs SET state='pending' WHERE state='processing'")
         stop = asyncio.Event()
-        task = asyncio.create_task(worker(stop)) if worker_interval > 0 else None
-        yield
-        stop.set()
-        if task:
-            await task
+        task = None
+        try:
+            with store.connect() as db:
+                db.execute("UPDATE jobs SET state='pending' WHERE state='processing'")
+            app.state.voice_lifecycle.start()
+            task = asyncio.create_task(worker(stop)) if worker_interval > 0 else None
+            yield
+        finally:
+            stop.set()
+            app.state.voice_lifecycle.stop()
+            try:
+                if task:
+                    await task
+            finally:
+                await asyncio.to_thread(app.state.voice_sessions.shutdown)
 
     app = FastAPI(
         title="City Driver Assistant",
@@ -128,8 +204,12 @@ def create_backend(
             raise HTTPException(409, "Смарт-уведомление недоступно")
         return runtime.validate_smart_offer(driver, offer_id)
 
-    register_voice_routes(
+    sessions = register_voice_routes(
         app, current_driver, smart_offer_validator=validate_smart_voice
+    )
+    # worker_interval=0 is the existing offline/test mode; callers may explicitly opt in.
+    app.state.voice_lifecycle = _VoiceLifecycle(
+        sessions, worker_interval > 0 if voice_warmup is None else voice_warmup
     )
 
     @app.get("/health")
@@ -138,6 +218,7 @@ def create_backend(
             "status": "ok",
             "models": ["city_demand", "bid_acceptance"],
             "timezone": timezone,
+            "voice": app.state.voice_lifecycle.status(),
         }
 
     @app.post("/admin/drivers", dependencies=[Depends(admin)])

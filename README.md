@@ -62,7 +62,7 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup.ps1
 ```
 
-Скрипт готовит `.venv`, устанавливает зависимости, распаковывает включённый архив с проверкой контрольных сумм, создаёт SQLite и загружает готовые Vosk/MiniLM. Первый импорт полного архива и скачивание моделей занимают время; дождитесь окончания команды.
+Скрипт готовит `.venv`, устанавливает зависимости, распаковывает включённый архив с проверкой контрольных сумм, создаёт SQLite и загружает готовые GigaAM-v4/v3, Silero VAD, Vosk и MiniLM. Первый импорт полного архива и скачивание моделей занимают время; дождитесь окончания команды.
 
 Затем откройте **`Server Panel.cmd`**, включите сервер тумблером и подключите телефон по адресу и коду из панели. Готовый APK находится в [`downloads/driver-ai-demo.apk`](downloads/driver-ai-demo.apk) и доступен по ссылке на главной странице запущенного сервера.
 
@@ -130,7 +130,7 @@ zone_demand.csv         zone_distances.csv
 .\.venv\Scripts\python.exe scripts/setup_semantic_model.py
 ```
 
-Скрипты загружают закреплённые версии Vosk и MiniLM, проверяют контрольные суммы и сохраняют файлы в `artifacts/voice/` и `artifacts/intent-router/`. Дообучение этих моделей не выполняется.
+Скрипты загружают закреплённые версии GigaAM-v4 CTC INT8 (обычные вопросы), GigaAM-v3 RNN-T INT8 (смарт-ответы), Silero VAD, Vosk и MiniLM, проверяют контрольные суммы и сохраняют файлы в `artifacts/voice/` и `artifacts/intent-router/`. Дообучение этих моделей не выполняется. Основные веса двух GigaAM занимают около 468 МБ суммарно; они работают на CPU сервера. [Распознавание в шуме, выбор модели и замеры](docs/voice-recognition.md).
 
 ### 4. Android-приложение
 
@@ -193,7 +193,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
                                   ▼                       ▼
                          Симуляция или поток ──► Персональные расчёты
                                                           ▲
-Android ── HTTP API ──► Vosk / MiniLM ──► выбранная функция ─┘
+Android ── HTTP API ──► Silero / GigaAM / MiniLM ─► функция ─┘
    ▲                                                      │
    └──────────── JSON, уведомления и голосовой ответ ───────┘
 ```
@@ -215,7 +215,7 @@ Android ── HTTP API ──► Vosk / MiniLM ──► выбранная ф�
 | `tests/`, `examples/` | Автоматические проверки и примеры API |
 | `docs/` | Архитектура, API, описание моделей и инструкция Android |
 
-Стек: **Python, PyTorch, pandas, NumPy, FastAPI, Uvicorn, SQLite, ONNX Runtime, MiniLM, Vosk, Windows Speech, Tkinter, Java и Android SDK**.
+Стек: **Python, PyTorch, pandas, NumPy, FastAPI, Uvicorn, SQLite, ONNX Runtime, sherpa-onnx, GigaAM, Silero VAD, MiniLM, Vosk, Windows Speech, Tkinter, Java и Android SDK**.
 
 ## Результаты и ограничения
 
@@ -263,6 +263,6 @@ $env:DRIVER_ADMIN_KEY = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToSt
 
 У него нет демонстрационного подключения по коду: регистрация водителей и приём событий выполняются через служебный API. Интерактивная спецификация запущенного локального сервера: `http://127.0.0.1:8000/docs`.
 
-В репозиторий не следует добавлять личные ключи, токены, активные базы, окружение `.venv`, скачанные SDK и журналы. Готовые модели Vosk и MiniLM распространяются их авторами; скрипты сохраняют сведения об источниках и проверяют файлы.
+В репозиторий не следует добавлять личные ключи, токены, активные базы, окружение `.venv`, скачанные SDK и журналы. Готовые речевые модели и MiniLM распространяются их авторами; скрипты сохраняют сведения об источниках и проверяют файлы.
 
 Источники сторонних компонентов перечислены в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Отдельный эксперимент с наблюдениями одного водителя описан в [legacy-observer.md](docs/legacy-observer.md); для основной демонстрации он не требуется.

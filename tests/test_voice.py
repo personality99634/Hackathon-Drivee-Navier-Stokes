@@ -1,5 +1,8 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+import sys
+import threading
+from types import ModuleType
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
@@ -9,6 +12,7 @@ from driver_demand.backend.voice import (
     VoiceSessions,
     VoskRecognizerFactory,
     register_voice_routes,
+    wake_span,
 )
 
 
@@ -54,6 +58,43 @@ def test_command_requires_wake_and_same_sentence_is_supported():
     assert result["wake_detected"] is True
     assert result["utterance_id"]
     assert result["state"] == "waiting_wake"
+
+
+@pytest.mark.parametrize("address", ["Эйдрайви", "эйдрайви", "ЭЙДРАЙВИ"])
+def test_fused_complete_wake_preserves_original_command_offsets(address):
+    assert wake_span(f"«{address}», где выгодный район?") == (1, 1 + len(address))
+    phrase = f"{address}, где выгодный район?"
+    manager, sid, _ = session([(True, phrase)])
+    result = manager.feed(sid, "23357", 0, PCM)
+    assert result["wake_detected"] and result["command"] == "где выгодный район"
+
+
+@pytest.mark.parametrize("phrase", [
+    "драйви где ждать", "яэйдрайви где ждать", "эйдрайвист где ждать",
+    "эйдрайвик где ждать", "переэйдрайви где ждать", "эйдрайв где ждать",
+])
+def test_fused_wake_does_not_match_brand_alone_or_inside_another_word(phrase):
+    assert wake_span(phrase) is None
+    manager, sid, _ = session([(True, phrase)])
+    assert manager.feed(sid, "23357", 0, PCM)["command"] is None
+
+
+def test_revised_fused_partial_cannot_authorize_final_without_wake():
+    manager, sid, _ = session([(False, "эйдрайви"), (True, "водитель"), (True, "где ждать")])
+    assert manager.feed(sid, "23357", 0, PCM)["state"] == "listening"
+    assert manager.feed(sid, "23357", 1, PCM)["command"] is None
+    assert manager.feed(sid, "23357", 2, PCM)["command"] is None
+
+
+def test_fused_smart_address_preserves_decimal_amount_and_earlier_negation():
+    manager, created, *_ = reply_session([(True, "не бери, эйдрайви, ставь 200,50"),
+                                          (True, "Эйдрайви, ставь 200,50")])
+    sid = created["session_id"]
+    first = manager.feed(sid, "23357", 0, PCM)
+    assert first["command"] is None and first["smart_reply"]["action"] == "clarify"
+    result = manager.feed(sid, "23357", 1, PCM)
+    assert result["command"] == "ставь 200,50"
+    assert result["smart_reply"] == {"action": "bid", "price": 200.5}
 
 
 def test_partial_wake_then_separate_sentence_returns_only_final_command():
@@ -443,3 +484,313 @@ def test_vosk_reply_grammar_is_offer_only_and_preserves_negative_unknown_speech(
     assert manager.feed(smart["session_id"], "23357", 0, PCM)["smart_reply"] == {
         "action": "accept"
     }
+
+
+class ManagedRecognizer(FakeRecognizer):
+    def __init__(self, results):
+        super().__init__(results)
+        self.closes = 0
+
+    def close(self):
+        self.closes += 1
+
+
+@pytest.mark.parametrize("phrase", [
+    "ЭЙ, ДРАЙВИ, Предложи 200,50 рублей!",
+    "Эй, драйв и: Предложи 200,50 рублей!",
+])
+def test_final_command_keeps_money_punctuation_and_free_speech(phrase):
+    manager, sid, _ = session([(False, phrase), (True, phrase)])
+    assert manager.feed(sid, "23357", 0, PCM)["command"] is None
+    result = manager.feed(sid, "23357", 1, PCM)
+    assert result["command"] == "Предложи 200,50 рублей"
+    assert result["utterance_id"] and result["state"] == "waiting_wake"
+
+
+def test_confirmed_separate_wake_preserves_next_free_command_without_smart_grammar():
+    manager, sid, _ = session([
+        (False, "Эй, драйви"), (True, "Эй, драйви!"),
+        (False, "Открой третий заказ"),
+        (True, "Открой третий заказ, покажи цену 200,50 рублей."),
+    ])
+    for sequence in range(3):
+        assert manager.feed(sid, "23357", sequence, PCM)["command"] is None
+    assert manager.feed(sid, "23357", 3, PCM)["command"] == "Открой третий заказ, покажи цену 200,50 рублей."
+
+
+def test_punctuated_smart_wake_preserves_decimal_reply():
+    manager, created, *_ = reply_session([(True, "ЭЙ, ДРАЙВИ: Бери за 200,50 рублей.")])
+    result = manager.feed(created["session_id"], "23357", 0, PCM)
+    assert result["command"] == "Бери за 200,50 рублей"
+    assert result["smart_reply"] == {"action": "bid", "price": 200.5}
+
+
+def test_decoder_resources_close_once_on_explicit_close_idle_cleanup_and_failure():
+    clock = [0.0]
+    made = []
+    def factory():
+        decoder = ManagedRecognizer([])
+        made.append(decoder)
+        return decoder
+    manager = VoiceSessions(factory, clock=lambda: clock[0])
+    first = manager.create("23357")["session_id"]
+    manager.close(first, "23357")
+    assert made[0].closes == 1
+    second = manager.create("23357")["session_id"]
+    clock[0] = 91
+    third = manager.create("23357")["session_id"]
+    assert second not in manager.sessions and made[1].closes == 1
+    def fail(audio):
+        raise RuntimeError("decoder failed")
+    made[2].AcceptWaveform = fail
+    with pytest.raises(HTTPException) as error:
+        manager.feed(third, "23357", 0, PCM)
+    assert error.value.status_code == 503 and made[2].closes == 1
+    manager.create("23357")
+    assert made[2].closes == 1
+
+
+@pytest.mark.parametrize("failure", ["deadline", "offer"])
+def test_smart_final_is_revalidated_after_decode_and_releases_resources(failure):
+    now, valid = [10.0], [True]
+    decoder = ManagedRecognizer([(True, "бери")])
+    accept = decoder.AcceptWaveform
+    def delayed(audio):
+        if failure == "deadline":
+            now[0] += 4
+        else:
+            valid[0] = False
+        return accept(audio)
+    decoder.AcceptWaveform = delayed
+    def validate(driver, offer):
+        if not valid[0]:
+            raise HTTPException(409, "Offer unavailable")
+        return {"remaining_seconds": 3}
+    manager = VoiceSessions(lambda: decoder, clock=lambda: now[0], smart_offer_validator=validate)
+    sid = manager.create("23357", "offer-a")["session_id"]
+    with pytest.raises(HTTPException) as error:
+        manager.feed(sid, "23357", 0, PCM)
+    assert error.value.status_code == 409
+    assert decoder.closes == 1 and not manager.sessions[sid].replies
+
+
+def test_slow_offer_validation_uses_current_clock_before_decoding():
+    now, checks = [10.0], [0]
+    decoder = ManagedRecognizer([(True, "бери")])
+    def validate(driver, offer):
+        checks[0] += 1
+        if checks[0] == 3:
+            now[0] += 4
+        return {"remaining_seconds": 3}
+    manager = VoiceSessions(lambda: decoder, clock=lambda: now[0], smart_offer_validator=validate)
+    sid = manager.create("23357", "offer-a")["session_id"]
+    with pytest.raises(HTTPException) as error:
+        manager.feed(sid, "23357", 0, PCM)
+    assert error.value.status_code == 409 and decoder.calls == 0 and decoder.closes == 1
+
+
+def test_slow_final_cannot_reopen_expired_wake_gate():
+    now = [10.0]
+    decoder = ManagedRecognizer([(True, "эй драйви"), (True, "где ждать")])
+    accept = decoder.AcceptWaveform
+    def delayed(audio):
+        if decoder.calls == 1:
+            now[0] += 16
+        return accept(audio)
+    decoder.AcceptWaveform = delayed
+    manager = VoiceSessions(lambda: decoder, clock=lambda: now[0])
+    sid = manager.create("23357")["session_id"]
+    manager.feed(sid, "23357", 0, PCM)
+    result = manager.feed(sid, "23357", 1, PCM)
+    assert result["command"] is None and result["state"] == "waiting_wake"
+    assert result["reason"] == "timeout" and decoder.resets == 1 and decoder.closes == 0
+
+
+def test_model_loading_cannot_extend_original_smart_deadline():
+    now = [10.0]
+    decoder = ManagedRecognizer([])
+    def factory():
+        now[0] += 4
+        return decoder
+    manager = VoiceSessions(factory, clock=lambda: now[0],
+                            smart_offer_validator=lambda driver, offer: {"remaining_seconds": 3})
+    with pytest.raises(HTTPException) as error:
+        manager.create("23357", "offer-a")
+    assert error.value.status_code == 409 and decoder.closes == 1 and not manager.sessions
+
+
+def test_recognizer_loading_does_not_hold_session_registry_lock():
+    loading, release = threading.Event(), threading.Event()
+    made = []
+    def factory():
+        decoder = ManagedRecognizer([(False, "")])
+        made.append(decoder)
+        if len(made) == 2:
+            loading.set()
+            assert release.wait(5)
+        return decoder
+    manager = VoiceSessions(factory)
+    sid = manager.create("23357")["session_id"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        creating = pool.submit(manager.create, "23358")
+        assert loading.wait(5)
+        try:
+            response = pool.submit(manager.feed, sid, "23357", 0, PCM).result(timeout=2)
+            assert response["next_sequence"] == 1
+        finally:
+            release.set()
+        created = creating.result(timeout=5)
+    manager.close(created["session_id"], "23358")
+    manager.close(sid, "23357")
+    assert all(decoder.closes == 1 for decoder in made)
+
+
+def test_concurrent_factory_capacity_recheck_closes_unused_decoder():
+    loading, release = threading.Event(), threading.Event()
+    first = ManagedRecognizer([])
+    second = ManagedRecognizer([])
+    count = [0]
+    def factory():
+        count[0] += 1
+        if count[0] == 1:
+            loading.set()
+            assert release.wait(5)
+            return first
+        return second
+    manager = VoiceSessions(factory, max_sessions=1)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        creating = pool.submit(manager.create, "23357")
+        assert loading.wait(5)
+        try:
+            winner = manager.create("23358")
+        finally:
+            release.set()
+        with pytest.raises(HTTPException) as error:
+            creating.result(timeout=5)
+    assert error.value.status_code == 503 and first.closes == 1 and second.closes == 0
+    assert list(manager.sessions) == [winner["session_id"]]
+    manager.close(winner["session_id"], "23358")
+
+
+def test_optional_diagnostics_are_bounded_metadata_and_retries_remain_identical():
+    decoder = ManagedRecognizer([(False, "эй драйви")])
+    decoder.diagnostics = lambda: {"engine": "hybrid", "pending": bool(decoder.calls),
+        "inference_ms": 4.5, "pcm": b"private", "transcript": "private",
+        "nested": {"text": "private", "mode": "wake"}}
+    manager = VoiceSessions(lambda: decoder)
+    created = manager.create("23357")
+    assert created["diagnostics"] == {"engine": "hybrid", "pending": False,
+        "inference_ms": 4.5, "nested": {"mode": "wake"}}
+    result = manager.feed(created["session_id"], "23357", 0, PCM)
+    assert result["diagnostics"]["pending"] is True
+    decoder.diagnostics = lambda: {"engine": "changed"}
+    assert manager.feed(created["session_id"], "23357", 0, PCM) == result
+
+
+def test_register_uses_hybrid_factory_and_does_not_require_optional_methods(monkeypatch):
+    module = ModuleType("driver_demand.backend.voice_recognition")
+    paths = []
+    def create_recognizer_factory(path):
+        paths.append(path)
+        return lambda: FakeRecognizer([(True, "эй драйви где ждать")])
+    module.create_recognizer_factory = create_recognizer_factory
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    app = FastAPI()
+    register_voice_routes(app, lambda: "23357", model_path="local-model")
+    assert paths == ["local-model"]
+    with TestClient(app) as client:
+        created = client.post("/me/voice/sessions", json={}).json()
+        assert "diagnostics" not in created
+        result = client.post(f"/me/voice/sessions/{created['session_id']}/audio?sequence=0",
+                             content=PCM, headers={"Content-Type": "audio/pcm"})
+        assert result.json()["command"] == "где ждать"
+        assert client.delete(f"/me/voice/sessions/{created['session_id']}").status_code == 200
+
+
+def test_shutdown_closes_sessions_and_shared_factory_exactly_once():
+    class Factory:
+        closes = 0
+        def __init__(self):
+            self.created = []
+        def __call__(self):
+            decoder = ManagedRecognizer([])
+            self.created.append(decoder)
+            return decoder
+        def close(self):
+            self.closes += 1
+    factory = Factory()
+    manager = VoiceSessions(factory)
+    first = manager.create("23357")["session_id"]
+    manager.create("23358")
+    manager.shutdown()
+    manager.shutdown()
+    assert factory.closes == 1 and all(decoder.closes == 1 for decoder in factory.created)
+    assert not manager.sessions
+    with pytest.raises(HTTPException) as error:
+        manager.feed(first, "23357", 0, PCM)
+    assert error.value.status_code == 404
+    with pytest.raises(HTTPException) as error:
+        manager.create("23357")
+    assert error.value.status_code == 503 and len(factory.created) == 2
+
+
+def test_shutdown_during_model_loading_releases_unpublished_recognizer():
+    loading, release = threading.Event(), threading.Event()
+    decoder = ManagedRecognizer([])
+    class Factory:
+        closes = 0
+        def __call__(self):
+            loading.set()
+            assert release.wait(5)
+            return decoder
+        def close(self):
+            self.closes += 1
+    factory = Factory()
+    manager = VoiceSessions(factory)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        creating = pool.submit(manager.create, "23357")
+        assert loading.wait(5)
+        try:
+            manager.shutdown()
+            assert factory.closes == 1 and not manager.sessions
+        finally:
+            release.set()
+        with pytest.raises(HTTPException) as error:
+            creating.result(timeout=5)
+    assert error.value.status_code == 503 and decoder.closes == 1
+
+
+@pytest.mark.parametrize("prefix", ["бери", "ставь 200", "эй драйви бери"])
+def test_oversized_smart_final_cannot_execute_truncated_prefix(prefix):
+    raw = prefix.ljust(500) + "не бери, я передумал"
+    decoder = FakeRecognizer([(True, raw), (True, "ставь 250")])
+    manager = VoiceSessions(lambda: decoder, smart_offer_validator=lambda *args: {"remaining_seconds": 20})
+    sid = manager.create("23357", "offer")["session_id"]
+    result = manager.feed(sid, "23357", 0, PCM)
+    assert result["command"] is None and result["utterance_id"] is None
+    assert result["state"] == "listening_reply"
+    assert result["reason"] == "utterance_too_long" and not result["wake_detected"]
+    assert len(result["heard"]) <= 500 and decoder.resets == 1
+    assert "smart_reply" not in result
+    assert manager.feed(sid, "23357", 0, PCM) == result
+    following = manager.feed(sid, "23357", 1, PCM)
+    assert following["smart_reply"] == {"action": "bid", "price": 250.0}
+
+
+@pytest.mark.parametrize("earlier_wake", [None, (False, "эй драйви"), (True, "эй драйви")])
+def test_oversized_final_never_opens_or_retains_a_wake_gate(earlier_wake):
+    raw = "эй драйви бери".ljust(500) + "не бери, я передумал"
+    results = ([earlier_wake] if earlier_wake else []) + [
+        (True, raw), (True, "где ждать заказы"), (True, "эй драйви где ждать"),
+    ]
+    manager, sid, decoder = session(results)
+    sequence = 0
+    if earlier_wake:
+        assert manager.feed(sid, "23357", sequence, PCM)["state"] == "listening"
+        sequence += 1
+    result = manager.feed(sid, "23357", sequence, PCM)
+    assert result["state"] == "waiting_wake" and not result["wake_detected"]
+    assert result["command"] is None and result["utterance_id"] is None
+    assert result["reason"] == "utterance_too_long" and decoder.resets == 1
+    assert manager.feed(sid, "23357", sequence + 1, PCM)["command"] is None
+    assert manager.feed(sid, "23357", sequence + 2, PCM)["command"] == "где ждать"

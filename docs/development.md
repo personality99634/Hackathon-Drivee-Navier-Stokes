@@ -50,9 +50,11 @@
 
 ## Проверка голосового пути
 
-Установите Vosk и MiniLM, а также русский голос SAPI в Windows. Создайте воспроизводимые тестовые записи:
+Установите зависимости по README, затем речевые модели и MiniLM. `setup_voice.py` по умолчанию подготавливает режим `hybrid`: Vosk для предварительного текста, Silero VAD, GigaAM-v4 CTC E2E INT8 для финала обычных вопросов и GigaAM-v3 RNN-T INT8 для финала смарт-ответов. Обучения нет. Для синтеза тестовых записей нужен русский голос SAPI в Windows:
 
 ```powershell
+.\.venv\Scripts\python.exe scripts/setup_voice.py
+.\.venv\Scripts\python.exe scripts/setup_semantic_model.py
 .\.venv\Scripts\python.exe scripts/make_voice_fixtures.py
 ```
 
@@ -64,7 +66,15 @@
 .\.venv\Scripts\python.exe scripts/check_voice.py runs/voice-check/wake_command.wav --expect-command
 ```
 
-`check_voice.py` требует путь к WAV. Допускается собственная запись PCM16 WAV; скрипт приводит частоту и число каналов к формату распознавателя.
+`check_voice.py` требует путь к WAV. Допускается собственная запись PCM16 WAV; скрипт приводит частоту и число каналов к PCM16 mono 16 кГц, передаёт пакеты по 200 мс и использует тот же выбор движка, что сервер. Можно явно передать `--engine hybrid`, а для сравнения — `--engine vosk`, `--engine gigaam-v4` или `--engine gigaam-v3`. Нужные модели должны быть установлены заранее. Стандартный `setup_voice.py` ставит обе GigaAM; его варианты `--engine=gigaam-v4` и `--engine=gigaam-v3` ставят только выбранную финальную модель вместе с Vosk и Silero.
+
+Проверки границ фразы, отрицаний, отложенного финала, очереди, сессий и SHA-256 установщика выполняются без загрузки весов и без сети:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_voice.py tests/test_voice_recognition.py tests/test_smart_commands.py tests/test_voice_setup.py
+```
+
+Для сравнения реальных установленных моделей на воспроизводимом синтезированном звуке и наложенных разговорах используйте `scripts/benchmark_voice.py`. Это отдельная проверка от тестов программной логики. Параметры, границы измерений и запуск со своей записью шума описаны в [распознавании речи в шуме](voice-recognition.md). Время вычисления модели не равно общей задержке: учитывайте паузу окончания фразы, очередь, следующий аудиопакет и сеть.
 
 Интеграционная проверка архивной симуляции, API и голоса использует те же три WAV и отдельную временную копию базы:
 

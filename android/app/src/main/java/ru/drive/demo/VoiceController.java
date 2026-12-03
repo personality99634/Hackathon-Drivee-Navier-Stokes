@@ -8,10 +8,12 @@ import android.media.AudioRecord;
 import android.media.AudioRecordingConfiguration;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.AudioEffect;
 import android.media.audiofx.NoiseSuppressor;
 import android.os.Handler;
 import android.os.Build;
 import android.os.SystemClock;
+import android.util.Log;
 import org.json.JSONObject;
 import java.io.IOException;
 import java.net.ProtocolException;
@@ -19,6 +21,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /** Foreground microphone transport. Wake phrase and transcription are processed by the paired server. */
 final class VoiceController {
@@ -29,8 +33,10 @@ final class VoiceController {
     }
 
     private static final int SAMPLE_RATE = 16000;
-    private static final int FRAME_SAMPLES = 8000; // 500 ms, 16000 bytes PCM16 little endian.
+    private static final int FRAME_SAMPLES = PcmTransport.FRAME_BYTES / 2; // 200 ms, PCM16 little endian.
+    private static final int CAPTURE_BUFFER_BYTES = 32000; // Keep one second of hardware capacity independent of HTTP frames.
     private static final int READ_SAMPLES = 320; // 20 ms: discard only the boundary block when changing channels.
+    private static final String AUDIO_LOG = "DriverAudio";
     private final Context context;
     private final Handler handler;
     private final Listener listener;
@@ -76,8 +82,8 @@ final class VoiceController {
         long nextAvailabilityCheck;
         volatile Exception failure;
         AudioRecord recorder;
-        AcousticEchoCanceler echoCanceler;
-        NoiseSuppressor noiseSuppressor;
+        AudioEffect echoCanceler;
+        AudioEffect noiseSuppressor;
 
         synchronized void release() {
             cancelled = true;
@@ -278,22 +284,14 @@ final class VoiceController {
             synchronized (input) {
                 if (input.cancelled) return;
                 recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, SAMPLE_RATE,
-                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minimum * 2, FRAME_SAMPLES * 4));
+                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minimum * 2, CAPTURE_BUFFER_BYTES));
                 input.recorder = recorder;
                 if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IOException("Не удалось открыть микрофон");
                 // Effects are device capabilities: unsupported or failed effects must not prevent capture.
-                try {
-                    if (AcousticEchoCanceler.isAvailable()) {
-                        input.echoCanceler = AcousticEchoCanceler.create(recorder.getAudioSessionId());
-                        if (input.echoCanceler != null) input.echoCanceler.setEnabled(true);
-                    }
-                } catch (RuntimeException ignored) { }
-                try {
-                    if (NoiseSuppressor.isAvailable()) {
-                        input.noiseSuppressor = NoiseSuppressor.create(recorder.getAudioSessionId());
-                        if (input.noiseSuppressor != null) input.noiseSuppressor.setEnabled(true);
-                    }
-                } catch (RuntimeException ignored) { }
+                input.echoCanceler = configureEffect("AEC", AcousticEchoCanceler::isAvailable,
+                        () -> AcousticEchoCanceler.create(recorder.getAudioSessionId()));
+                input.noiseSuppressor = configureEffect("NS", NoiseSuppressor::isAvailable,
+                        () -> NoiseSuppressor.create(recorder.getAudioSessionId()));
                 initialOwner = active;
                 drainLimit = Math.max(READ_SAMPLES, recorder.getBufferSizeInFrames());
                 recorder.startRecording();
@@ -301,6 +299,11 @@ final class VoiceController {
                     throw new IOException("Микрофон занят другим приложением");
                 input.blocked = clientSilenced(recorder, false);
                 input.ready = true;
+                try {
+                    audioDiagnostic("capture source=VOICE_COMMUNICATION sampleRate=" + recorder.getSampleRate()
+                            + " channels=" + recorder.getChannelCount() + " encoding=PCM16 packetBytes="
+                            + PcmTransport.FRAME_BYTES + " bufferFrames=" + recorder.getBufferSizeInFrames());
+                } catch (RuntimeException unavailable) { audioDiagnostic("capture format=unknown"); }
                 input.started.countDown();
             }
             if (input.blocked) availabilityState(active, input, true);
@@ -354,6 +357,35 @@ final class VoiceController {
         } finally {
             input.release();
         }
+    }
+
+    /** Capability and actual effect state only: never PCM, recognised text or credentials. */
+    private static AudioEffect configureEffect(String name, BooleanSupplier supported, Supplier<AudioEffect> create) {
+        Boolean available = null, enabled = null;
+        Integer status = null;
+        AudioEffect effect = null;
+        String failure = "none";
+        try {
+            available = supported.getAsBoolean();
+            if (available) effect = create.get();
+            if (effect != null) {
+                try { status = effect.setEnabled(true); }
+                catch (RuntimeException error) { failure = "set:" + error.getClass().getSimpleName(); }
+                // A successful setEnabled call is not proof that the hardware enabled the effect.
+                try { enabled = effect.getEnabled(); }
+                catch (RuntimeException error) {
+                    failure = ("none".equals(failure) ? "" : failure + ";") + "get:" + error.getClass().getSimpleName();
+                }
+            }
+        } catch (RuntimeException error) { failure = "create:" + error.getClass().getSimpleName(); }
+        audioDiagnostic("effect=" + name + " available=" + (available == null ? "unknown" : available)
+                + " created=" + (effect != null) + " setEnabledStatus=" + (status == null ? "not_available" : status)
+                + " enabled=" + (enabled == null ? "unknown" : enabled) + " error=" + failure);
+        return effect;
+    }
+
+    private static void audioDiagnostic(String message) {
+        try { Log.i(AUDIO_LOG, message); } catch (RuntimeException ignored) { }
     }
 
     private synchronized void failCapture(Input input, Exception error) {

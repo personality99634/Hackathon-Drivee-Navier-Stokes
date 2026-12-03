@@ -6,6 +6,7 @@ import android.media.audiofx.NoiseSuppressor;
 import android.os.Handler;
 import android.os.Build;
 import android.os.SystemClock;
+import android.util.Log;
 import java.util.ArrayList;
 import java.util.function.BooleanSupplier;
 
@@ -18,7 +19,7 @@ public final class VoiceControllerTest {
         final VoiceController voice = new VoiceController(context, handler, this);
         final ArrayList<String> states = new ArrayList<>(), commands = new ArrayList<>();
         final ArrayList<Exception> errors = new ArrayList<>();
-        Fixture() { AudioRecord.reset(); Build.VERSION.SDK_INT = 35; SystemClock.reset(); }
+        Fixture() { AudioRecord.reset(); Build.VERSION.SDK_INT = 35; SystemClock.reset(); Log.entries.clear(); }
         public void onState(String state, String heard, boolean detected) { states.add(state); }
         public void onCommand(String command) { commands.add(command); }
         public void onError(Exception error) { errors.add(error); }
@@ -34,6 +35,9 @@ public final class VoiceControllerTest {
         }
     }
     public static void main(String[] args) throws Exception {
+        shortPacketPreservesNativeBufferAndDiagnostics();
+        delayedSenderBatchesWithoutParallelUploads();
+        effectDiagnosticsReportActualStateAndDoNotBlockCapture();
         earlyReplyAndWarmTransitions();
         commandKeepsMicAndOldResponseCannotAct();
         nativeBacklogIsNotReassignedToNewOffer();
@@ -46,7 +50,77 @@ public final class VoiceControllerTest {
         pausedCapturePolicyDoesNotRestartRecognition();
         silenceAndRecoveryKeepOriginalReplyDeadline();
         oldAndroidAndQuietAudioRemainUsable();
-        System.out.println("PASS VoiceController: early PCM, warm transitions, offer isolation, pause, command, expiry, capture/error cleanup, policy silence/recovery, stale command revocation, original deadlines, API 26");
+        System.out.println("PASS VoiceController: 15 scenarios; 200 ms PCM, native buffer, AEC/NS diagnostics, delayed single sender, early PCM, warm transitions, offer isolation, pause, command, expiry, capture/error cleanup, policy silence/recovery, stale command revocation, original deadlines, API 26");
+    }
+    private static void shortPacketPreservesNativeBufferAndDiagnostics() throws Exception {
+        try (Fixture f = new Fixture()) {
+            // Stop after exactly 200 ms of fake hardware samples: the previous 500 ms frame never uploads.
+            AudioRecord.maxBlockingReads = 10;
+            f.voice.start(f.client); f.await(() -> !f.backend.chunks.isEmpty());
+            ApiClient.Chunk first = f.backend.chunks.peek();
+            check(first.pcm.length == 6400 && first.sequence == 0 && AudioRecord.reads.get() == 10,
+                    "A network frame needs more than 200 ms of captured samples");
+            check(AudioRecord.requestedBufferBytes >= 32000, "Short packets shrank the native microphone buffer");
+            onlyTone(first.pcm, 111);
+            check(diagnostic("AEC").contains("available=true created=true setEnabledStatus=0 enabled=true error=none"),
+                    "AEC actual state was not reported");
+            check(diagnostic("NS").contains("available=true created=true setEnabledStatus=0 enabled=true error=none"),
+                    "NS actual state was not reported");
+            check(Log.entries.stream().anyMatch(line -> line.contains("sampleRate=16000 channels=1 encoding=PCM16 packetBytes=6400 bufferFrames=16000")),
+                    "Capture format and native buffer were not reported");
+            check(Log.entries.size() == 3, "Diagnostics unexpectedly contain audio or per-frame logging");
+        }
+    }
+    private static void delayedSenderBatchesWithoutParallelUploads() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.holdUpload = true; AudioRecord.maxBlockingReads = 50;
+            f.voice.start(f.client); f.await(() -> !f.backend.chunks.isEmpty());
+            f.await(() -> AudioRecord.reads.get() == 50 && AudioRecord.readBlocked);
+            check(f.backend.chunks.size() == 1, "A second HTTP sender ran while the first upload was pending");
+            f.backend.holdUpload = false;
+            f.await(() -> f.backend.chunks.size() == 2);
+            ApiClient.Chunk[] chunks = f.backend.chunks.toArray(new ApiClient.Chunk[0]);
+            check(chunks[0].sequence == 0 && chunks[0].pcm.length == 6400
+                    && chunks[1].sequence == 1 && chunks[1].pcm.length == 25600,
+                    "Queued 200 ms frames were not sent as one ordered batch");
+            onlyTone(chunks[1].pcm, 111);
+            check(f.errors.isEmpty() && AudioRecord.created.get() == 1, "Delayed upload disturbed warm capture");
+        }
+    }
+    private static void effectDiagnosticsReportActualStateAndDoNotBlockCapture() throws Exception {
+        try {
+            try (Fixture f = new Fixture()) {
+                AcousticEchoCanceler.enableStatus = -5; NoiseSuppressor.ignoreEnable = true;
+                f.voice.start(f.client); f.await(() -> !f.backend.chunks.isEmpty());
+                check(diagnostic("AEC").contains("setEnabledStatus=-5 enabled=false"), "Failed enable status was concealed");
+                check(diagnostic("NS").contains("setEnabledStatus=0 enabled=false"), "Successful setter was mistaken for enabled hardware");
+                check(f.errors.isEmpty(), "Disabled effects blocked capture");
+            }
+            AcousticEchoCanceler.reset(); NoiseSuppressor.reset();
+            try (Fixture f = new Fixture()) {
+                AcousticEchoCanceler.nullOnCreate = true; NoiseSuppressor.failCreate = true;
+                f.voice.start(f.client); f.await(() -> !f.backend.chunks.isEmpty());
+                check(diagnostic("AEC").contains("available=true created=false setEnabledStatus=not_available enabled=unknown"),
+                        "Null effect creation was not distinguished from hardware availability");
+                check(diagnostic("NS").contains("created=false") && diagnostic("NS").contains("error=create:IllegalStateException"),
+                        "Effect creation failure was not diagnosed");
+                check(f.errors.isEmpty(), "Unavailable effect instance blocked capture");
+            }
+            AcousticEchoCanceler.reset(); NoiseSuppressor.reset();
+            try (Fixture f = new Fixture()) {
+                AcousticEchoCanceler.failSet = true; NoiseSuppressor.failGet = true;
+                f.voice.start(f.client); f.await(() -> !f.backend.chunks.isEmpty());
+                check(diagnostic("AEC").contains("setEnabledStatus=not_available enabled=false error=set:IllegalStateException"),
+                        "Setter failure prevented reading the actual effect state");
+                check(diagnostic("NS").contains("setEnabledStatus=0 enabled=unknown error=get:IllegalStateException"),
+                        "Getter failure reported an assumed enabled state");
+                check(f.errors.isEmpty(), "Diagnostic failure blocked audio transport");
+            }
+        } finally { AcousticEchoCanceler.reset(); NoiseSuppressor.reset(); }
+    }
+    private static String diagnostic(String name) {
+        return Log.entries.stream().filter(line -> line.startsWith("DriverAudio: effect=" + name + " "))
+                .findFirst().orElseThrow(() -> new AssertionError("Missing " + name + " diagnostic"));
     }
     private static void earlyReplyAndWarmTransitions() throws Exception {
         try (Fixture f = new Fixture()) {
@@ -140,6 +214,8 @@ public final class VoiceControllerTest {
         try (Fixture f = new Fixture()) {
             f.voice.startReply(f.client, "without-effects"); f.await(() -> !f.backend.chunks.isEmpty());
             check(f.errors.isEmpty(), "Unsupported effects blocked microphone");
+            check(diagnostic("AEC").contains("available=false created=false")
+                    && diagnostic("NS").contains("available=false created=false"), "Unsupported hardware was not diagnosed");
         } finally { AcousticEchoCanceler.available = true; NoiseSuppressor.available = true; }
     }
     private static void replyExpiryKeepsDeadline() throws Exception {

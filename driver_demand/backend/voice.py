@@ -37,12 +37,70 @@ DEFAULT_MODEL = (
 # The brand is out of vocabulary in the Russian model. These narrowly bounded
 # phonetic spellings still require the complete two-word address, including эй.
 WAKE_PATTERN = re.compile(
-    r"(?<!\w)эй\s+(?:драйв\s+и|драйви|драйве|драйв|драйвер|драви)(?!\w)"
+    r"(?<!\w)эй(?:\s+(?:драйв\s+и|драйви|драйве|драйв|драйвер|драви)|драйви)(?!\w)"
 )
 
 
 def normalized(text: str) -> str:
     return " ".join(re.findall(r"[\w]+", text.lower().replace("ё", "е")))
+
+
+def wake_span(text: str):
+    """Find the normalized address while retaining offsets in the original text."""
+    tokens = list(re.finditer(r"\w+", text))
+    words = [token.group().lower().replace("ё", "е") for token in tokens]
+    match = WAKE_PATTERN.search(" ".join(words))
+    if match is None:
+        return None
+    offset, first, last = 0, None, None
+    for token, word in zip(tokens, words):
+        if offset <= match.start() < offset + len(word):
+            first = token.start()
+        if offset < match.end() <= offset + len(word):
+            last = token.end()
+            break
+        offset += len(word) + 1
+    return (first, last) if first is not None and last is not None else None
+
+
+def close_recognizer(recognizer):
+    """Optional wrapper resources must not outlive their voice session."""
+    close = getattr(recognizer, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            # Closing a failed decoder must not mask the original HTTP outcome.
+            pass
+
+
+def recognizer_diagnostics(recognizer):
+    diagnostics = getattr(recognizer, "diagnostics", None)
+    if not callable(diagnostics):
+        return None
+    try:
+        value = diagnostics()
+        if not isinstance(value, dict):
+            return None
+        # Metadata only: the sole transcript fields remain heard/command.
+        forbidden = {"audio", "pcm", "text", "transcript", "heard", "command", "partial", "tokens", "prompt"}
+        def metadata(item, depth=0):
+            if depth > 3:
+                return None
+            if isinstance(item, dict):
+                return {str(k): metadata(v, depth + 1) for k, v in list(item.items())[:32]
+                        if str(k).lower() not in forbidden}
+            if item is None or isinstance(item, (bool, int)):
+                return item
+            if isinstance(item, float):
+                return item if math.isfinite(item) else None
+            if isinstance(item, str):
+                return item[:128]
+            return None
+        result = metadata(value)
+        return result if len(json.dumps(result, ensure_ascii=False)) <= 4096 else None
+    except Exception:
+        return None
 
 
 class VoskRecognizerFactory:
@@ -118,6 +176,7 @@ class VoiceSession:
     wake_audio_at: float = 0.0
     wake_in_current_utterance: bool = False
     closed: bool = False
+    released: bool = False
     smart_offer_id: str | None = None
     reply_deadline: float = 0.0
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -143,15 +202,41 @@ class VoiceSessions:
         self.smart_offer_validator = smart_offer_validator
         self.sessions: dict[str, VoiceSession] = {}
         self.lock = threading.Lock()
+        self.closed = False
 
     def _cleanup(self, now):
+        expired = []
         for session_id, session in list(self.sessions.items()):
             if session.closed or now - session.last_activity > self.idle_ttl:
                 del self.sessions[session_id]
+                session.closed = True
+                expired.append(session)
+        return expired
+
+    @staticmethod
+    def _release(session):
+        if not session.released:
+            session.released = True
+            close_recognizer(session.recognizer)
+
+    def _dispose(self, sessions):
+        # Never wait for decoding or resource release under the registry lock.
+        for session in sessions:
+            with session.lock:
+                session.replies.clear()
+                self._release(session)
+
+    def _check_capacity(self, driver):
+        if self.closed:
+            raise HTTPException(503, "Голосовой сервер останавливается.")
+        if sum(item.driver == driver for item in self.sessions.values()) >= self.per_driver:
+            raise HTTPException(429, "Закройте предыдущую голосовую сессию этого водителя.")
+        if len(self.sessions) >= self.max_sessions:
+            raise HTTPException(503, "Все голосовые каналы заняты. Повторите позже.")
 
     @staticmethod
     def _response(session, **changes):
-        return {
+        result = {
             "session_id": session.session_id,
             "state": session.state,
             "heard": "",
@@ -163,6 +248,10 @@ class VoiceSessions:
             "smart_offer_id": session.smart_offer_id,
             **changes,
         }
+        diagnostics = recognizer_diagnostics(session.recognizer)
+        if diagnostics is not None:
+            result["diagnostics"] = diagnostics
+        return result
 
     def _validate_smart_offer(self, driver, offer_id):
         if self.smart_offer_validator is None:
@@ -185,61 +274,107 @@ class VoiceSessions:
             if smart_offer_id is not None
             else 0.0
         )
-        with self.lock:
-            self._cleanup(now)
-            if (
-                sum(item.driver == driver for item in self.sessions.values())
-                >= self.per_driver
-            ):
-                raise HTTPException(
-                    429, "Закройте предыдущую голосовую сессию этого водителя."
-                )
-            if len(self.sessions) >= self.max_sessions:
-                raise HTTPException(
-                    503, "Все голосовые каналы заняты. Повторите позже."
-                )
-            factory = self.recognizer_factory
-            if smart_offer_id is not None:
-                factory = getattr(factory, "create_smart_reply", factory)
-            session = VoiceSession(uuid.uuid4().hex, driver, factory(), now)
+        deadline = now + remaining if smart_offer_id is not None else 0.0
+        expired = []
+        try:
+            with self.lock:
+                expired = self._cleanup(self.clock())
+                self._check_capacity(driver)
+        finally:
+            self._dispose(expired)
+        factory = self.recognizer_factory
+        if smart_offer_id is not None:
+            factory = getattr(factory, "create_smart_reply", factory)
+        recognizer = factory()
+        installed = False
+        expired = []
+        try:
             if smart_offer_id is not None:
                 # The model may take time to load. Revalidate before allowing
                 # capture, so that model loading never extends the offer TTL.
+                checked_at = self.clock()
                 remaining = self._validate_smart_offer(driver, smart_offer_id)
+                deadline = min(deadline, checked_at + remaining)
+                if self.clock() >= deadline:
+                    raise HTTPException(409, "Время ответа на смарт-уведомление истекло.")
+            now = self.clock()
+            session = VoiceSession(uuid.uuid4().hex, driver, recognizer, now)
+            if smart_offer_id is not None:
                 session.smart_offer_id = smart_offer_id
-                session.reply_deadline = self.clock() + remaining
+                session.reply_deadline = deadline
                 session.state = "listening_reply"
-            self.sessions[session.session_id] = session
+            with self.lock:
+                expired = self._cleanup(self.clock())
+                self._check_capacity(driver)
+                self.sessions[session.session_id] = session
+                installed = True
+        finally:
+            self._dispose(expired)
+            if not installed:
+                close_recognizer(recognizer)
         return self._response(
             session,
             sample_rate=SAMPLE_RATE,
             channels=1,
             format="pcm_s16le",
             wake_phrase="Эй, драйви",
-            remaining_seconds=remaining if smart_offer_id is not None else None,
+            remaining_seconds=max(0.0, deadline - self.clock()) if smart_offer_id is not None else None,
         )
 
     def _get(self, session_id, driver):
         with self.lock:
-            self._cleanup(self.clock())
+            expired = self._cleanup(self.clock())
             session = self.sessions.get(session_id)
-            if session is None or session.driver != driver:
-                raise HTTPException(404, "Голосовая сессия не найдена или истекла.")
-            return session
+        self._dispose(expired)
+        if session is None or session.driver != driver:
+            raise HTTPException(404, "Голосовая сессия не найдена или истекла.")
+        return session
 
     def close(self, session_id, driver):
         session = self._get(session_id, driver)
         with session.lock:
             session.closed = True
             session.replies.clear()
+            self._release(session)
         with self.lock:
             self.sessions.pop(session_id, None)
         return {"status": "closed"}
+
+    def shutdown(self):
+        """Retire sessions before closing the shared optional inference pool."""
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            sessions = list(self.sessions.values())
+            self.sessions.clear()
+            for session in sessions:
+                session.closed = True
+        self._dispose(sessions)
+        close_recognizer(self.recognizer_factory)
 
     def _reset_gate(self, session):
         session.state = "waiting_wake"
         session.wake_in_current_utterance = False
         session.wake_at = session.wake_audio_at = 0.0
+
+    def _check_smart_deadline(self, session, driver):
+        try:
+            self._validate_smart_offer(driver, session.smart_offer_id)
+            # Validation may synchronize the city; read the clock afterwards.
+            if self.clock() >= session.reply_deadline or session.audio_seconds >= 20:
+                raise HTTPException(409, "Время ответа на смарт-уведомление истекло.")
+        except Exception:
+            session.closed = True
+            session.replies.clear()
+            self._release(session)
+            raise
+
+    def _gate_expired(self, session, *, check_audio=True):
+        return session.state == "listening" and (
+            self.clock() - session.wake_at >= 15.0
+            or (check_audio and session.audio_seconds - session.wake_audio_at >= 12.0)
+        )
 
     def feed(self, session_id, driver, sequence, audio):
         if not audio or len(audio) > MAX_CHUNK_BYTES or len(audio) % 2:
@@ -254,15 +389,7 @@ class VoiceSessions:
                 raise HTTPException(404, "Голосовая сессия закрыта.")
             session.last_activity = now = self.clock()
             if session.smart_offer_id is not None:
-                try:
-                    self._validate_smart_offer(driver, session.smart_offer_id)
-                    if now >= session.reply_deadline or session.audio_seconds >= 20:
-                        raise HTTPException(
-                            409, "Время ответа на смарт-уведомление истекло."
-                        )
-                except HTTPException:
-                    session.closed = True
-                    raise
+                self._check_smart_deadline(session, driver)
             cached = session.replies.get(sequence)
             if cached:
                 if cached[0] != digest:
@@ -278,52 +405,78 @@ class VoiceSessions:
                 raise HTTPException(409, "Ответ на смарт-уведомление уже распознан.")
 
             reason = None
-            if session.state == "listening" and (
-                now - session.wake_at >= 15.0
-                or session.audio_seconds - session.wake_audio_at >= 12.0
-            ):
-                self._reset_gate(session)
-                session.recognizer.Reset()
-                reason = "timeout"
-
-            session.audio_seconds += len(audio) / (SAMPLE_RATE * 2)
             try:
+                if self._gate_expired(session):
+                    self._reset_gate(session)
+                    session.recognizer.Reset()
+                    reason = "timeout"
+                session.audio_seconds += len(audio) / (SAMPLE_RATE * 2)
                 final = bool(session.recognizer.AcceptWaveform(audio))
                 result = json.loads(
                     session.recognizer.Result()
                     if final
                     else session.recognizer.PartialResult()
                 )
-                raw_heard = str(result.get("text" if final else "partial", ""))[:500]
+                raw_heard = str(result.get("text" if final else "partial", ""))
+                oversized_final = final and len(raw_heard) > 500
+                display_heard = raw_heard[:500]
                 heard = (
-                    " ".join(raw_heard.lower().replace("ё", "е").split())
+                    " ".join(display_heard.lower().replace("ё", "е").split())
                     if session.smart_offer_id is not None
-                    else normalized(raw_heard)
+                    else normalized(display_heard)
                 )
+                if oversized_final:
+                    # A clipped prefix can lose a negation or a second amount.
+                    # Bound display text, but never execute a truncated final.
+                    raw_heard = ""
+                    if session.smart_offer_id is None:
+                        self._reset_gate(session)
+                    session.recognizer.Reset()
+                    reason = "utterance_too_long"
+                else:
+                    raw_heard = display_heard
             except Exception as exc:
                 # A failed decoder may already have consumed bytes. Do not let a
                 # retry append those bytes a second time to an uncertain state.
                 session.closed = True
+                session.replies.clear()
+                self._release(session)
                 raise HTTPException(
                     503, "Ошибка распознавания. Создайте новую голосовую сессию."
                 ) from exc
 
-            wake_match = WAKE_PATTERN.search(heard)
+            if session.closed:
+                self._release(session)
+                raise HTTPException(404, "Голосовая сессия закрыта.")
+            if session.smart_offer_id is not None:
+                self._check_smart_deadline(session, driver)
+            expired_after_decode = self._gate_expired(session, check_audio=False)
+            if expired_after_decode:
+                self._reset_gate(session)
+                try:
+                    session.recognizer.Reset()
+                except Exception as exc:
+                    session.closed = True
+                    self._release(session)
+                    raise HTTPException(503, "Ошибка распознавания. Создайте новую голосовую сессию.") from exc
+                reason = "timeout"
+            session.last_activity = now = self.clock()
+            wake_match = wake_span(raw_heard) if not expired_after_decode else None
             wake_detected = False
             command = None
             utterance_id = None
             smart_reply = None
             if session.smart_offer_id is not None:
-                if final and heard:
+                if final and heard and not oversized_final:
                     # Both sides parse again: ASR never executes an action and
                     # the response endpoint rechecks the live offer atomically.
                     # Only a leading address is optional. Never discard an
                     # earlier negation or instruction to salvage a command.
-                    leading_wake = wake_match and not heard[: wake_match.start()].strip(
+                    leading_wake = wake_match and not raw_heard[: wake_match[0]].strip(
                         " ,.!?:;"
                     )
                     reply_text = (
-                        heard[wake_match.end() :].strip() if leading_wake else heard
+                        raw_heard[wake_match[1] :].strip(" ,.!?:;") if leading_wake else raw_heard.strip()
                     )
                     smart_reply = parse_smart_reply(reply_text)
                     if smart_reply["action"] == "clarify":
@@ -342,9 +495,9 @@ class VoiceSessions:
 
             if final and session.state == "listening":
                 if wake_match is not None:
-                    command = heard[wake_match.end() :].strip() or None
+                    command = raw_heard[wake_match[1] :].strip(" ,.!?:;") or None
                 elif not session.wake_in_current_utterance:
-                    command = heard or None
+                    command = raw_heard.strip() or None
                 else:
                     self._reset_gate(session)
                 # A partial wake result can be revised by the recognizer. Do
@@ -381,9 +534,13 @@ def register_voice_routes(
     app, current_driver, model_path=None, *, manager=None, smart_offer_validator=None
 ):
     """Register authenticated routes, lazily loading model at first session."""
-    sessions = manager or VoiceSessions(
-        VoskRecognizerFactory(model_path), smart_offer_validator=smart_offer_validator
-    )
+    if manager is None:
+        from .voice_recognition import create_recognizer_factory
+        sessions = VoiceSessions(
+            create_recognizer_factory(model_path), smart_offer_validator=smart_offer_validator
+        )
+    else:
+        sessions = manager
     if manager is not None and smart_offer_validator is not None:
         sessions.smart_offer_validator = smart_offer_validator
     app.state.voice_sessions = sessions

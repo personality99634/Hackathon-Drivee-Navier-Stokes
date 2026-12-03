@@ -9,7 +9,7 @@ import javax.net.ssl.SSLException;
 
 /** Ordered PCM jitter buffer and one idempotent upload retry; independent of Android. */
 final class PcmTransport {
-    static final int FRAME_BYTES = 16000;
+    static final int FRAME_BYTES = 6400; // 200 ms of PCM16 mono at 16 kHz.
     static final int MAX_CHUNK_BYTES = 64000;
     static final int MAX_BUFFER_BYTES = 320000; // At most ten seconds, including the request in flight.
     static final long MAX_AGE_MS = 10000;
