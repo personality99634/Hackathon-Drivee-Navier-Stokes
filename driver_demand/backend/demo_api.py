@@ -37,6 +37,7 @@ from .schemas import (
     StrictModel,
 )
 from .storage import Store, dumps
+from .trip_logs import ClientTripEvents, install_trip_tracing, stage
 
 
 DEMO_SCHEMA = """
@@ -208,6 +209,43 @@ class DemoRuntime:
             (driver,),
         )
         return rows[0] if rows else None
+
+    def trip_snapshot(self, driver, *, synchronize=True):
+        """Compact legacy snapshot, without generating/ranking available orders."""
+        with self.lock:
+            session = {**self.session(driver), "run_id": "legacy"}
+            order = self.active_order(driver)
+            card = None
+            if order:
+                profile = self.store.profile(driver)
+                bid = self.store.rows(
+                    "SELECT accept_ts,pickup_m,pickup_s FROM bids WHERE order_id=? AND driver_id=? ORDER BY bid_ts DESC LIMIT 1",
+                    (order["order_id"], driver),
+                )
+                pickup = bid[0] if bid else {}
+                km = pickup.get("pickup_m")
+                km = km / 1000 if km is not None else None
+                minutes = pickup.get("pickup_s")
+                minutes = minutes / 60 if minutes is not None else None
+                price = order["final_price"] if order["final_price"] is not None else order["passenger_price"]
+                busy = minutes + order["trip_duration_s"] / 60 if minutes is not None else None
+                net = price * (1 - profile.commission_fraction) - (km + order["trip_distance_m"] / 1000) * profile.cost_per_km if km is not None else None
+                hourly = net / max(busy / 60, 1 / 60) if net is not None and busy is not None else None
+                display = self.store.rows("SELECT payload FROM demo_order_display WHERE order_id=?", (order["order_id"],))
+                due = timestamp(pickup["accept_ts"]) + pd.Timedelta(seconds=(pickup.get("pickup_s") or 0) + order["trip_duration_s"]) if pickup.get("accept_ts") else None
+                card = {**(json.loads(display[0]["payload"]) if display else {}),
+                        "order_id": order["order_id"], "status": "accepted",
+                        "from_zone": order["from_zone"], "to_zone": order["to_zone"],
+                        "offered_price": price, "pickup_km": km, "pickup_minutes": minutes,
+                        "trip_distance_km": order["trip_distance_m"] / 1000,
+                        "trip_minutes": order["trip_duration_s"] / 60,
+                        "estimated_dropoff_ts": str(due) if due is not None else None,
+                        "ai_recommended_price": None, "ai_price_delta": None,
+                        "profitable": bool(net is not None and net > 0 and hourly is not None and hourly >= profile.minimum_net_per_hour and km <= profile.max_pickup_km),
+                        "estimated_net": round(net, 2) if net is not None else None,
+                        "estimated_net_per_busy_hour": round(hourly, 2) if hourly is not None else None,
+                        "simulation": True}
+            return {"session": session, "order": card, "run_id": "legacy"}
 
     def migrate_open_templates(self):
         """Retire only old unaccepted fabricated offers; preserve trips and clock."""
@@ -391,6 +429,7 @@ class DemoRuntime:
                 shift_active_minutes=self.store.activity(driver, now)["active_minutes"],
                 costs_confirmed=profile.costs_confirmed,
                 scenario=row["scenario"],
+                run_id="legacy",
                 simulation=True,
                 notifications_enabled=profile.notifications_enabled,
                 active_order_id=active["order_id"] if active else None,
@@ -776,6 +815,7 @@ def create_demo_app(
     else:
         runtime = DemoRuntime(app, simulated_at)
     app.state.demo = runtime
+    install_trip_tracing(app, runtime)
     app.state.demo_map = DriverMap(runtime)
     app.state.demo_client_seen = {}
     if admin_key:
@@ -813,6 +853,15 @@ def create_demo_app(
     @app.get("/demo/session")
     def session(current=Depends(driver)):
         return runtime.session(current)
+
+    @app.get("/demo/trip-state")
+    def trip_state(current=Depends(driver)):
+        with stage("trip_snapshot"):
+            return runtime.trip_snapshot(current)
+
+    @app.post("/demo/telemetry")
+    def telemetry(request: ClientTripEvents, current=Depends(driver)):
+        return app.state.trip_logs.ingest(current, request.events)
 
     @app.get("/demo/map")
     def driver_map(current=Depends(driver)):
@@ -866,7 +915,8 @@ def create_demo_app(
             raise HTTPException(
                 409, "Смарт-уведомления доступны в воспроизведении архива"
             )
-        return runtime.respond_smart_offer(current, offer_id, request)
+        with stage("smart_reply_runtime"):
+            return runtime.respond_smart_offer(current, offer_id, request)
 
     @app.get("/demo/income")
     def income(current=Depends(driver)):
@@ -878,17 +928,32 @@ def create_demo_app(
 
     @app.post("/demo/orders/{order_id}/accept")
     def accept(order_id: str, request: AcceptRequest, current=Depends(driver)):
-        return runtime.accept(current, identifier(order_id), request.price)
+        with runtime.lock:
+            with stage("accept_runtime"):
+                result = runtime.accept(current, identifier(order_id), request.price)
+            with stage("trip_snapshot"):
+                result["trip_snapshot"] = runtime.trip_snapshot(current, synchronize=False)
+            return result
 
     @app.post("/demo/orders/{order_id}/complete")
     def complete(order_id: str, current=Depends(driver)):
-        return runtime.complete(current, identifier(order_id))
+        with runtime.lock:
+            with stage("complete_runtime"):
+                result = runtime.complete(current, identifier(order_id))
+            with stage("trip_snapshot"):
+                result["trip_snapshot"] = runtime.trip_snapshot(current, synchronize=False)
+            return result
 
     @app.post("/demo/orders/{order_id}/skip")
     def skip_order(order_id: str, current=Depends(driver)):
         if not replay:
             raise HTTPException(409, "Промотка доступна в воспроизведении архива")
-        return runtime.skip(current, identifier(order_id))
+        with runtime.lock:
+            with stage("skip_runtime"):
+                result = runtime.skip(current, identifier(order_id))
+            with stage("trip_snapshot"):
+                result["trip_snapshot"] = runtime.trip_snapshot(current, synchronize=False)
+            return result
 
     @app.post("/demo/scenario")
     def scenario(request: ScenarioRequest, current=Depends(driver)):

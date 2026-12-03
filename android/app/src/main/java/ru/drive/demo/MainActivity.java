@@ -30,6 +30,7 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -63,6 +64,7 @@ public final class MainActivity extends Activity {
     private static final int ORDER_AI = Color.rgb(64,190,246);
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newFixedThreadPool(3);
+    private final ExecutorService actionExecutor = Executors.newFixedThreadPool(2);
     private SharedPreferences preferences;
     private ApiClient api, connectionClient, orderDialogClient;
     private FrameLayout root, bodyFrame, drawer;
@@ -74,6 +76,8 @@ public final class MainActivity extends Activity {
     private final TripScreenState tripScreenState = new TripScreenState();
     private ActiveTripView activeTripView;
     private JSONObject pendingTripOrder;
+    private TripTrace pendingTripTrace;
+    private boolean tripRefreshing;
     private boolean detailQueued;
     private JSONObject session = new JSONObject(), income = new JSONObject();
     private JSONArray orders = new JSONArray();
@@ -103,7 +107,7 @@ public final class MainActivity extends Activity {
     private static final String MICROPHONE_BLOCKED = "Android отключил запись. Освободите микрофон или завершите звонок.";
     private static final int MICROPHONE_PERMISSION = 42;
     private volatile int generation = 0;
-    private int stateRevision;
+    private volatile int stateRevision;
     private int tab = 0;
     private long lastNotification = 0;
     private String errorText = "", selectedOrder = "";
@@ -254,7 +258,7 @@ public final class MainActivity extends Activity {
         voiceBusy = false; listeningForQuestion = false;
         updateVoiceViews();
         generation++;
-        refreshing = false; polling = false; notificationsUpdating = false; tripSkipping = false; zoneUpdating = false; orderSubmitting = false;
+        refreshing = false; tripRefreshing = false; polling = false; notificationsUpdating = false; tripSkipping = false; zoneUpdating = false; orderSubmitting = false;
         handler.removeCallbacks(pollTask);
         handler.removeCallbacks(smartPollTask);
         smartPolling = false;
@@ -269,7 +273,7 @@ public final class MainActivity extends Activity {
         mapLoading = false;
         super.onStop();
     }
-    @Override protected void onDestroy() { voice.close(); executor.shutdownNow(); super.onDestroy(); }
+    @Override protected void onDestroy() { voice.close(); executor.shutdownNow(); actionExecutor.shutdownNow(); super.onDestroy(); }
     @Override protected void onSaveInstanceState(Bundle state) { state.putInt("tab", tab); super.onSaveInstanceState(state); }
     @Override public void onBackPressed() {
         if (drawer != null) { root.removeView(drawer); drawer = null; return; }
@@ -282,24 +286,122 @@ public final class MainActivity extends Activity {
 
     private interface Done<T> { void accept(T result); }
     private <T> void work(Callable<T> task, Done<T> done, Done<Exception> failure) {
+        workOn(executor, null, task, done, failure);
+    }
+    private <T> void actionWork(TripTrace trace, Callable<T> task, Done<T> done, Done<Exception> failure) {
+        workOn(actionExecutor, trace, task, done, failure);
+    }
+    private <T> void workOn(ExecutorService pool, TripTrace trace, Callable<T> task, Done<T> done, Done<Exception> failure) {
+        if (trace != null) trace.mark("worker_queued", "");
         final int current = generation;
-        executor.submit(() -> {
-            if (!visible || current != generation) return;
+        pool.submit(() -> {
+            if (!visible || current != generation) { if (trace != null) trace.mark("request_cancelled", "Приложение или подключение изменилось"); return; }
+            if (trace != null) trace.mark("worker_started", "");
             try {
                 T result = task.call();
-                handler.post(() -> { if (visible && !isFinishing() && current == generation) done.accept(result); });
+                handler.post(() -> {
+                    if (visible && !isFinishing() && current == generation) {
+                        if (trace != null) trace.mark("callback_received", "");
+                        done.accept(result);
+                    } else if (trace != null) trace.mark("response_discarded", "Экран больше не активен");
+                });
             } catch (Exception error) {
+                if (trace != null) trace.mark("request_failed", error.getClass().getSimpleName());
                 handler.post(() -> { if (visible && !isFinishing() && current == generation) failure.accept(error); });
             }
         });
     }
 
+    private TripTrace tripTrace(String operation, String orderId) {
+        return api == null ? null : api.trace(session.optString("run_id"), orderId, operation);
+    }
+
+    /** A local frame milestone, independent of server clock and simulation speed. */
+    private void markTripFrame(TripTrace trace, String stage) {
+        markViewFrame(trace, stage, screen);
+    }
+    private void markViewFrame(TripTrace trace, String stage, View target) {
+        if (trace == null || target == null) return;
+        ViewTreeObserver observer = target.getViewTreeObserver();
+        observer.addOnDrawListener(new ViewTreeObserver.OnDrawListener() {
+            boolean recorded;
+            @Override public void onDraw() {
+                if (recorded) return;
+                recorded = true;
+                trace.mark(stage, "Кадр интерфейса подготовлен");
+                handler.post(() -> { if (observer.isAlive()) observer.removeOnDrawListener(this); });
+            }
+        });
+        target.invalidate();
+    }
+
+    private boolean applyTripSnapshot(JSONObject snapshot, String expectedRun) {
+        if (snapshot == null) return false;
+        JSONObject freshSession = snapshot.optJSONObject("session"), active = snapshot.optJSONObject("order");
+        if (freshSession == null || !freshSession.optString("driver_id").equals(session.optString("driver_id"))) return false;
+        if (active != null && !"accepted".equals(active.optString("status"))) return false;
+        if (!tripScreenState.applyAtomicSnapshot(expectedRun, snapshot.optString("run_id"), freshSession.optString("run_id"),
+                freshSession.optString("status"), freshSession.optString("active_order_id"), active == null ? "" : active.optString("order_id"))) return false;
+        JSONArray updated = new JSONArray();
+        if (active != null) updated.put(active);
+        for (int i = 0; i < orders.length(); i++) {
+            JSONObject item = orders.optJSONObject(i);
+            if (item != null && !"accepted".equals(item.optString("status"))
+                    && (active == null || !active.optString("order_id").equals(item.optString("order_id")))) updated.put(item);
+        }
+        session = freshSession; orders = updated; pendingTripOrder = null;
+        connected = true; errorText = "";
+        ordersSimulatedAt = session.optString("simulated_at");
+        if (session.isNull("queued_order_id")) queuedOrder = null;
+        saveTripCache();
+        render();
+        if (pendingTripTrace != null) { markTripFrame(pendingTripTrace, "trip_screen_ready"); pendingTripTrace = null; }
+        return true;
+    }
+
+    /** Active-trip state must not wait behind full feed or income refreshes. */
+    private void refreshTrip() {
+        if (api == null || tripRefreshing || orderSubmitting || tripSkipping || smartSubmitting || zoneUpdating || notificationsUpdating) return;
+        tripRefreshing = true;
+        final int revision = stateRevision;
+        final String run = session.optString("run_id");
+        ApiClient client = api;
+        TripTrace trace = pendingTripTrace;
+        actionWork(trace, () -> client.traced(trace).get("/demo/trip-state"), result -> {
+            tripRefreshing = false;
+            if (revision != stateRevision || client != api) { refresh(); return; }
+            if (!run.equals(result.optString("run_id"))) {
+                stateRevision++; clearSessionViews(); tripScreenState.beginMutation(); refreshFull(); return;
+            }
+            if (!applyTripSnapshot(result, run)) { handler.postDelayed(this::refresh, 600); return; }
+            updateOrderDetails(); updateSmartMap(); loadCityMap(false); ensureVoiceStarted(true);
+            if (!tripScreenState.isLocked()) refreshFull();
+        }, error -> {
+            tripRefreshing = false;
+            if (revision != stateRevision || client != api) { refresh(); return; }
+            // Older servers can still reconcile through the full snapshot.
+            if (error instanceof ApiClient.ApiException && ((ApiClient.ApiException)error).status == 404) { refreshFull(); return; }
+            connected = false; errorText = readable(error); render(); updateOrderDetails();
+        });
+    }
+
     private void refresh() {
+        if (tripScreenState.isLocked()) { refreshTrip(); return; }
+        refreshFull();
+    }
+    private void refreshFull() {
         if (api == null || refreshing || notificationsUpdating || tripSkipping || zoneUpdating || orderSubmitting || smartSubmitting) return;
         refreshing = true;
         final int revision = stateRevision;
         ApiClient client = api;
-        work(() -> new JSONObject[]{client.get("/demo/session"), client.get("/demo/orders"), client.get("/demo/income")}, result -> {
+        work(() -> {
+            if (revision != stateRevision) return null;
+            JSONObject freshSession = client.get("/demo/session");
+            if (revision != stateRevision) return null;
+            JSONObject freshOrders = client.get("/demo/orders");
+            if (revision != stateRevision) return null;
+            return new JSONObject[]{freshSession, freshOrders, client.get("/demo/income")};
+        }, result -> {
             if (revision != stateRevision) { refreshing = false; refresh(); return; }
             String sessionRun = result[0].optString("run_id"), ordersRun = result[1].optString("run_id"), incomeRun = result[2].optString("run_id");
             if ((!sessionRun.isEmpty() && !ordersRun.isEmpty() && !sessionRun.equals(ordersRun))
@@ -333,6 +435,7 @@ public final class MainActivity extends Activity {
             saveTripCache();
             if (tripScreenState.isLocked() && orderDetailsDialog != null && !detailQueued) closeOrderDetails();
             if (drawer == null) render();
+            if (pendingTripTrace != null) { markTripFrame(pendingTripTrace, "trip_screen_ready"); pendingTripTrace = null; }
             updateOrderDetails(); updateSmartMap();
             loadCityMap(false);
             ensureVoiceStarted(true);
@@ -642,9 +745,10 @@ public final class MainActivity extends Activity {
         smartSubmitting = true; stateRevision++;
         closeSmartPriceDialog(); stopSpeechPlayback(); voice.pauseRecognition();
         String id = smartOffer.optString("id"), runId = smartOffer.optString("run_id"); ApiClient client = api;
+        TripTrace trace = tripTrace("smart_reply", session.optString("active_order_id"));
         setSmartControlsEnabled(smartActions, false);
         if (smartVoicePanel != null) smartVoicePanel.setState("Запрос принят", smartReplyCaption(reply), SmartVoiceView.State.ACCEPTED);
-        work(() -> client.post("/demo/smart-offer/" + id + "/respond", reply), result -> {
+        actionWork(trace, () -> client.traced(trace).post("/demo/smart-offer/" + id + "/respond", reply), result -> {
             if (client != api || !runId.equals(session.optString("run_id"))) return;
             stateRevision++;
             if ("clarify".equals(result.optString("status"))) {
@@ -658,6 +762,7 @@ public final class MainActivity extends Activity {
             if (smartOffer != null && smartOffer.optString("id").equals(id)) closeSmartOffer();
             if (result.optJSONObject("queued_order") != null) queuedOrder = result.optJSONObject("queued_order");
             saveTripCache(); updateActiveTrip();
+            markTripFrame(trace, "response_shown");
             toast("queued".equals(result.optString("status")) ? "Следующий заказ закреплён за вами" : "Заказ пропущен");
             refresh();
         }, error -> {
@@ -1406,6 +1511,9 @@ public final class MainActivity extends Activity {
         if (price != null && !validOfferPrice(price)) { toast("Эта ставка недоступна"); return; }
         final JSONObject latest = findOrder(order.optString("order_id"));
         final String orderId = latest.optString("order_id");
+        final String runId = session.optString("run_id");
+        final TripTrace trace = tripTrace("accept", orderId);
+        pendingTripTrace = trace;
         stateRevision++;
         orderSubmitting = true; tripScreenState.beginMutation(); pendingTripOrder = latest;
         selectedOrder = orderId;
@@ -1414,9 +1522,16 @@ public final class MainActivity extends Activity {
         closeOrderDetails(); closeSheet();
         holdVoice("Принимаем заказ…");
         render();
+        markTripFrame(trace, "trip_screen_pending");
         ApiClient client = api;
-        work(() -> client.post("/demo/orders/" + orderId + "/accept", price == null ? new JSONObject() : obj("price", price)), result -> {
+        actionWork(trace, () -> client.traced(trace).post("/demo/orders/" + orderId + "/accept", price == null ? new JSONObject() : obj("price", price)), result -> {
+            if (client != api || !runId.equals(session.optString("run_id"))) return;
             orderSubmitting = false; stateRevision++; tripScreenState.beginMutation();
+            if (applyTripSnapshot(result.optJSONObject("trip_snapshot"), runId)) {
+                resumeVoice();
+                toast(price == null ? "Заказ принят в демонстрации" : "Ваша ставка принята в демонстрации");
+                return;
+            }
             try { pendingTripOrder = new JSONObject(latest.toString()); } catch (Exception ignored) { pendingTripOrder = latest; }
             put(pendingTripOrder, "status", "accepted");
             put(pendingTripOrder, "offered_price", result.optDouble("accepted_price", price == null ? latest.optDouble("offered_price") : price));
@@ -1514,10 +1629,16 @@ public final class MainActivity extends Activity {
         JSONObject latest = findOrder(orderId);
         if (latest == null || !"accepted".equals(latest.optString("status"))) { refresh(); return; }
         stateRevision++; tripSkipping = true; tripScreenState.beginMutation();
+        final String runId = session.optString("run_id");
+        final TripTrace trace = tripTrace("complete", orderId); pendingTripTrace = trace;
         stopSpeechPlayback(); holdVoice("Завершаем поездку…"); updateActiveTrip();
         ApiClient client = api;
-        work(() -> client.post("/demo/orders/" + orderId + "/complete", new JSONObject()), result -> {
-            tripSkipping = false; stateRevision++; closeOrderDetails(); updateActiveTrip(); refresh(); resumeVoice(); toast("Поездка завершена");
+        actionWork(trace, () -> client.traced(trace).post("/demo/orders/" + orderId + "/complete", new JSONObject()), result -> {
+            if (client != api || !runId.equals(session.optString("run_id"))) return;
+            tripSkipping = false; stateRevision++; closeOrderDetails();
+            if (!applyTripSnapshot(result.optJSONObject("trip_snapshot"), runId)) { updateActiveTrip(); refresh(); }
+            else if (!tripScreenState.isLocked()) refresh();
+            resumeVoice(); toast("Поездка завершена");
         }, error -> { tripSkipping = false; stateRevision++; updateActiveTrip(); refresh(); resumeVoice(); showError(readable(error)); });
     }
     private void skipToSmartOffer(JSONObject order) {
@@ -1525,13 +1646,19 @@ public final class MainActivity extends Activity {
         stateRevision++;
         tripSkipping = true;
         tripScreenState.beginMutation();
+        final String runId = session.optString("run_id");
+        final TripTrace trace = tripTrace("skip", order.optString("order_id")); pendingTripTrace = trace;
         stopSpeechPlayback(); holdVoice("Переходим к смарт-уведомлению…"); render(); updateOrderDetails();
         ApiClient client = api;
-        work(() -> client.post("/demo/orders/" + order.optString("order_id") + "/skip", new JSONObject()), result -> {
+        actionWork(trace, () -> client.traced(trace).post("/demo/orders/" + order.optString("order_id") + "/skip", new JSONObject()), result -> {
+            if (client != api || !runId.equals(session.optString("run_id"))) return;
             tripSkipping = false;
+            stateRevision++;
             put(session, "simulated_at", result.optString("simulated_at"));
             JSONObject offer = result.optJSONObject("smart_offer");
-            closeOrderDetails(); render(); refresh();
+            closeOrderDetails();
+            if (!applyTripSnapshot(result.optJSONObject("trip_snapshot"), runId)) { render(); refresh(); }
+            else if (!tripScreenState.isLocked()) refresh();
             if ("smart_offer".equals(result.optString("outcome")) && offer != null) {
                 showSmartOffer(offer);
             } else {
@@ -1573,7 +1700,7 @@ public final class MainActivity extends Activity {
             work(() -> client.post("/demo/connect", obj("driver_id", driverId, "pairing_code", pairing)), result -> {
                 String token = result.optString("access_token");
                 if (token.isEmpty()) { message.setText("Сервер не выдал токен"); dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true); return; }
-                generation++; lastNotification = 0; refreshing = false; polling = false;
+                generation++; lastNotification = 0; refreshing = false; tripRefreshing = false; polling = false;
                 tripSkipping = false; notificationsUpdating = false; zoneUpdating = false; smartPolling = false; orderSubmitting = false;
                 clearSessionViews();
                 mapLayout = null; mapClient = null; mapError = ""; mapLoading = false;
@@ -1818,11 +1945,16 @@ public final class MainActivity extends Activity {
     }
     private void requestAdvice(JSONObject body) {
         if (!requireConnection()) return;
+        String contextOrder = body.optString("order_id", session.optString("active_order_id"));
+        TripTrace trace = tripTrace("assistant", contextOrder);
         holdVoice("Рассчитываем рекомендацию • распознавание на паузе");
         LinearLayout loading = column(); loading.setPadding(dp(24), dp(30), dp(24), dp(30));
         sheetHeading(loading, "Рассчитываем рекомендацию", "Учитываем спрос, район и ваши условия"); openSheet(loading);
         Dialog pending = currentSheet; ApiClient client = api;
-        work(() -> client.post("/me/assistant", body), result -> { if (pending.isShowing()) showResult(result, body); }, error -> {
+        workOn(executor, trace, () -> client.traced(trace).post("/me/assistant", body), result -> {
+            if (pending.isShowing()) showResult(result, body, trace);
+            else if (trace != null) trace.mark("response_discarded", "Окно запроса закрыто");
+        }, error -> {
             if (!pending.isShowing()) return;
             LinearLayout failed = column(); failed.setPadding(dp(24), dp(24), dp(24), dp(24));
             sheetHeading(failed, "Не удалось получить ответ", readable(error));
@@ -1830,7 +1962,7 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void showResult(JSONObject result, JSONObject request) {
+    private void showResult(JSONObject result, JSONObject request, TripTrace trace) {
         if (smartDialog != null) return;
         holdVoice("Готовим голосовой ответ • распознавание на паузе");
         LinearLayout panel = column(); panel.setId(R.id.assistant_result); panel.setPadding(dp(22), dp(20), dp(22), dp(24));
@@ -1911,7 +2043,7 @@ public final class MainActivity extends Activity {
         TextView audio = button("▶  Прослушать ответ", SURFACE, CYAN, null);
         audio.setId(R.id.audio_play);
         JSONObject speech = obj("text", result.optString("speech_text", "Рекомендация рассчитана"));
-        audio.setOnClickListener(v -> playAudio(speech, audio)); panel.addView(audio);
+        audio.setOnClickListener(v -> playAudio(speech, audio, trace)); panel.addView(audio);
         if (result.has("recommendation_id")) panel.addView(button("Учесть рекомендацию", CYAN, CARD, v -> {
             mutate("/me/recommendations/" + result.optString("recommendation_id") + "/feedback", obj("decision", "accepted"), value -> { v.setEnabled(false); ((TextView)v).setText("Рекомендация отмечена"); });
         }));
@@ -1921,25 +2053,37 @@ public final class MainActivity extends Activity {
         String warning = session.optString("model_warning"); if (!warning.isEmpty() && !warning.equals("null")) all.append(warning);
         if (all.length() == 0) all.append("Прогноз основан на исторических данных и текущем состоянии. Указанные расходы пока условные.");
         details.setText(all.toString()); panel.addView(button("Как рассчитано и ограничения", CARD, MUTED, v -> details.setVisibility(details.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE))); panel.addView(details);
-        panel.addView(button("Готово", SURFACE, TEXT, v -> closeSheet())); openSheet(panel); playAudio(speech, audio);
+        panel.addView(button("Готово", SURFACE, TEXT, v -> closeSheet())); openSheet(panel);
+        if (currentSheet != null && currentSheet.getWindow() != null)
+            markViewFrame(trace, "response_shown", currentSheet.getWindow().getDecorView());
+        playAudio(speech, audio, trace);
     }
 
     private JSONObject findOrder(String id) { for (int i = 0; i < orders.length(); i++) { JSONObject item = orders.optJSONObject(i); if (item != null && item.optString("order_id").equals(id)) return item; } return null; }
-    private void playAudio(JSONObject request, TextView button) {
+    private void playAudio(JSONObject request, TextView button, TripTrace trace) {
         if (player != null || audioPending) { stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Прослушать ответ"); resumeVoice(); return; }
         holdVoice("Голосовой ответ • распознавание на паузе");
         audioPending = true;
         final int attempt = ++audioGeneration;
         button.setEnabled(false); button.setText("Готовим голосовой ответ…"); ApiClient client = api; Dialog sheet = currentSheet;
-        work(() -> client.audio(request), wav -> {
+        if (trace != null) trace.mark("speech_requested", "");
+        work(() -> client.traced(trace).audio(request), wav -> {
             if (attempt != audioGeneration || sheet != currentSheet || !sheet.isShowing()) return;
             try {
                 releaseAudio(); File file = File.createTempFile("assistant-", ".wav", getCacheDir()); audioFile = file;
                 try (FileOutputStream stream = new FileOutputStream(file)) { stream.write(wav); }
                 player = new MediaPlayer(); player.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
                 player.setDataSource(file.getAbsolutePath());
-                player.setOnPreparedListener(media -> { if (player == media && attempt == audioGeneration) { audioPending = false; media.start(); button.setEnabled(true); button.setText("■  Остановить"); } });
-                player.setOnCompletionListener(media -> { if (player != media) return; stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Прослушать ответ"); resumeVoice(); });
+                player.setOnPreparedListener(media -> { if (player == media && attempt == audioGeneration) {
+                    audioPending = false; media.start();
+                    if (trace != null) trace.mark("speech_started", "");
+                    button.setEnabled(true); button.setText("■  Остановить");
+                } });
+                player.setOnCompletionListener(media -> {
+                    if (player != media) return;
+                    if (trace != null) trace.mark("speech_finished", "");
+                    stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Прослушать ответ"); resumeVoice();
+                });
                 player.setOnErrorListener((media, what, extra) -> { if (player != media) return true; stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Повторить озвучивание"); toast("Не удалось воспроизвести звук"); resumeVoice(); return true; });
                 player.prepareAsync();
             } catch (Exception error) { stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Повторить озвучивание"); toast(readable(error)); resumeVoice(); }
@@ -2022,7 +2166,7 @@ public final class MainActivity extends Activity {
     /** Never display orders from the previous pairing or from a mixed simulation snapshot. */
     private void clearSessionViews() {
         connected = false; errorText = "";
-        tripScreenState.reset(); pendingTripOrder = null; activeTripView = null;
+        tripScreenState.reset(); pendingTripOrder = null; pendingTripTrace = null; activeTripView = null;
         voice.stop(); stopSpeechPlayback();
         if (orderDialog != null) orderDialog.dismiss();
         closeOrderDetails(); closeSmartOffer(); dismissSheet();

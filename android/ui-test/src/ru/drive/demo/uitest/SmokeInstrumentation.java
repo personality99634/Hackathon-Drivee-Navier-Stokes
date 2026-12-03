@@ -33,6 +33,7 @@ public final class SmokeInstrumentation extends Instrumentation {
     private final JSONArray screenshots = new JSONArray();
     private long started;
     private int screenshotIndex;
+    private LatencyGateProxy latencyProxy;
 
     @Override public void onCreate(Bundle args) { super.onCreate(args); arguments = args == null ? new Bundle() : args; start(); }
     @Override public void onStart() {
@@ -42,9 +43,14 @@ public final class SmokeInstrumentation extends Instrumentation {
         boolean success = false;
         try {
             String server = arguments.getString("server", "http://10.0.2.2:8000");
+            String upstream = server;
             String pairing = arguments.getString("pairingcode", "");
             String driver = arguments.getString("driver", "23357");
             if (pairing.isEmpty()) throw new IllegalArgumentException("Supply -e pairingcode with the server pairing code");
+            if ("true".equals(arguments.getString("latency", "false"))) {
+                latencyProxy = new LatencyGateProxy(server);
+                server = latencyProxy.address();
+            }
             directory = new File(getTargetContext().getExternalFilesDir(null), "ui-smoke");
             if (!directory.exists() && !directory.mkdirs()) throw new IllegalStateException("Cannot create screenshot directory");
             automation = getUiAutomation();
@@ -63,6 +69,11 @@ public final class SmokeInstrumentation extends Instrumentation {
             await(() -> findId("orders_tab") != null && findId("server_input") == null && !textOfId("demo_status").contains("Нет соединения")
                     && findText("Доступные заказы", false) != null, 45000, "Connection failed");
             pass("paired_real_server"); screenshot("orders");
+            if (latencyProxy != null) {
+                testAcceptanceLatency(latencyProxy, upstream, pairing, driver);
+                success = true;
+                return;
+            }
             assertOrderFeed(); pass("all_orders_sorted_by_pickup_distance");
             assertNavigationCentered(); pass("orders_navigation_glyphs_centered");
             assertNotificationSwitch(); pass("notification_toggle_independent_from_trip");
@@ -148,10 +159,15 @@ public final class SmokeInstrumentation extends Instrumentation {
             try { report.put("error", error.getClass().getSimpleName() + ": " + error.getMessage()); screenshot("failure"); dumpTree(); }
             catch (Exception ignored) { }
         } finally {
+            if (latencyProxy != null) {
+                if (activity != null) runOnMainSync(() -> activity.finish());
+                latencyProxy.close();
+            }
             try {
                 report.put("success", success).put("checks", checks).put("screenshots", screenshots)
                         .put("elapsed_ms", SystemClock.elapsedRealtime() - started)
-                        .put("method", "Android Instrumentation + UiAutomation, actual APK and real local model API")
+                        .put("method", latencyProxy == null ? "Android Instrumentation + UiAutomation, actual APK and real local model API"
+                                : "Android Instrumentation + UiAutomation, real API through latch-controlled loopback proxy")
                         .put("screenshots_directory", directory == null ? JSONObject.NULL : directory.getAbsolutePath());
                 if (directory != null) write(new File(directory, "result.json"), report.toString(2));
                 output.putString("result_json", report.toString());
@@ -163,6 +179,93 @@ public final class SmokeInstrumentation extends Instrumentation {
 
     private void quick(String action, String title, String name) throws Exception {
         clickId("voice_activation_indicator"); clickText(action, true); awaitResult(title); pass(name); screenshot("assistant_" + name); back();
+    }
+
+    /** This mode needs only one real available order, and performs no model/assistant requests. */
+    private void testAcceptanceLatency(LatencyGateProxy proxy, String upstream, String pairing, String driver) throws Exception {
+        AccessibilityNodeInfo notification = findId("status_button");
+        assertTrue(notification != null && notification.isCheckable(), "Latency fixture needs the available-order feed");
+        boolean notificationsWereEnabled = notification.isChecked();
+        if (!notificationsWereEnabled) {
+            clickId("status_button");
+            await(() -> findId("status_button") != null && findId("status_button").isEnabled()
+                    && findId("status_button").isChecked(), 8000, "Could not enable notification polling for latency fixture");
+        }
+        clickId("voice_activation_indicator");
+        boolean voiceWasEnabled = textOfId("voice_toggle").equals("Выключить микрофон");
+        if (voiceWasEnabled) clickId("voice_toggle");
+        back();
+
+        proxy.arm(); clickId("refresh_button");
+        await(() -> proxy.backgroundHeld() || proxy.failure != null, 9000,
+                "Fixture did not hold income + smart-offer + notifications; pause the real CSV run with an available order");
+        assertTrue(proxy.failure == null, "Latency proxy failed: " + proxy.failure);
+        assertTrue(proxy.backgroundHeld(), "Three background workers were not occupied");
+        pass("three_background_http_workers_held_before_acceptance");
+        openFirstOrder("available_orders");
+        AccessibilityNodeInfo accept = findId("order_actions_accept");
+        assertTrue(accept != null && accept.isEnabled(), "Real test order cannot be accepted");
+        String price = textOfId("order_actions_accept");
+        click(accept);
+        await(() -> proxy.acceptDeliveredNanos != 0 || proxy.failure != null, 3000,
+                "Accept request waited behind occupied background workers");
+        assertTrue(proxy.failure == null, "Latency proxy failed: " + proxy.failure);
+        JSONObject snapshot = proxy.acceptedResponse == null ? null : proxy.acceptedResponse.optJSONObject("trip_snapshot");
+        assertTrue(snapshot != null && snapshot.optJSONObject("order") != null,
+                "Test server must supply a real accepted trip_snapshot");
+        await(this::tripActionsReady, 3000, "Accepted snapshot did not enable trip controls while background responses remained blocked");
+        long responseToReadyMs = (System.nanoTime() - proxy.acceptDeliveredNanos) / 1000000;
+        assertTrue(responseToReadyMs <= 3000, "Accepted response took " + responseToReadyMs + " ms to enable trip controls");
+        assertTrue(proxy.backgroundHeld() && proxy.acceptedRequests.get() == 1,
+                "Acceptance succeeded only after releasing background traffic, or submitted twice");
+        assertActiveTrip(price);
+        checks.put(new JSONObject().put("name", "accept_snapshot_enables_trip_before_background_release")
+                .put("status", "passed").put("response_to_ready_ms", responseToReadyMs));
+        screenshot("trip_ready_with_income_and_polls_held");
+
+        // The held full poll contains the real pre-accept session + open card. Keep fresh
+        // trip-state responses blocked, so they cannot conceal a stale-response rollback.
+        proxy.releaseBackground();
+        await(() -> proxy.staleResponsesDelivered() || proxy.failure != null, 2000, "Stale background responses were not delivered");
+        await(() -> proxy.tripHeld() || proxy.failure != null, 2500, "Stale full poll was not reconciled through the independent trip-state request");
+        assertTrue(proxy.failure == null, "Latency proxy failed: " + proxy.failure);
+        long observeUntil = SystemClock.elapsedRealtime() + 600;
+        do {
+            assertTrue(tripActionsReady(), "Stale full poll rolled the accepted trip back to pending/feed");
+            pause(30);
+        } while (SystemClock.elapsedRealtime() < observeUntil);
+        assertActiveTrip(price); pass("stale_full_poll_cannot_undo_accepted_snapshot");
+        screenshot("trip_preserved_after_stale_full_poll");
+
+        // Complete the real test trip and restore the direct server URL before closing the proxy.
+        proxy.releaseAll(); clickId("active_trip_complete");
+        await(() -> findId("active_trip_screen") == null && findId("orders_tab") != null, 8000,
+                "Latency fixture cleanup could not complete its test trip");
+        if (!notificationsWereEnabled) {
+            clickId("status_button");
+            await(() -> findId("status_button") != null && findId("status_button").isEnabled()
+                    && !findId("status_button").isChecked(), 8000, "Could not restore notification preference");
+        }
+        if (voiceWasEnabled) { clickId("voice_activation_indicator"); clickId("voice_toggle"); back(); }
+        clickId("settings_button"); clickText("Подключение к компьютеру", true);
+        setText("server_input", upstream); setText("pairing_input", pairing); setText("driver_input", driver);
+        clickId("connect_button");
+        await(() -> findId("server_input") == null && findId("orders_tab") != null, 8000,
+                "Could not restore the direct test-server connection");
+        pass("latency_fixture_completed_trip_and_restored_direct_connection");
+    }
+
+    private boolean tripActionsReady() {
+        final boolean[] ready = new boolean[1];
+        runOnMainSync(() -> {
+            View trip = activity.findViewById(resource("active_trip_screen"));
+            View complete = activity.findViewById(resource("active_trip_complete"));
+            View skip = activity.findViewById(resource("trip_skip"));
+            ready[0] = trip != null && trip.isShown() && trip.isLaidOut() && complete != null
+                    && complete.isEnabled() && (skip == null || !skip.isShown() || skip.isEnabled())
+                    && activity.findViewById(resource("orders_tab")) == null;
+        });
+        return ready[0];
     }
     private void assertOrderFeed() throws Exception {
         final Throwable[] failure = new Throwable[1];

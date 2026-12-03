@@ -21,10 +21,27 @@ final class ApiClient {
     }
     private final String base;
     private final String token;
-    private final Set<HttpURLConnection> connections = ConcurrentHashMap.newKeySet();
+    private final Set<HttpURLConnection> connections;
+    private final TripTrace.Reporter telemetry;
+    private final TripTrace trace;
     private volatile boolean closed;
 
-    ApiClient(String base, String token) { this.base = base; this.token = token; }
+    ApiClient(String base, String token) {
+        this.base = base; this.token = token; connections = ConcurrentHashMap.newKeySet();
+        trace = null; telemetry = new TripTrace.Reporter(this);
+    }
+    private ApiClient(ApiClient parent, TripTrace trace) {
+        base = parent.base; token = parent.token; connections = parent.connections;
+        telemetry = parent.telemetry; this.trace = trace;
+    }
+    ApiClient traced(TripTrace trace) { return trace == null ? this : new ApiClient(this, trace); }
+    TripTrace trace(String run, String order, String operation) {
+        if (run.isEmpty() || order.isEmpty() || "null".equals(order)) return null;
+        return new TripTrace(run, order, operation, telemetry);
+    }
+    void telemetry(JSONObject batch) throws Exception {
+        request("POST", "/demo/telemetry", batch.toString().getBytes(StandardCharsets.UTF_8), "application/json", 4000);
+    }
     void cancelAll() {
         synchronized (connections) {
             for (HttpURLConnection connection : connections) connection.disconnect();
@@ -49,7 +66,9 @@ final class ApiClient {
     JSONObject get(String path) throws Exception { return json("GET", path, null); }
     JSONObject post(String path, JSONObject body) throws Exception { return json("POST", path, body); }
     private JSONObject json(String method, String path, JSONObject body) throws Exception {
-        return new JSONObject(new String(request(method, path, body), StandardCharsets.UTF_8));
+        JSONObject result = new JSONObject(new String(request(method, path, body), StandardCharsets.UTF_8));
+        if (trace != null) trace.mark("response_parsed", method + " " + path);
+        return result;
     }
     byte[] audio(JSONObject body) throws Exception { return request("POST", "/me/speech", body); }
 
@@ -73,6 +92,8 @@ final class ApiClient {
                 "application/json; charset=utf-8", 90000);
     }
     private byte[] request(String method, String path, byte[] bytes, String contentType, int timeout) throws Exception {
+        long began = System.nanoTime();
+        if (trace != null) trace.mark("http_started", method + " " + path);
         HttpURLConnection connection = (HttpURLConnection) new URL(base + path).openConnection();
         synchronized (connections) {
             if (closed) { connection.disconnect(); throw new InterruptedIOException("Передача голоса остановлена"); }
@@ -84,6 +105,11 @@ final class ApiClient {
             connection.setReadTimeout(timeout);
             connection.setInstanceFollowRedirects(false);
             connection.setRequestProperty("Accept", "application/json, audio/wav");
+            if (trace != null) {
+                connection.setRequestProperty("X-Trace-Id", trace.id);
+                connection.setRequestProperty("X-Trip-Order-Id", trace.orderId);
+                connection.setRequestProperty("X-Simulation-Run-Id", trace.runId);
+            }
             if (!token.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + token);
             if (bytes != null) {
                 connection.setDoOutput(true);
@@ -96,6 +122,8 @@ final class ApiClient {
             int status = connection.getResponseCode();
             InputStream stream = status >= 200 && status < 300 ? connection.getInputStream() : connection.getErrorStream();
             byte[] content = read(stream);
+            if (trace != null) trace.mark("http_response_received", method + " " + path,
+                    (System.nanoTime() - began) / 1_000_000.0, status);
             if (closed) throw new InterruptedIOException("Передача голоса остановлена");
             if (status < 200 || status >= 300) {
                 String message = "Сервер ответил " + status;
@@ -111,6 +139,11 @@ final class ApiClient {
                 throw new ApiException(status, message);
             }
             return content;
+        } catch (Exception error) {
+            if (trace != null) trace.mark("http_failed", error.getClass().getSimpleName(),
+                    (System.nanoTime() - began) / 1_000_000.0,
+                    error instanceof ApiException ? ((ApiException)error).status : null);
+            throw error;
         } finally { connections.remove(connection); connection.disconnect(); }
     }
     private static byte[] read(InputStream input) throws Exception {

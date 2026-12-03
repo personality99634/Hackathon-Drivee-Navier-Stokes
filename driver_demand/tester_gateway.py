@@ -27,10 +27,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 MAX_BODY = 128 * 1024
 CLIENT_ROUTES = {
     "GET": re.compile(
-        r"/(?:demo/(?:session|orders|income|simulation|smart-offer|map)|me/(?:profile|notifications|forecast|reports/\d{4}-\d{2}-\d{2}))"
+        r"/(?:demo/(?:session|orders|income|simulation|smart-offer|map|trip-state)|me/(?:profile|notifications|forecast|reports/\d{4}-\d{2}-\d{2}))"
     ),
     "POST": re.compile(
-        r"/(?:demo/(?:state|notifications|simulation|scenario|orders/\d+/(?:accept|complete|skip)|smart-offer/[A-Za-z0-9_-]{1,128}/respond)|me/(?:assistant(?:/audio)?|speech|state|voice/sessions(?:/[A-Za-z0-9_-]{1,128}/audio)?|recommendations/[A-Za-z0-9_-]{1,128}/feedback|notifications/\d+/ack))"
+        r"/(?:demo/(?:state|notifications|simulation|scenario|telemetry|orders/\d+/(?:accept|complete|skip)|smart-offer/[A-Za-z0-9_-]{1,128}/respond)|me/(?:assistant(?:/audio)?|speech|state|voice/sessions(?:/[A-Za-z0-9_-]{1,128}/audio)?|recommendations/[A-Za-z0-9_-]{1,128}/feedback|notifications/\d+/ack))"
     ),
     "PUT": re.compile(r"/me/profile"),
     "DELETE": re.compile(r"/me/voice/sessions/[A-Za-z0-9_-]{1,128}"),
@@ -62,7 +62,7 @@ def fetch(origin, method, path, query, body, headers):
         allowed = {
             key: value
             for key, value in response.headers.items()
-            if key.lower() in {"content-type", "content-disposition"}
+            if key.lower() in {"content-type", "content-disposition", "x-trace-id"}
         }
         return response.status, data, allowed
 
@@ -190,7 +190,7 @@ def create_gateway(config, sessions_path, *, transport=fetch, stop_callback=None
         headers = {
             k: v
             for k, v in request.headers.items()
-            if k.lower() in {"authorization", "content-type", "accept"}
+            if k.lower() in {"authorization", "content-type", "accept", "x-trace-id", "x-trip-order-id", "x-simulation-run-id"}
         }
         if connecting:
             try:

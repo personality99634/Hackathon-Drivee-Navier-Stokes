@@ -462,6 +462,21 @@ class ReplayRuntime:
             None,
         )
 
+    def trip_snapshot(self, driver, *, synchronize=True):
+        """One clock instant, one owned card; no feed ranking or income report."""
+        with self.lock:
+            if synchronize:
+                self._sync()
+            previous = self._syncing
+            self._syncing = True
+            try:
+                session = self.session(driver)
+                active = self.active_order(driver)
+                card = self._card(driver, active, include_quote=False) if active else None
+                return {"session": session, "order": card, "run_id": self.run_id}
+            finally:
+                self._syncing = previous
+
     def session(self, driver):
         with self.lock:
             self._sync()
@@ -684,7 +699,9 @@ class ReplayRuntime:
 
     def accept(self, driver, order_id, price):
         with self.lock:
-            self._sync()
+            from .trip_logs import stage
+            with stage("city_sync"):
+                self._sync()
             self._require_period_open()
             if self._state(driver)["status"] != "available":
                 raise HTTPException(409, "Водитель уже в поездке или на перерыве")
@@ -699,13 +716,15 @@ class ReplayRuntime:
             if km is None:
                 raise DataError("Неизвестно расстояние подачи")
             try:
-                claim = self.engine.claim(
-                    order_id, driver, price, pickup_km=km, pickup_seconds=minutes * 60
-                )
+                with stage("claim_commit"):
+                    claim = self.engine.claim(
+                        order_id, driver, price, pickup_km=km, pickup_seconds=minutes * 60
+                    )
             except DataError as exc:
                 raise HTTPException(409, str(exc)) from exc
             self._put_state(driver, "on_trip", state["zone"], order_id)
-            self._sync(force=True)
+            with stage("projection_sync"):
+                self._sync(force=True)
             return dict(
                 status="accepted",
                 order_id=order_id,

@@ -195,7 +195,9 @@ def create_backend(
 
     @app.post("/me/assistant")
     def answer(request: AssistantQuery, driver=Depends(current_driver)):
-        return assistant.answer(driver, request)
+        from .trip_logs import stage
+        with stage("assistant_compute"):
+            return assistant.answer(driver, request)
 
     @app.get("/me/forecast")
     def forecast(
@@ -235,7 +237,9 @@ def create_backend(
     @app.post("/me/speech")
     def speak(request: SpeechRequest, driver=Depends(current_driver)):
         # Speak the displayed response exactly; do not rerun recommendations.
-        return speech_response(request.text)
+        from .trip_logs import stage
+        with stage("speech_synthesis"):
+            return speech_response(request.text)
 
     def speech_response(text):
         folder = tempfile.TemporaryDirectory(prefix="driver-audio-")

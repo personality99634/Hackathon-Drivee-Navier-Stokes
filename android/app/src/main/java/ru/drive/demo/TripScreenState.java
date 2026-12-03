@@ -33,6 +33,14 @@ public final class TripScreenState {
         return true;
     }
 
+    /** One authoritative response can settle an action without waiting for any background reads. */
+    public boolean applyAtomicSnapshot(String expectedRun, String snapshotRun, String sessionRun,
+                                       String status, String activeOrderId, String acceptedCardId) {
+        String run = normalized(snapshotRun);
+        if (run.isEmpty() || !run.equals(normalized(expectedRun)) || !run.equals(normalized(sessionRun))) return false;
+        return applySnapshot(status, activeOrderId, acceptedCardId);
+    }
+
     public boolean isLocked() {
         return locked;
     }

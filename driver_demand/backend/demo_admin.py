@@ -72,6 +72,10 @@ def install_admin(app, runtime, key, pairing_code, models):
         if not x_demo_admin_key or not hmac.compare_digest(x_demo_admin_key, key):
             raise HTTPException(401, "Нет доступа к панели управления")
 
+    @app.get("/demo/admin/trips/{order_id}/logs", dependencies=[Depends(operator)], include_in_schema=False)
+    def trip_logs(order_id: str, run_id: str, driver_id: str):
+        return app.state.trip_logs.report(order_id, driver_id, run_id)
+
     @app.get(
         "/demo/admin/snapshot",
         dependencies=[Depends(operator)],

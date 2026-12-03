@@ -18,6 +18,7 @@ from .server_control import ServerController
 from .city_map import archive_for_demo, load_layout
 from .city_map_view import CityMapView
 from .throughput_view import ThroughputView
+from .trip_log_view import TripLogWindow, log_path
 
 
 BG = "#111824"
@@ -660,10 +661,13 @@ class ServerPanel:
         tabs.add(mine, text="Заказы водителей приложения")
         tabs.add(archive, text="Активные поездки из CSV")
         tabs.add(displaced, text="Водители после перехвата")
+        claim_bar = ttk.Frame(mine)
+        claim_bar.pack(fill="x", pady=(0, 8))
         self.claim_caption = self.label(
-            mine, "Перехваты текущего прогона · до 500 последних", muted=True
+            claim_bar, "Перехваты текущего прогона · до 500 последних", muted=True
         )
-        self.claim_caption.pack(anchor="w", pady=(0, 8))
+        self.claim_caption.pack(side="left")
+        self.button(claim_bar, "Подробности / Логи", self.trip_detail).pack(side="right")
         self.claims = Table(
             mine,
             [
@@ -677,13 +681,19 @@ class ServerPanel:
                 ("done", "Завершён", 170),
                 ("archive_driver_id", "Исходный водитель", 150),
             ],
+            details=self.trip_detail,
         )
         self.claims.pack(fill="both", expand=True)
+        self.label(mine, "Двойной щелчок или Enter — этапы запроса, реальные задержки и характеристики поездки.",
+                   muted=True).pack(anchor="w", pady=(8, 0))
+        archive_bar = ttk.Frame(archive)
+        archive_bar.pack(fill="x", pady=(0, 8))
         self.label(
-            archive,
+            archive_bar,
             "Известные активные поездки по архиву · до 500. Координаты машин между событиями неизвестны.",
             muted=True,
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(side="left")
+        self.button(archive_bar, "Подробности / Логи", lambda: self.trip_detail(self.npc.selected(), use_claim_selection=False)).pack(side="right")
         self.npc = Table(
             archive,
             [
@@ -695,6 +705,7 @@ class ServerPanel:
                 ("done", "Завершение по CSV", 180),
                 ("fare", "Цена", 120),
             ],
+            details=lambda row: self.trip_detail(row, use_claim_selection=False),
         )
         self.npc.pack(fill="both", expand=True)
         self.label(
@@ -1060,6 +1071,7 @@ class ServerPanel:
             [
                 dict(
                     r,
+                    run_id=r.get("run_id") or sim.get("run_id"),
                     state_label=STATUS.get(r["status"], r["status"]),
                     fare=money(r["offered_price"]),
                     claimed=stamp(r.get("claimed_ts")),
@@ -1076,6 +1088,7 @@ class ServerPanel:
             [
                 dict(
                     r,
+                    run_id=r.get("run_id") or sim.get("run_id"),
                     fare=money(r["bid_price"]),
                     accepted=stamp(r["accept_ts"]),
                     done=stamp(r["done_ts"]),
@@ -1319,6 +1332,23 @@ class ServerPanel:
             muted=True,
         ).pack(anchor="w", pady=(12, 0))
         return window
+
+    def trip_detail(self, row=None, use_claim_selection=True):
+        if row is None and use_claim_selection:
+            row = self.claims.selected()
+        if not row:
+            messagebox.showinfo("Выберите поездку", "Выберите заказ в таблице поездок.", parent=self.root)
+            return
+        run_id = (self.snapshot or {}).get("simulation", {}).get("run_id", "")
+        try:
+            path, identity = log_path(row, run_id)
+        except ValueError as error:
+            messagebox.showinfo("Не удалось определить поездку", str(error), parent=self.root)
+            return
+        selected = {key: value for key, value in row.items()
+                    if key not in {"state_label", "fare", "claimed", "done", "accepted"}}
+        selected.update(identity)
+        return TripLogWindow(self.root, lambda: self.controller.api(path, timeout=20), selected)
 
     def driver_detail(self):
         row = self.drivers.selected()

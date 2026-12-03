@@ -19,6 +19,29 @@ the test needs available AI-priced offers and does not fabricate them.
 Run against that isolated server:
   .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
 
+Focused acceptance-latency regression (separate from the full smoke run):
+  .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e latency true -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
+Use the same isolated, paused CSV run with an available order and a server that
+returns trip_snapshot from acceptance and exposes GET /demo/trip-state.
+This mode starts a loopback HTTP proxy inside instrumentation. It forwards real
+API responses unchanged; no app-private fields, predictions or orders are mocked.
+The test temporarily disables the microphone and enables notification polling,
+then holds successful /demo/income, /demo/smart-offer and /me/notifications
+responses with latches, occupying all three background HTTP workers. It accepts
+one real order through the visible UI and requires the accept request and enabled
+full-screen trip controls within separate 3-second bounds while those latches
+remain closed. The report includes response_to_ready_ms. Fresh /demo/trip-state
+responses are also held, so another request cannot hide a missing accept snapshot.
+It then delivers the pre-accept full-poll results, checks that the trip never
+returns to pending/feed, and releases every gate. Successful cleanup completes
+the test trip, restores notification/microphone preferences and reconnects to the
+original direct server URL. No multi-minute server timeout is used to create lag.
+On failure all gates/sockets close; the test trip may remain active and the saved
+server URL may still be the temporary proxy. Restore the real test-server URL in
+connection settings and finish that isolated test trip before rerunning.
+Building this test APK does not execute this regression: an emulator or device
+and the isolated real API are required.
+
 UI regression checks for APK 1.20:
   - All assistant banners share the opaque orb and state-specific appearance:
     idle graphite/microphone, listening navy/cyan waveform, acknowledged
