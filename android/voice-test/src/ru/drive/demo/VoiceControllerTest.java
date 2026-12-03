@@ -4,6 +4,8 @@ import android.media.AudioRecord;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.NoiseSuppressor;
 import android.os.Handler;
+import android.os.Build;
+import android.os.SystemClock;
 import java.util.ArrayList;
 import java.util.function.BooleanSupplier;
 
@@ -16,7 +18,7 @@ public final class VoiceControllerTest {
         final VoiceController voice = new VoiceController(context, handler, this);
         final ArrayList<String> states = new ArrayList<>(), commands = new ArrayList<>();
         final ArrayList<Exception> errors = new ArrayList<>();
-        Fixture() { AudioRecord.reset(); }
+        Fixture() { AudioRecord.reset(); Build.VERSION.SDK_INT = 35; SystemClock.reset(); }
         public void onState(String state, String heard, boolean detected) { states.add(state); }
         public void onCommand(String command) { commands.add(command); }
         public void onError(Exception error) { errors.add(error); }
@@ -38,7 +40,13 @@ public final class VoiceControllerTest {
         captureDeathAndStartFailureReleaseResources();
         permissionAndUnsupportedEffects();
         replyExpiryKeepsDeadline();
-        System.out.println("PASS VoiceController: early PCM, warm transitions, offer isolation, pause, command, expiry, capture/error cleanup");
+        initiallySilencedCaptureWaitsAndRecovers();
+        silencingRevokesInFlightAudioAndResponses();
+        queuedCommandCannotCrossSilencing();
+        pausedCapturePolicyDoesNotRestartRecognition();
+        silenceAndRecoveryKeepOriginalReplyDeadline();
+        oldAndroidAndQuietAudioRemainUsable();
+        System.out.println("PASS VoiceController: early PCM, warm transitions, offer isolation, pause, command, expiry, capture/error cleanup, policy silence/recovery, stale command revocation, original deadlines, API 26");
     }
     private static void earlyReplyAndWarmTransitions() throws Exception {
         try (Fixture f = new Fixture()) {
@@ -140,6 +148,128 @@ public final class VoiceControllerTest {
             f.voice.startReply(f.client, "expiring"); f.await(() -> !f.errors.isEmpty());
             check(f.errors.get(0) instanceof PcmTransport.ExpiredException && f.commands.isEmpty(), "Expired reply accepted");
             check(f.voice.isMicrophoneReady(), "Expiry closed warm microphone");
+        }
+    }
+    private static void initiallySilencedCaptureWaitsAndRecovers() throws Exception {
+        try (Fixture f = new Fixture()) {
+            AudioRecord.silenced = true;
+            f.voice.startReply(f.client, "blocked-at-start");
+            f.await(() -> f.states.contains("microphone_blocked"));
+            check(f.voice.isMicrophoneBlocked() && !f.voice.isMicrophoneReady()
+                    && f.voice.isReplyFor("blocked-at-start"), "Blocked input lost logical reply ownership");
+            check(f.backend.starts.get() == 0 && f.backend.chunks.isEmpty(), "Blocked input started HTTP");
+            f.voice.startReply(f.client, "new-while-blocked");
+            f.await(() -> f.states.stream().filter("microphone_blocked"::equals).count() == 2);
+            int before = AudioRecord.reads.get();
+            f.await(() -> AudioRecord.reads.get() >= before + 15);
+            check(f.backend.starts.get() == 0, "Repeated starts stole blocked microphone");
+            AudioRecord.tone = 777; AudioRecord.silenced = false;
+            f.await(() -> !f.backend.chunks.isEmpty());
+            check(f.states.contains("microphone_recovered") && f.voice.isMicrophoneReady(), "Recovery was not reported");
+            check(f.backend.starts.get() == 1 && AudioRecord.created.get() == 1 && AudioRecord.starts.get() == 1,
+                    "Recovery reopened recorder or reused obsolete reply");
+            ApiClient.Chunk chunk = f.backend.chunks.peek();
+            check("new-while-blocked".equals(chunk.offer), "Previous blocked offer resumed");
+            onlyTone(chunk.pcm, 777);
+        }
+    }
+    private static void silencingRevokesInFlightAudioAndResponses() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.holdUpload = true; f.backend.command = "stale-command";
+            f.voice.start(f.client); f.await(() -> !f.backend.chunks.isEmpty());
+            AudioRecord.silenced = true;
+            f.await(() -> f.states.contains("microphone_blocked"));
+            check(f.voice.isRunning() && !f.voice.isMicrophoneReady(), "Blocked wake was not kept waiting");
+            int uploads = f.backend.chunks.size();
+            f.backend.holdUpload = false;
+            f.await(() -> f.backend.ended.get() == 1);
+            check(f.commands.isEmpty() && f.errors.isEmpty() && f.backend.chunks.size() == uploads,
+                    "Silenced session dispatched stale response/audio");
+            f.backend.command = ""; AudioRecord.tone = 888;
+            AudioRecord.backlogBlocks.set(10); AudioRecord.silenced = false;
+            f.await(() -> f.backend.chunks.size() > uploads);
+            check(f.backend.starts.get() == 2 && AudioRecord.created.get() == 1, "Recovery did not create only a fresh HTTP session");
+            ApiClient.Chunk last = null; for (ApiClient.Chunk chunk : f.backend.chunks) last = chunk;
+            check(last.sequence == 0, "Recovery reused old PCM sequence"); onlyTone(last.pcm, 888);
+            check(f.commands.isEmpty() && f.errors.isEmpty(), "Silencing was treated as a permanent capture failure");
+        }
+    }
+    private static void queuedCommandCannotCrossSilencing() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.holdUpload = true; f.backend.command = "queued-command";
+            f.voice.startReply(f.client, "queued"); f.await(() -> !f.backend.chunks.isEmpty());
+            f.backend.holdUpload = false;
+            long until = System.nanoTime() + 2000000000L;
+            while (f.voice.isRunning() && System.nanoTime() < until) Thread.sleep(5);
+            check(!f.voice.isRunning(), "Command was not queued for delivery");
+            AudioRecord.silenced = true;
+            f.handler.drain();
+            f.await(f.voice::isMicrophoneBlocked);
+            check(f.commands.isEmpty() && f.voice.isReplyFor("queued"), "Queued command crossed microphone interruption");
+            f.backend.command = ""; AudioRecord.silenced = false;
+            f.await(() -> f.backend.starts.get() == 2);
+            check(f.commands.isEmpty(), "Revoked queued command was revived");
+        }
+    }
+    private static void silenceAndRecoveryKeepOriginalReplyDeadline() throws Exception {
+        try (Fixture f = new Fixture()) {
+            AudioRecord.silenced = true;
+            f.voice.startReply(f.client, "never-available");
+            f.await(() -> f.states.contains("microphone_blocked"));
+            SystemClock.advance(21000);
+            f.await(() -> f.errors.size() == 1);
+            check(f.errors.get(0) instanceof PcmTransport.ExpiredException && f.backend.starts.get() == 0,
+                    "Initial silence extended the original offer window");
+            AudioRecord.silenced = false;
+            f.await(f.voice::isMicrophoneReady);
+            check(!f.voice.isRunning() && f.backend.starts.get() == 0, "Expired blocked offer restarted on recovery");
+        }
+        try (Fixture f = new Fixture()) {
+            f.backend.remaining = 3;
+            f.voice.startReply(f.client, "short-server-window");
+            f.await(() -> !f.backend.chunks.isEmpty());
+            AudioRecord.silenced = true; f.await(f.voice::isMicrophoneBlocked);
+            SystemClock.advance(1500);
+            f.backend.remaining = 20; AudioRecord.silenced = false;
+            f.await(() -> f.backend.starts.get() == 2);
+            SystemClock.advance(2000);
+            f.await(() -> f.errors.size() == 1);
+            check(f.errors.get(0) instanceof PcmTransport.ExpiredException && f.commands.isEmpty(),
+                    "Recovery extended the shorter server deadline");
+            check(AudioRecord.created.get() == 1, "Deadline recovery reopened capture");
+        }
+    }
+    private static void pausedCapturePolicyDoesNotRestartRecognition() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.voice.start(f.client); f.await(() -> !f.backend.chunks.isEmpty());
+            f.voice.pauseRecognition(); f.handler.drain();
+            int states = f.states.size(), sessions = f.backend.starts.get();
+            AudioRecord.silenced = true; f.await(f.voice::isMicrophoneBlocked);
+            AudioRecord.silenced = false; f.await(f.voice::isMicrophoneReady);
+            check(f.states.size() == states && f.backend.starts.get() == sessions && !f.voice.isRunning(),
+                    "Policy monitor overwrote paused UI or restarted recognition");
+            AudioRecord.silenced = true; f.await(f.voice::isMicrophoneBlocked);
+            f.voice.startReply(f.client, "blocked-before-stop");
+            f.await(() -> f.states.contains("microphone_blocked"));
+            f.voice.stop(); states = f.states.size(); AudioRecord.silenced = false;
+            f.handler.drain();
+            check(AudioRecord.live.get() == 0 && !f.voice.isRunning() && !f.voice.isMicrophoneBlocked()
+                    && f.states.size() == states && f.backend.starts.get() == sessions,
+                    "Stopped blocked recorder leaked or recovered its old owner");
+        }
+    }
+    private static void oldAndroidAndQuietAudioRemainUsable() throws Exception {
+        try (Fixture f = new Fixture()) {
+            Build.VERSION.SDK_INT = 26; AudioRecord.silenced = true;
+            f.voice.start(f.client); f.await(() -> !f.backend.chunks.isEmpty());
+            check(f.voice.isMicrophoneReady() && !f.voice.isMicrophoneBlocked() && AudioRecord.configurationChecks.get() == 0,
+                    "Old Android called an unsupported recording API");
+        }
+        try (Fixture f = new Fixture()) {
+            AudioRecord.tone = 0; AudioRecord.configurationUnavailable = true;
+            f.voice.start(f.client); f.await(() -> !f.backend.chunks.isEmpty());
+            check(f.voice.isMicrophoneReady() && !f.voice.isMicrophoneBlocked() && f.errors.isEmpty(),
+                    "Ordinary quiet PCM was incorrectly classified as policy silence");
         }
     }
     private static void onlyTone(byte[] pcm, int expected) {

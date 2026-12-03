@@ -8,6 +8,8 @@ public final class AudioRecord {
     public static volatile short tone = 111;
     public static volatile int readError;
     public static volatile boolean failStart;
+    public static volatile boolean silenced, configurationUnavailable;
+    public static final AtomicInteger configurationChecks = new AtomicInteger();
     public static volatile boolean holdRead, readBlocked;
     public static final AtomicInteger backlogBlocks = new AtomicInteger(), drains = new AtomicInteger();
     private volatile boolean recording, disposed;
@@ -21,6 +23,11 @@ public final class AudioRecord {
     public int getAudioSessionId() { return session; }
     public int getBufferSizeInFrames() { return 16000; }
     public int getRecordingState() { return recording ? RECORDSTATE_RECORDING : 1; }
+    public AudioRecordingConfiguration getActiveRecordingConfiguration() {
+        if (android.os.Build.VERSION.SDK_INT < 29) throw new AssertionError("API 29 call on older Android");
+        configurationChecks.incrementAndGet();
+        return configurationUnavailable ? null : new AudioRecordingConfiguration(silenced);
+    }
     public void startRecording() {
         starts.incrementAndGet();
         if (failStart) throw new IllegalStateException("Mic unavailable");
@@ -38,7 +45,7 @@ public final class AudioRecord {
         boolean old = backlogBlocks.getAndUpdate(value -> Math.max(0, value - 1)) > 0;
         if (mode == READ_NON_BLOCKING && !old) return 0;
         if (mode == READ_NON_BLOCKING) drains.incrementAndGet();
-        Arrays.fill(samples, offset, offset + count, old ? (short)111 : tone);
+        Arrays.fill(samples, offset, offset + count, silenced && android.os.Build.VERSION.SDK_INT >= 29 ? 0 : old ? (short)111 : tone);
         reads.incrementAndGet();
         return count;
     }
@@ -50,6 +57,7 @@ public final class AudioRecord {
         if (live.get() != 0) throw new AssertionError("Leaked recorder");
         created.set(0); released.set(0); starts.set(0); reads.set(0);
         readError = 0; failStart = false; tone = 111; holdRead = false; readBlocked = false;
+        silenced = false; configurationUnavailable = false; configurationChecks.set(0);
         backlogBlocks.set(0); drains.set(0);
     }
 }

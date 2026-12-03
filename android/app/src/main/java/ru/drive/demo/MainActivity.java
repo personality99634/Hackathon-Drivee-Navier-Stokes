@@ -100,6 +100,7 @@ public final class MainActivity extends Activity {
     private ApiClient voiceFailureClient;
     private long voiceAcknowledgedUntil;
     private String voiceState = "Голосовой помощник выключен", heardText = "";
+    private static final String MICROPHONE_BLOCKED = "Android отключил запись. Освободите микрофон или завершите звонок.";
     private static final int MICROPHONE_PERMISSION = 42;
     private volatile int generation = 0;
     private int stateRevision;
@@ -123,6 +124,22 @@ public final class MainActivity extends Activity {
         voiceEnabled = preferences.getBoolean("voice_enabled", true);
         voice = new VoiceController(this, handler, new VoiceController.Listener() {
             @Override public void onState(String state, String heard, boolean wakeDetected) {
+                if (state.equals("microphone_recovered")) {
+                    voiceFailures = 0; voiceRetryNotBefore = 0;
+                    handler.removeCallbacks(voiceRetry);
+                }
+                if (state.equals("microphone_blocked") || voice.isMicrophoneBlocked()) {
+                    listeningForQuestion = false; heardText = ""; voiceAcknowledgedUntil = 0;
+                    handler.removeCallbacks(voiceAckReset);
+                    voiceState = MICROPHONE_BLOCKED;
+                    if (smartDialog != null) {
+                        tryStartSmartSpeech();
+                        if (!smartSubmitting && smartPriceDialog == null)
+                            setSmartVoiceState("Микрофон недоступен", "Освободите микрофон. Пока доступны кнопки.", false);
+                    }
+                    updateVoiceViews();
+                    return;
+                }
                 if (state.equals("transport_recovered")) { voiceFailures = 0; voiceRetryNotBefore = 0; return; }
                 boolean delayed = state.equals("transport_delayed");
                 if (smartDialog != null) {
@@ -222,6 +239,9 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart(); visible = true;
+        // Returning from another app is a new recovery opportunity after a temporary mic conflict.
+        handler.removeCallbacks(voiceRetry);
+        voiceFailures = 0; voiceRetryNotBefore = 0;
         if (api != null) refresh();
         handler.postDelayed(pollTask, 4000);
         handler.postDelayed(smartPollTask, 1000);
@@ -583,7 +603,8 @@ public final class MainActivity extends Activity {
         if (prepared == null || prepared != player || smartOffer == null || smartSubmitting || smartPriceDialog != null
                 || !isCurrentSmartOffer(smartOffer.optString("id"))) return;
         boolean microphoneEnabled = voiceEnabled && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
-        if (microphoneEnabled && voice.isReplyFor(smartOffer.optString("id")) && !voice.isMicrophoneReady()) return;
+        if (microphoneEnabled && voice.isReplyFor(smartOffer.optString("id"))
+                && !voice.isMicrophoneReady() && !voice.isMicrophoneBlocked()) return;
         smartPreparedAudio = null; audioPending = false;
         try { prepared.start(); }
         catch (Exception error) { stopSpeechPlayback(); }
@@ -591,8 +612,10 @@ public final class MainActivity extends Activity {
     }
 
     private void showSmartListeningReady() {
-        if (smartOffer != null && !smartSubmitting && smartPriceDialog == null
-                && voice.isReplyFor(smartOffer.optString("id")) && voice.isMicrophoneReady())
+        if (smartOffer == null || smartSubmitting || smartPriceDialog != null) return;
+        if (voice.isMicrophoneBlocked())
+            setSmartVoiceState("Микрофон недоступен", "Освободите микрофон. Пока доступны кнопки.", false);
+        else if (voice.isReplyFor(smartOffer.optString("id")) && voice.isMicrophoneReady())
             setSmartVoiceState("Слушаю вас", audioPending || player != null ? "Можно ответить во время озвучки" : "Произнесите запрос", true);
     }
 
@@ -1607,10 +1630,11 @@ public final class MainActivity extends Activity {
     private final Runnable voiceAckReset = () -> { voiceAcknowledgedUntil = 0; updateVoiceViews(); };
 
     private void updateVoiceViews() {
+        boolean blocked = visible && connected && voiceEnabled && voice.isMicrophoneBlocked();
         String message = !connected ? "Голосовой помощник: подключитесь к серверу"
-                : !voiceEnabled ? "Микрофон выключен • нажмите «Эй, драйви»" : voiceState;
-        boolean active = visible && connected && voiceEnabled && listeningForQuestion && !voiceBusy;
-        boolean acknowledged = visible && connected && voiceEnabled && !active && SystemClock.uptimeMillis() < voiceAcknowledgedUntil;
+                : !voiceEnabled ? "Микрофон выключен • нажмите «Эй, драйви»" : blocked ? MICROPHONE_BLOCKED : voiceState;
+        boolean active = visible && connected && voiceEnabled && listeningForQuestion && !voiceBusy && !blocked;
+        boolean acknowledged = visible && connected && voiceEnabled && !active && !blocked && SystemClock.uptimeMillis() < voiceAcknowledgedUntil;
         if (mainVoiceIndicator != null) mainVoiceIndicator.update(active, acknowledged, message);
         if (sheetVoiceIndicator != null) sheetVoiceIndicator.update(active, acknowledged, message);
         if (voicePanelStatus != null) voicePanelStatus.setText(message);
@@ -1706,7 +1730,7 @@ public final class MainActivity extends Activity {
         voicePanelStatus.setPadding(0, dp(12), 0, dp(12)); panel.addView(voicePanelStatus);
         voiceTranscript = text("", 15, TEXT, false); voiceTranscript.setId(R.id.voice_transcript);
         voiceTranscript.setPadding(0, dp(4), 0, dp(12)); panel.addView(voiceTranscript);
-        paragraph(panel, "Микрофон готов к работе, пока приложение открыто и голос включён. Звук для распознавания передаётся вашему компьютеру. На смарт-уведомление можно ответить прямо во время озвучки. При отправке заказа и прослушивании обычных рекомендаций распознавание приостановлено.", MUTED);
+        paragraph(panel, "Микрофон работает, пока приложение открыто, голос включён и Android разрешает запись. Звук для распознавания передаётся вашему компьютеру. На смарт-уведомление можно ответить прямо во время озвучки. При отправке заказа и прослушивании обычных рекомендаций распознавание приостановлено. Во время звонка в Discord или другом приложении Android может отключить нам микрофон. После его освобождения помощник возобновит работу.", MUTED);
         voiceToggle = button("", SURFACE, TEXT, v -> {
             if (voiceEnabled) {
                 voiceEnabled = false; preferences.edit().putBoolean("voice_enabled", false).apply();
@@ -2022,9 +2046,10 @@ public final class MainActivity extends Activity {
             setFocusable(true); setContentDescription("Голосовой помощник");
         }
         void update(boolean active, boolean acknowledged, String message) {
+            boolean blocked = visible && connected && voiceEnabled && voice.isMicrophoneBlocked();
             String subtitle = active ? (heardText.isEmpty() ? "Произнесите запрос" : "Вы говорите: «" + heardText + "»")
                     : acknowledged ? (heardText.isEmpty() ? "Обрабатываю запрос" : heardText) : message;
-            setState(active ? "Слушаю вас" : acknowledged ? "Запрос принят" : "Эй, драйви", subtitle,
+            setState(blocked ? "Микрофон недоступен" : active ? "Слушаю вас" : acknowledged ? "Запрос принят" : "Эй, драйви", subtitle,
                     active ? State.LISTENING : acknowledged ? State.ACCEPTED : State.IDLE);
         }
     }
