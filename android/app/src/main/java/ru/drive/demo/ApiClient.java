@@ -24,20 +24,29 @@ final class ApiClient {
     private final Set<HttpURLConnection> connections;
     private final TripTrace.Reporter telemetry;
     private final TripTrace trace;
+    private final ServerClock clock;
     private volatile boolean closed;
 
     ApiClient(String base, String token) {
         this.base = base; this.token = token; connections = ConcurrentHashMap.newKeySet();
-        trace = null; telemetry = new TripTrace.Reporter(this);
+        trace = null; clock = new ServerClock(); telemetry = new TripTrace.Reporter(this);
     }
     private ApiClient(ApiClient parent, TripTrace trace) {
         base = parent.base; token = parent.token; connections = parent.connections;
-        telemetry = parent.telemetry; this.trace = trace;
+        telemetry = parent.telemetry; this.trace = trace; clock = parent.clock;
+    }
+    private ApiClient(ApiClient parent) {
+        base = parent.base; token = parent.token; connections = ConcurrentHashMap.newKeySet();
+        trace = null; clock = parent.clock; telemetry = parent.telemetry;
     }
     ApiClient traced(TripTrace trace) { return trace == null ? this : new ApiClient(this, trace); }
     TripTrace trace(String run, String order, String operation) {
         if (run.isEmpty() || order.isEmpty() || "null".equals(order)) return null;
         return new TripTrace(run, order, operation, telemetry);
+    }
+    TripTrace recordedTrace(String run, String order, String operation) {
+        if (run == null || run.isEmpty() || "null".equals(run)) return null;
+        return new TripTrace(run, order == null || "null".equals(order) ? "" : order, operation, telemetry);
     }
     void telemetry(JSONObject batch) throws Exception {
         request("POST", "/demo/telemetry", batch.toString().getBytes(StandardCharsets.UTF_8), "application/json", 4000);
@@ -50,7 +59,16 @@ final class ApiClient {
     }
     /** Terminal cancellation for a disposable voice fork; the activity's reusable client uses cancelAll(). */
     void close() { synchronized (connections) { closed = true; cancelAll(); } }
-    ApiClient fork() { return new ApiClient(base, token); }
+    ApiClient fork() { return new ApiClient(this); }
+    void setRecorded(boolean value) { clock.recorded = value; }
+    double serverEpochAt(long elapsed) { return clock.epochAt(elapsed); }
+    double serverNow() { return serverEpochAt(android.os.SystemClock.elapsedRealtime()); }
+    double clockUncertainty() { return clock.uncertaintyMillis() + 20; }
+    private JSONObject calibrated(JSONObject result, long sentAt) {
+        clock.observe(result.optDouble("server_epoch_ms", Double.NaN), sentAt, android.os.SystemClock.elapsedRealtime());
+        if ("recorded_shift".equals(result.optString("mode"))) clock.recorded = true;
+        return result;
+    }
 
     static String normalizedUrl(String value) throws Exception {
         String clean = value.trim().replaceAll("/+$", "");
@@ -58,7 +76,7 @@ final class ApiClient {
         if ((!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme()))
                 || uri.getHost() == null || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null
                 || (uri.getPath() != null && !uri.getPath().isEmpty())) {
-            throw new IllegalArgumentException("Укажите адрес сервера: http://192.168.1.10:8000");
+            throw new IllegalArgumentException("Укажите адрес сервера: http://192.168.1.10:8002");
         }
         return clean;
     }
@@ -72,27 +90,44 @@ final class ApiClient {
                 StandardCharsets.UTF_8));
     }
     private JSONObject json(String method, String path, JSONObject body) throws Exception {
-        JSONObject result = new JSONObject(new String(request(method, path, body), StandardCharsets.UTF_8));
+        long sent = android.os.SystemClock.elapsedRealtime();
+        byte[] bytes = path.startsWith("/demo/recorded/")
+                ? request(method, path, body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
+                    "application/json; charset=utf-8", path.endsWith("/command") ? 8000 : 4000)
+                : request(method, path, body);
+        JSONObject result = calibrated(new JSONObject(new String(bytes, StandardCharsets.UTF_8)), sent);
         if (trace != null) trace.mark("response_parsed", method + " " + path);
         return result;
     }
     byte[] audio(JSONObject body) throws Exception { return request("POST", "/me/speech", body); }
+    byte[] recordedAudio(String id) throws Exception {
+        return request("GET", "/demo/recorded/audio/" + id, null, null, 8000);
+    }
 
     JSONObject startVoice() throws Exception { return startVoice(null, 8000); }
     JSONObject startVoice(String offerId) throws Exception { return startVoice(offerId, 8000); }
     JSONObject startVoice(String offerId, int timeout) throws Exception {
+        return startVoice(offerId, timeout, null);
+    }
+    JSONObject startVoice(String offerId, int timeout, String clientSessionId) throws Exception {
         JSONObject body = new JSONObject();
         if (offerId != null) body.put("smart_offer_id", offerId);
-        return new JSONObject(new String(request("POST", "/me/voice/sessions",
+        if (clientSessionId != null) body.put("client_session_id", clientSessionId);
+        long sent = android.os.SystemClock.elapsedRealtime();
+        return calibrated(new JSONObject(new String(request("POST", "/me/voice/sessions",
                 body.toString().getBytes(StandardCharsets.UTF_8), "application/json; charset=utf-8", timeout),
-                StandardCharsets.UTF_8));
+                StandardCharsets.UTF_8)), sent);
     }
     JSONObject voiceChunk(String session, int sequence, byte[] pcm) throws Exception {
         return voiceChunk(session, sequence, pcm, 8000);
     }
     JSONObject voiceChunk(String session, int sequence, byte[] pcm, int timeout) throws Exception {
-        return new JSONObject(new String(request("POST", "/me/voice/sessions/" + session + "/audio?sequence=" + sequence,
-                pcm, "application/octet-stream", timeout), StandardCharsets.UTF_8));
+        return voiceChunk(session, sequence, pcm, timeout, Double.NaN, Double.NaN);
+    }
+    JSONObject voiceChunk(String session, int sequence, byte[] pcm, int timeout, double audioStart, double uncertainty) throws Exception {
+        long sent = android.os.SystemClock.elapsedRealtime();
+        return calibrated(new JSONObject(new String(request("POST", "/me/voice/sessions/" + session + "/audio?sequence=" + sequence,
+                pcm, "application/octet-stream", timeout, audioStart, uncertainty), StandardCharsets.UTF_8)), sent);
     }
     void endVoice(String session) throws Exception {
         request("DELETE", "/me/voice/sessions/" + session, null, null, 3000);
@@ -103,6 +138,10 @@ final class ApiClient {
                 "application/json; charset=utf-8", 90000);
     }
     private byte[] request(String method, String path, byte[] bytes, String contentType, int timeout) throws Exception {
+        return request(method, path, bytes, contentType, timeout, Double.NaN, Double.NaN);
+    }
+    private byte[] request(String method, String path, byte[] bytes, String contentType, int timeout,
+                           double audioStart, double uncertainty) throws Exception {
         long began = System.nanoTime();
         if (trace != null) trace.mark("http_started", method + " " + path);
         HttpURLConnection connection = (HttpURLConnection) new URL(base + path).openConnection();
@@ -116,6 +155,10 @@ final class ApiClient {
             connection.setReadTimeout(timeout);
             connection.setInstanceFollowRedirects(false);
             connection.setRequestProperty("Accept", "application/json, audio/wav");
+            if (clock.recorded && Double.isFinite(audioStart)) {
+                connection.setRequestProperty("X-Audio-Start-Ms", Long.toString(Math.round(audioStart)));
+                if (Double.isFinite(uncertainty)) connection.setRequestProperty("X-Audio-Clock-Uncertainty-Ms", Double.toString(uncertainty));
+            }
             if (trace != null) {
                 connection.setRequestProperty("X-Trace-Id", trace.id);
                 connection.setRequestProperty("X-Trip-Order-Id", trace.orderId);

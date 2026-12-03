@@ -1,0 +1,117 @@
+package ru.drive.demo;
+import android.media.MediaPlayer;
+import android.os.Handler;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.nio.file.Files;
+import java.io.File;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+
+/** Host doubles verify ordering/ownership, not hardware playback or acoustic routing. */
+public final class RecordedSpeechTest {
+    private static void check(boolean value, String message) { if (!value) throw new AssertionError(message); }
+    private static final class Fixture implements AutoCloseable, RecordedSpeech.Listener {
+        final ApiClient.Backend backend = new ApiClient.Backend();
+        final ApiClient client = new ApiClient(backend);
+        final Handler handler = new Handler();
+        final File cache;
+        final RecordedSpeech speech;
+        final AtomicInteger finished = new AtomicInteger();
+        final AtomicInteger completed = new AtomicInteger();
+        Fixture() throws Exception { MediaPlayer.reset(); cache = Files.createTempDirectory("recorded-test").toFile(); speech = new RecordedSpeech(handler, cache, this); }
+        public void busy(boolean busy, String text) { }
+        public void failed(String text) { }
+        public void finished(RecordedPlaybackQueue.Item item) { finished.incrementAndGet(); }
+        public void completed(RecordedPlaybackQueue.Item item) { completed.incrementAndGet(); }
+        JSONObject poll(String run, boolean include) {
+            JSONArray items = new JSONArray();
+            if (include) items.put(new JSONObject().put("utterance_id", "u1").put("order_id", "42").put("text", "Заказ")
+                    .put("expires_epoch_ms", client.serverNow()+30000).put("reply_deadline_epoch_ms", client.serverNow()+30000)
+                    .put("audio_ready", true).put("reply_allowed", true));
+            return new JSONObject().put("run_id", run).put("state", new JSONObject().put("status", "running")).put("utterances", items);
+        }
+        void await(BooleanSupplier done) throws Exception {
+            long end = System.nanoTime()+3000000000L;
+            do { handler.drain(); if (done.getAsBoolean()) return; Thread.sleep(5); } while (System.nanoTime()<end);
+            throw new AssertionError("Timeout: " + backend.recordedPaths);
+        }
+        long reports(String suffix) { return backend.recordedPaths.stream().filter(p -> p.endsWith(suffix)).count(); }
+        public void close() throws Exception {
+            backend.holdAudio = false; backend.holdSpeechAck = false; speech.close();
+            Thread.sleep(30); handler.drain();
+            File[] files = cache.listFiles(); if (files != null) for (File file : files) file.delete(); cache.delete();
+        }
+    }
+    public static void main(String[] args) throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.recordedAllowed = false; f.speech.update(f.client, f.poll("one", true));
+            f.await(() -> !f.speech.busy());
+            check(MediaPlayer.starts.get()==0 && f.reports("speech-start")==0, "Rejected/expired WAV was played or logged as spoken");
+        }
+        try (Fixture f = new Fixture()) {
+            f.speech.update(f.client, f.poll("one", true)); f.await(() -> f.reports("speech-start")==1);
+            check(MediaPlayer.starts.get()==1 && f.reports("speech-ready")==1, "Start requires ready validation");
+            JSONObject ack = f.backend.recordedBodies.stream().filter(v -> !v.optString("event_id").isEmpty()).findFirst().get();
+            check(ack.optDouble("playback_epoch_ms", 0)>1e12, "Actual playback epoch missing");
+            f.speech.update(f.client, f.poll("one", true));
+            check(MediaPlayer.starts.get()==1, "Poll replayed active narration");
+            MediaPlayer.last.complete(); f.await(() -> f.finished.get()==1 && f.reports("speech-finish")==1);
+            f.speech.update(f.client, f.poll("one", true));
+            check(MediaPlayer.starts.get()==1, "Consumed narration replayed");
+        }
+        try (Fixture f = new Fixture()) {
+            f.backend.holdSpeechAck = true; f.speech.update(f.client, f.poll("one", true)); f.await(() -> MediaPlayer.starts.get()==1);
+            MediaPlayer.last.complete(); f.handler.drain();
+            check(f.finished.get()==0, "Reply ASR opened before server knew playback started");
+            check(f.completed.get()==1, "Actual playback completion/timer was incorrectly delayed by HTTP acknowledgement");
+            f.backend.holdSpeechAck = false; f.await(() -> f.finished.get()==1);
+        }
+        try (Fixture f = new Fixture()) {
+            JSONObject poll = f.poll("answer", true);
+            poll.optJSONArray("utterances").optJSONObject(0).put("reply_allowed", false);
+            f.speech.update(f.client, poll); f.await(() -> f.reports("speech-start")==1);
+            check(f.completed.get()==0, "An assistant result could start closing while narration is still playing");
+            MediaPlayer.last.complete(); f.await(() -> f.finished.get()==1);
+            f.speech.update(f.client, poll); f.handler.drain();
+            check(f.completed.get()==1, "Polling repeated an assistant result completion/timer event");
+        }
+        try (Fixture f = new Fixture()) {
+            f.backend.holdAudio = true; f.speech.update(f.client, f.poll("old", true)); f.await(() -> f.reports("audio")==1);
+            f.speech.update(f.client, f.poll("new", false)); f.backend.holdAudio = false;
+            f.await(() -> MediaPlayer.releases.get()==1);
+            check(MediaPlayer.starts.get()==0 && f.reports("speech-start")==0, "Old download played after run switch");
+        }
+        try (Fixture f = new Fixture()) {
+            MediaPlayer.failStart = true; f.speech.update(f.client, f.poll("one", true)); f.await(() -> !f.speech.busy());
+            check(f.reports("speech-start")==0, "Failed MediaPlayer.start was falsely logged as spoken");
+        }
+        try (Fixture f = new Fixture()) {
+            f.speech.update(f.client, f.poll("one", true)); f.await(() -> MediaPlayer.starts.get()==1);
+            f.speech.stop(); f.await(() -> f.reports("speech-finish")==1);
+            check(f.finished.get()==0, "Background cancellation started reply capture");
+        }
+        try (Fixture f = new Fixture()) {
+            f.backend.holdAudio = true; f.speech.update(f.client, f.poll("queued", true)); f.await(() -> f.reports("audio")==1);
+            f.speech.setOffersAllowed(false); f.backend.holdAudio = false;
+            f.await(() -> MediaPlayer.releases.get()==1);
+            f.speech.update(f.client, f.poll("queued", true)); f.handler.drain();
+            check(MediaPlayer.starts.get()==0 && f.reports("speech-start")==0, "Reserved next trip allowed old downloaded or polled auto narration");
+            JSONObject reply = f.poll("queued", true);
+            reply.optJSONArray("utterances").optJSONObject(0).put("utterance_id", "explicit-answer").put("reply_allowed", false);
+            f.speech.update(f.client, reply); f.await(() -> MediaPlayer.starts.get()==1);
+            MediaPlayer.last.complete(); f.await(() -> f.completed.get()==1 && f.reports("speech-start")==1);
+            check(f.reports("speech-start")==1, "Reserved next trip blocked an explicit command result");
+        }
+        try (Fixture f = new Fixture()) {
+            f.backend.holdSpeechAck = true; f.speech.update(f.client, f.poll("queued", true)); f.await(() -> MediaPlayer.starts.get()==1);
+            // Stopping an auto offer after reserving the next trip must preserve its truthful start report,
+            // but its delayed ACK must not reopen an obsolete short-reply channel.
+            f.speech.setOffersAllowed(false); f.backend.holdSpeechAck = false;
+            f.await(() -> f.reports("speech-finish")==1);
+            f.handler.drain();
+            check(f.finished.get()==0, "Late auto narration ACK reopened a reply after the next trip was reserved");
+        }
+        System.out.println("PASS RecordedSpeech: ready/start/log ordering, deduplication, delayed acknowledgement, assistant completion milestone, run switch, failed start, background cancellation and queued-trip offer suppression (host doubles)");
+    }
+}

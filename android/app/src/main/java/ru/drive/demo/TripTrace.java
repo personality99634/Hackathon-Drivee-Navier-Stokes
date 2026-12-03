@@ -14,16 +14,29 @@ import java.util.concurrent.TimeUnit;
 final class TripTrace {
     interface Sink { void add(JSONObject event, boolean responseReceived); }
     final String id = UUID.randomUUID().toString();
-    final String runId, orderId, operation;
+    final String runId, operation;
+    volatile String orderId;
     private final long started = System.nanoTime();
     private final Sink sink;
     private boolean responseReceived;
+    private final ArrayDeque<JSONObject> awaitingOrder = new ArrayDeque<>();
 
     TripTrace(String run, String order, String operation, Sink sink) {
         runId = run; orderId = order; this.operation = operation; this.sink = sink;
         mark("request_started", "");
     }
     double elapsed() { return (System.nanoTime() - started) / 1_000_000.0; }
+    /** Ordinal voice commands acquire their exact order only from the server result. */
+    synchronized void bindOrder(String value) {
+        if (orderId != null && !orderId.isEmpty() || value == null) return;
+        String candidate = value.trim();
+        if (candidate.isEmpty() || "null".equalsIgnoreCase(candidate)) return;
+        orderId = candidate;
+        while (!awaitingOrder.isEmpty()) {
+            try { sink.add(awaitingOrder.removeFirst().put("order_id", orderId), responseReceived); }
+            catch (Exception ignored) { /* Telemetry cannot block the resolved command. */ }
+        }
+    }
     void mark(String stage, String detail) { mark(stage, detail, null, null); }
     synchronized void mark(String stage, String detail, Double duration, Integer status) {
         try {
@@ -35,7 +48,12 @@ final class TripTrace {
             if (duration != null) event.put("duration_ms", Math.max(0, duration));
             if (status != null && status >= 100 && status <= 599) event.put("status_code", status);
             if (detail != null && !detail.isEmpty()) event.put("detail", detail.substring(0, Math.min(256, detail.length())));
-            sink.add(event, responseReceived);
+            if (orderId == null || orderId.isEmpty()) {
+                // Preserve original monotonic timings until the server resolves a spoken ordinal.
+                // Unknown targets never reach the strict telemetry API.
+                if (awaitingOrder.size() >= 256) awaitingOrder.removeFirst();
+                awaitingOrder.addLast(event);
+            } else sink.add(event, responseReceived);
         } catch (Exception ignored) { /* Diagnostics must never affect a trip. */ }
     }
 

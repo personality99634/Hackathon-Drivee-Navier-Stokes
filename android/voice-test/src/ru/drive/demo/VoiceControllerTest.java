@@ -18,10 +18,15 @@ public final class VoiceControllerTest {
         final ApiClient client = new ApiClient(backend);
         final VoiceController voice = new VoiceController(context, handler, this);
         final ArrayList<String> states = new ArrayList<>(), commands = new ArrayList<>();
+        final ArrayList<String> commandEvents = new ArrayList<>();
+        final ArrayList<String> feedback = new ArrayList<>();
         final ArrayList<Exception> errors = new ArrayList<>();
         Fixture() { AudioRecord.reset(); Build.VERSION.SDK_INT = 35; SystemClock.reset(); Log.entries.clear(); }
-        public void onState(String state, String heard, boolean detected) { states.add(state); }
+        public void onState(String state, String heard, boolean detected) { states.add(state); feedback.add(state + ":" + heard); }
         public void onCommand(String command) { commands.add(command); }
+        public void onCommand(String command, org.json.JSONObject response) {
+            commandEvents.add(response.optString("speech_event_id")); onCommand(command);
+        }
         public void onError(Exception error) { errors.add(error); }
         void await(BooleanSupplier condition) throws Exception {
             long end = System.nanoTime() + 4000000000L;
@@ -61,7 +66,46 @@ public final class VoiceControllerTest {
         retryCannotReuseCachedServerTiming();
         cancelledWatchdogCannotAffectNewOffer();
         setupWatchdogCannotExtendReplyDeadline();
-        System.out.println("PASS VoiceController: 26 scenarios; 200 ms PCM, native buffer, AEC/NS diagnostics, delayed single sender, warm transitions, offer isolation, announcement pause, processing state, absolute 30 second deadlines, policy silence/recovery, API 26, setup/server/transport delay attribution, guarded HTTP watchdogs, cached retry timing");
+        cancelledCreationResponseStillRetiresExactChannel();
+        cleanupRetryCannotCloseReplacementChannel();
+        feedbackHeartbeatAndRejectedFinal();
+        provisionalWakeNeverPretendsToBeConfirmed();
+        backgroundPendingDoesNotActivateTheInterface();
+        System.out.println("PASS VoiceController: 31 scenarios; 200 ms PCM, native buffer, AEC/NS diagnostics, delayed single sender, warm transitions, offer isolation, announcement pause, processing state, absolute 30 second deadlines, policy silence/recovery, API 26, setup/server/transport delay attribution, guarded HTTP watchdogs, cached retry timing, lost creation cleanup, exact-identity cleanup retry, stable feedback, rejected final, provisional/confirmed wake and background pending isolation");
+    }
+
+    private static void cancelledCreationResponseStillRetiresExactChannel() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.blockStart = true;
+            for (int i = 0; i < 4; i++) {
+                final int expected = i + 1;
+                f.voice.startReply(f.client, "cancelled-setup-" + i);
+                f.await(() -> f.backend.starts.get() == expected && !f.backend.activeSessions.isEmpty());
+                f.voice.pauseRecognition();
+                f.await(() -> f.backend.activeSessions.isEmpty());
+            }
+            check(f.backend.closedSessions.stream().allMatch(id -> id.matches("[a-f0-9]{32}")),
+                    "Cleanup did not use the identity known before creation POST");
+            check(f.errors.isEmpty() && AudioRecord.created.get() == 1, "Cancelled setup disturbed microphone ownership");
+        }
+    }
+
+    private static void cleanupRetryCannotCloseReplacementChannel() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.blockStart = true;
+            f.backend.cleanupFailures = 1;
+            f.voice.start(f.client);
+            f.await(() -> f.backend.activeSessions.size() == 1);
+            String old = f.backend.activeSessions.iterator().next();
+            f.voice.startReply(f.client, "replacement");
+            f.await(() -> f.backend.starts.get() == 2 && f.backend.ended.get() >= 2);
+            check(!f.backend.activeSessions.contains(old), "Retry failed to retire cancelled creation");
+            check(f.backend.activeSessions.size() == 1, "Old cleanup affected the replacement session");
+            check(f.backend.closedSessions.stream().allMatch(old::equals), "Cleanup retry changed session identity");
+            f.backend.blockStart = false;
+            f.await(() -> !f.backend.chunks.isEmpty());
+            check(f.errors.isEmpty(), "Replacement channel failed after old cleanup");
+        }
     }
     private static void shortPacketPreservesNativeBufferAndDiagnostics() throws Exception {
         try (Fixture f = new Fixture()) {
@@ -71,6 +115,7 @@ public final class VoiceControllerTest {
             ApiClient.Chunk first = f.backend.chunks.peek();
             check(first.pcm.length == 6400 && first.sequence == 0 && AudioRecord.reads.get() == 10,
                     "A network frame needs more than 200 ms of captured samples");
+            check(Double.isFinite(first.captureEpoch) && first.uncertainty == 25, "Capture clock metadata not carried to upload");
             check(AudioRecord.requestedBufferBytes >= 32000, "Short packets shrank the native microphone buffer");
             onlyTone(first.pcm, 111);
             check(diagnostic("AEC").contains("available=true created=true setEnabledStatus=0 enabled=true error=none"),
@@ -183,6 +228,7 @@ public final class VoiceControllerTest {
             int count = AudioRecord.reads.get();
             f.await(() -> AudioRecord.reads.get() > count + 5);
             check(f.commands.size() == 1, "Stale command dispatched twice");
+            check(f.commandEvents.size() == 1 && f.commandEvents.get(0).equals("event-new"), "ASR speech event was lost or belongs to old context");
         }
     }
     private static void captureDeathAndStartFailureReleaseResources() throws Exception {
@@ -406,7 +452,7 @@ public final class VoiceControllerTest {
             check(f.backend.chunks.isEmpty() && !f.states.contains("transport_delayed"),
                     "Session creation was reported as PCM transfer failure");
             f.backend.blockStart = false;
-            f.await(() -> !f.backend.chunks.isEmpty() && f.states.contains("listening_command"));
+            f.await(() -> !f.backend.chunks.isEmpty() && f.states.contains("listening"));
             ApiClient.Chunk first = f.backend.chunks.peek();
             check(first.sequence == 0 && first.pcm.length > 6400, "Setup dropped buffered early speech");
             onlyTone(first.pcm, 111);
@@ -477,6 +523,8 @@ public final class VoiceControllerTest {
             check(chunks[0].sequence == 0 && chunks[1].sequence == 0
                             && java.util.Arrays.equals(chunks[0].pcm, chunks[1].pcm),
                     "Retry changed acknowledged PCM sequence or content");
+            check(chunks[0].captureEpoch == chunks[1].captureEpoch && Double.isFinite(chunks[0].captureEpoch)
+                    && chunks[0].uncertainty == chunks[1].uncertainty, "Retry timestamp replaced actual capture time");
             check(f.errors.isEmpty() && !f.states.contains("server_delayed"),
                     "Cached timing concealed a genuine uncertain network response");
         }
@@ -528,6 +576,71 @@ public final class VoiceControllerTest {
     private static void onlyTone(byte[] pcm, int expected) {
         for (int i = 0; i < pcm.length; i += 2)
             check(((pcm[i] & 255) | ((pcm[i + 1] & 255) << 8)) == expected, "Previous channel audio leaked");
+    }
+    private static void feedbackHeartbeatAndRejectedFinal() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.heard = "бери";
+            long deadline = SystemClock.elapsedRealtime() + 30000;
+            f.voice.startReply(f.client, "feedback", deadline);
+            f.await(() -> f.feedback.contains("listening:бери"));
+            int frames = f.backend.chunks.size();
+            for (int i = 0; i < 10; i++) f.voice.startReply(f.client, "feedback", deadline);
+            f.await(() -> f.backend.chunks.size() >= frames + 3);
+            check(f.backend.starts.get() == 1 && f.feedback.stream().filter("listening:бери"::equals).count() == 1,
+                    "Polling restarted recognition or repainted identical partial feedback");
+            f.backend.processing = true;
+            f.await(() -> f.states.contains("processing"));
+            check(f.commands.isEmpty(), "Pending endpoint was executed as a command");
+            f.backend.processing = false; f.backend.heard = ""; f.backend.reason = "no_speech";
+            f.await(() -> f.states.contains("no_speech"));
+            check(f.commands.isEmpty() && f.errors.isEmpty(), "Rejected final either executed or broke the channel");
+            f.backend.reason = "";
+            int afterRejection = f.feedback.size(), nextFrames = f.backend.chunks.size();
+            f.await(() -> f.backend.chunks.size() >= nextFrames + 3);
+            check(f.feedback.size() == afterRejection, "Empty heartbeat erased the one-time repeat prompt");
+            f.backend.heard = "ставь двести";
+            f.await(() -> f.feedback.contains("listening:ставь двести"));
+            check(f.backend.starts.get() == 1, "A retry phrase unnecessarily recreated the voice session");
+        }
+    }
+    private static void provisionalWakeNeverPretendsToBeConfirmed() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.wakeConfirmed = false; f.backend.wakeProvisional = true;
+            f.backend.heard = "эй драйви";
+            f.voice.start(f.client);
+            f.await(() -> f.states.contains("checking_wake"));
+            check(!f.states.contains("listening") && f.commands.isEmpty(), "Preview wake was shown as confirmed or executed");
+            f.backend.processing = true;
+            int frames = f.backend.chunks.size();
+            f.await(() -> f.backend.chunks.size() >= frames + 3);
+            check(!f.states.contains("processing") && !f.states.contains("listening"), "Candidate decode pretended to process a confirmed request");
+            f.backend.wakeProvisional = false; f.backend.state = "waiting_wake"; f.backend.processing = false;
+            f.await(() -> f.states.get(f.states.size()-1).equals("waiting_wake"));
+            check(f.commands.isEmpty(), "Rejected wake must not hold or dispatch the candidate command");
+            f.backend.wakeProvisional = true; f.backend.state = "listening";
+            f.await(() -> f.states.get(f.states.size()-1).equals("checking_wake"));
+            f.backend.wakeConfirmed = true; f.backend.wakeProvisional = false;
+            f.await(() -> f.states.get(f.states.size()-1).equals("listening"));
+            f.backend.heard = "прими первый заказ"; f.backend.processing = true;
+            f.await(() -> f.states.get(f.states.size()-1).equals("processing"));
+            check(f.commands.isEmpty(), "Pending final must never execute partial text");
+            f.backend.wakeConfirmed = false; f.backend.state = "waiting_wake"; f.backend.command = "прими первый заказ";
+            f.await(() -> f.commands.size() == 1);
+            check(f.commands.get(0).equals("прими первый заказ"), "Final command was lost when the server reset its confirmed wake gate");
+        }
+    }
+    private static void backgroundPendingDoesNotActivateTheInterface() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.wakeConfirmed = false; f.backend.wakeProvisional = false;
+            f.backend.state = "waiting_wake"; f.backend.processing = true; f.backend.heard = "посторонний разговор";
+            f.voice.start(f.client);
+            f.await(() -> f.backend.chunks.size() >= 3);
+            check(!f.states.contains("processing") && !f.states.contains("listening") && !f.states.contains("checking_wake"),
+                    "Background audio activated or froze the order-list context");
+            f.voice.startReply(f.client, "explicit-smart-reply");
+            f.await(() -> f.states.contains("processing"));
+            check(f.commands.isEmpty(), "Smart pending without wake was dispatched prematurely");
+        }
     }
     private static void check(boolean condition, String reason) { if (!condition) throw new AssertionError(reason); }
 }

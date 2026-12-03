@@ -17,6 +17,7 @@ import android.util.Log;
 import org.json.JSONObject;
 import java.io.IOException;
 import java.net.ProtocolException;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -29,6 +30,7 @@ final class VoiceController {
     interface Listener {
         void onState(String state, String heard, boolean wakeDetected);
         void onCommand(String command);
+        default void onCommand(String command, JSONObject response) { onCommand(command); }
         void onError(Exception error);
     }
 
@@ -59,12 +61,17 @@ final class VoiceController {
         final ReplyWindow replyWindow;
         final PcmTransport transport = new PcmTransport(SystemClock::elapsedRealtime);
         final AtomicBoolean failed = new AtomicBoolean();
+        // Known before POST: even a cancelled or lost creation response can be retired.
+        final String requestedSessionId = UUID.randomUUID().toString().replace("-", "");
         volatile boolean cancelled, commandPending;
         volatile RequestWatch requestWatch;
         long healthySince;
         boolean reportedHealthy;
         String backlogState = "response_delayed";
         long backlogThrough;
+        String displayedState = "", displayedHeard = "";
+        boolean displayedWake;
+        boolean rejectedFinal;
         Run(ApiClient client, String smartOfferId, ReplyWindow replyWindow) {
             this.client = client.fork();
             this.smartOfferId = smartOfferId;
@@ -92,7 +99,7 @@ final class VoiceController {
             synchronized (VoiceController.this) {
                 if (!finished && active == run && !run.cancelled && run.requestWatch == this
                         && !isMicrophoneBlocked() && SystemClock.elapsedRealtime() < run.deadline())
-                    listener.onState(delayedState, "", false);
+                    emitState(run, delayedState, "", false);
             }
         }
         void close() { finished = true; handler.removeCallbacks(callback); }
@@ -215,7 +222,7 @@ final class VoiceController {
             };
             scheduleDeadline(window);
         }
-        listener.onState("connecting", "", false);
+        emitState(run, "connecting", "", false);
         Input input = microphone;
         if (input == null || input.cancelled) {
             input = new Input();
@@ -246,7 +253,8 @@ final class VoiceController {
     synchronized void close() { closed = true; stop(); workers.shutdownNow(); }
 
     private void stream(Run run, Input input) {
-        String sessionId = null;
+        String sessionId = run.requestedSessionId;
+        boolean creationAttempted = false;
         try {
             if (run.cancelled) return;
             input.started.await();
@@ -267,7 +275,10 @@ final class VoiceController {
             int setupTimeout = (int)Math.max(1, Math.min(8000, run.deadline() - sessionRequestStarted));
             JSONObject created;
             RequestWatch setupWatch = watchRequest(run, "session_delayed");
-            try { created = run.client.startVoice(run.smartOfferId, setupTimeout); }
+            try {
+                creationAttempted = true;
+                created = run.client.startVoice(run.smartOfferId, setupTimeout, run.requestedSessionId);
+            }
             finally { setupWatch.close(); }
             long setupMs = SystemClock.elapsedRealtime() - sessionRequestStarted;
             if (setupMs >= 1000) audioDiagnostic("slow stage=session_setup elapsedMs=" + setupMs);
@@ -285,12 +296,16 @@ final class VoiceController {
                     throw new PcmTransport.ExpiredException();
                 PcmTransport.Batch batch = run.transport.awaitBatch(500);
                 if (batch == null) continue;
+                // First 20 ms read-start estimate, mapped once so an idempotent retry
+                // carries the identical capture timestamp rather than its retry time.
+                final double captureEpoch = run.client.serverEpochAt(batch.capturedAt);
+                final double captureUncertainty = run.client.clockUncertainty();
                 final boolean[] retried = {false};
                 JSONObject result = run.transport.upload(batch, run.deadline(), (sequence, pcm, timeout) -> {
                     long uploadStarted = SystemClock.elapsedRealtime();
                     JSONObject response;
                     RequestWatch uploadWatch = watchRequest(run, "response_delayed");
-                    try { response = run.client.voiceChunk(currentSession, sequence, pcm, timeout); }
+                    try { response = run.client.voiceChunk(currentSession, sequence, pcm, timeout, captureEpoch, captureUncertainty); }
                     finally { uploadWatch.close(); }
                     long elapsedMs = SystemClock.elapsedRealtime() - uploadStarted;
                     if (elapsedMs >= PcmTransport.DELAY_HINT_MS)
@@ -339,25 +354,42 @@ final class VoiceController {
                             active = null;
                             clearDeadline(run);
                             if (SystemClock.elapsedRealtime() >= run.deadline()) listener.onError(new PcmTransport.ExpiredException());
-                            else listener.onCommand(command);
+                            else listener.onCommand(command, result);
                         }
                     });
                     return;
                 }
                 String reason = result.optString("reason");
-                String state = "timeout".equals(reason) || "clarify".equals(reason)
+                String state = "timeout".equals(reason) || "clarify".equals(reason) || "no_speech".equals(reason)
                         ? reason : result.optString("state", "waiting_wake");
+                if ("no_speech".equals(state) && run.smartOfferId == null && "waiting_wake".equals(result.optString("state")))
+                    state = "waiting_wake"; // Background sound before a wake phrase is not a failed user request.
+                boolean explicitWake = result.has("wake_confirmed") || result.has("wake_provisional");
+                boolean confirmed = result.optBoolean("wake_confirmed");
+                boolean provisional = result.optBoolean("wake_provisional");
+                boolean listening = "listening".equals(state) || "listening_command".equals(state);
+                if (run.smartOfferId == null && explicitWake && listening)
+                    state = confirmed ? "listening" : provisional ? "checking_wake" : "waiting_wake";
                 JSONObject diagnostics = result.optJSONObject("diagnostics");
-                if (diagnostics != null && diagnostics.optBoolean("pending")) state = "processing";
-                state(run, state, result.optString("heard", ""), result.optBoolean("wake_detected"));
+                if (diagnostics != null && diagnostics.optBoolean("pending") && !"timeout".equals(state)
+                        && !"clarify".equals(state) && !"no_speech".equals(state)) {
+                    if (run.smartOfferId != null || confirmed || !explicitWake && listening) state = "processing";
+                    else if (provisional) state = "checking_wake";
+                    // Pending background audio alone must not activate or freeze the order list.
+                }
+                state(run, state, result.optString("heard", ""), explicitWake ? confirmed : result.optBoolean("wake_detected"));
             }
         } catch (Exception error) {
             if (!run.cancelled) fail(run, error);
         } finally {
             run.cancel();
-            if (sessionId != null) {
+            if (creationAttempted) {
                 ApiClient cleanup = run.client.fork();
-                try { cleanup.endVoice(sessionId); } catch (Exception ignored) { }
+                try {
+                    // Retry only the same identity: never close a newer wake/reply channel.
+                    try { cleanup.endVoice(sessionId); }
+                    catch (Exception firstFailure) { cleanup.endVoice(sessionId); }
+                } catch (Exception ignored) { }
                 finally { cleanup.close(); }
             }
         }
@@ -525,7 +557,7 @@ final class VoiceController {
         handler.post(() -> {
             synchronized (VoiceController.this) {
                 if (active == run && !run.cancelled && microphone == input && !input.cancelled && input.blocked == blocked)
-                    listener.onState(blocked ? "microphone_blocked" : "microphone_recovered", "", false);
+                    emitState(run, blocked ? "microphone_blocked" : "microphone_recovered", "", false);
             }
         });
     }
@@ -548,9 +580,21 @@ final class VoiceController {
     private void state(Run run, String state, String heard, boolean wakeDetected) {
         handler.post(() -> {
             synchronized (VoiceController.this) {
-                if (active == run && !run.cancelled && !isMicrophoneBlocked()) listener.onState(state, heard, wakeDetected);
+                if (active == run && !run.cancelled && !isMicrophoneBlocked()) emitState(run, state, heard, wakeDetected);
             }
         });
+    }
+
+    /** Heartbeats keep the channel alive; only actual feedback transitions repaint its banner. */
+    private void emitState(Run run, String state, String heard, boolean wakeDetected) {
+        if ("listening_reply".equals(state) || "listening_command".equals(state)) state = "listening";
+        if ("no_speech".equals(state)) run.rejectedFinal = true;
+        else if (run.rejectedFinal && "listening".equals(state) && heard.isEmpty()) state = "no_speech";
+        else if ("listening".equals(state) || "checking_wake".equals(state) || "processing".equals(state) || "waiting_wake".equals(state)
+                || "timeout".equals(state) || "clarify".equals(state)) run.rejectedFinal = false;
+        if (state.equals(run.displayedState) && heard.equals(run.displayedHeard) && wakeDetected == run.displayedWake) return;
+        run.displayedState = state; run.displayedHeard = heard; run.displayedWake = wakeDetected;
+        listener.onState(state, heard, wakeDetected);
     }
 
     private void fail(Run run, Exception error) {

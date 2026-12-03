@@ -271,3 +271,50 @@ reflection in voiceui mode. It has no application test hooks, no direct database
 access and no fake predictions. It signs with the
 same local debug key as the app. Tests accept and complete a simulated order and
 advance the simulation clock, so run against the isolated demo database only.
+
+Recorded scenario mode (1.34):
+  adb shell am instrument -w -e recorded true -e isolated true -e server http://10.0.2.2:8002 -e pairingcode YOUR_CODE ru.drive.demo.uitest/.SmokeInstrumentation
+Use a separate expendable recorded-server run, started from its panel, with at
+least one currently visible CSV order. This mode never starts, pauses or seeks
+the recording and never changes the original CSV. It does write test button
+commands to that run's separate ledger. It checks read-only driver state,
+recorded notifications, explicitly simulated bid acceptance, negative
+commands, an accepted full-screen trip that cannot return to the feed, no clock
+skip, voice completion, and income explicitly labelled as demo ledger results.
+The immutable CSV feed remains separate from the active/queued trip overlay.
+Injected text is labelled source=button, not ASR speech.
+It does not test microphone accuracy, real playback timing or acoustic routing.
+The recorded mode has been compiled; execution still requires an Android device.
+Add -e recordedadvice true to also dispatch the seven real assistant buttons
+through reflection and check their answer screens against server responses.
+This optional pass does not fabricate answers or exercise acoustic ASR.
+From 1.30 the recorded test leaves driver input empty unless -e driver is supplied,
+and checks that the session uses the canonical driver returned from the CSV.
+Manually check all seven assistant response screens and their original 5/8-second
+closing delay AFTER recorded audio completion. On any active recorded notice,
+check the full smart card, its original 30-second deadline, serial narration,
+short reply after narration, bid buttons and queued next-order details. Accepting
+or completing these demo trips must not seek, pause or rewrite the CSV timeline.
+Add -e recordedsmart true to exercise the next actual CSV notification while
+the first demo trip is active. Use -e recordedsmartaction accept or bid for the
+passenger price or +30 offer. The test checks the next-order button and details,
+waits for the eight-second modal close without losing the queued order, then
+waits beyond the source notification TTL, completes the first trip and
+checks promotion and completion of the next. Use an expendable run containing
+an upcoming notification: the test never inserts or accelerates source events.
+From 1.34 this test also injects a stale UI offer after reserving the next order
+and verifies that no new smart modal appears while the queue is occupied, with
+notifications left enabled. This instrumentation has been compiled, not run
+on a device here. Host tests separately cover playback suppression, explicit
+command replies and provisional versus confirmed wake activation.
+The recorded bid marks simulated_acceptance=true and passenger_accepted=null;
+its selected price affects the demo trip ledger, not the historical CSV outcome.
+
+Add -e recordedend true for a separate natural-expiry check. Use an expendable
+recording with a visible order and enough time to accept it, but reaching its
+natural end within 60 seconds of the expiry wait. The test does not seek time.
+It checks the finished-session notice, closed dialogs and voice channel, return
+to the feed, retained connection, and refusal to restore the trip on later polls.
+This mode ends with that recording's ledger preserved, not falsely completed.
+Both recordedend and the updated eight-second modal scenario have been compiled;
+execution requires an Android device/emulator.

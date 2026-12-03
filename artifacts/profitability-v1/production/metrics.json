@@ -1,0 +1,107 @@
+{
+  "production": true,
+  "train_rows": 577913,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.35018308984608354,
+      "validation_loss": 0.35018308984608354
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.2802329805207988,
+      "validation_loss": 0.2802329805207988
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.27644368511183404,
+      "validation_loss": 0.27644368511183404
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.27526537225819475,
+      "validation_loss": 0.27526537225819475
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.2743173722017513,
+      "validation_loss": 0.2743173722017513
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.27373756509610453,
+      "validation_loss": 0.27373756509610453
+    },
+    {
+      "epoch": 7,
+      "train_loss": 0.2733614326473636,
+      "validation_loss": 0.2733614326473636
+    },
+    {
+      "epoch": 8,
+      "train_loss": 0.27287017204868014,
+      "validation_loss": 0.27287017204868014
+    },
+    {
+      "epoch": 9,
+      "train_loss": 0.272624185573559,
+      "validation_loss": 0.272624185573559
+    },
+    {
+      "epoch": 10,
+      "train_loss": 0.27215641123185735,
+      "validation_loss": 0.27215641123185735
+    },
+    {
+      "epoch": 11,
+      "train_loss": 0.27197438811150965,
+      "validation_loss": 0.27197438811150965
+    },
+    {
+      "epoch": 12,
+      "train_loss": 0.2716012167784519,
+      "validation_loss": 0.2716012167784519
+    },
+    {
+      "epoch": 13,
+      "train_loss": 0.2712519582343817,
+      "validation_loss": 0.2712519582343817
+    },
+    {
+      "epoch": 14,
+      "train_loss": 0.27097554816174607,
+      "validation_loss": 0.27097554816174607
+    },
+    {
+      "epoch": 15,
+      "train_loss": 0.2708600989465756,
+      "validation_loss": 0.2708600989465756
+    },
+    {
+      "epoch": 16,
+      "train_loss": 0.27056934569749763,
+      "validation_loss": 0.27056934569749763
+    },
+    {
+      "epoch": 17,
+      "train_loss": 0.27040257328604034,
+      "validation_loss": 0.27040257328604034
+    },
+    {
+      "epoch": 18,
+      "train_loss": 0.27013418987416765,
+      "validation_loss": 0.27013418987416765
+    },
+    {
+      "epoch": 19,
+      "train_loss": 0.27004867025351936,
+      "validation_loss": 0.27004867025351936
+    },
+    {
+      "epoch": 20,
+      "train_loss": 0.26980790403064,
+      "validation_loss": 0.26980790403064
+    }
+  ],
+  "calibration_note": "Temperature/threshold transferred from chronological validation; full refit has no independent held-out score."
+}

@@ -1,0 +1,46 @@
+{
+  "kind": "development_example_not_final_shift",
+  "selection": "earliest eligible shift, no outcome or profitability inspection",
+  "require_notification": true,
+  "shift_id": "16670",
+  "driver_id": "1398",
+  "start_at": "2025-12-19 00:01:42",
+  "end_exclusive": "2025-12-19 00:11:42",
+  "duration_seconds": 600,
+  "notification_ttl_seconds": 30,
+  "rows": {
+    "feed_snapshots": 31,
+    "smart_notifications": 6,
+    "orders": 58,
+    "zone_distances": 3249
+  },
+  "excluded_columns": [
+    "status",
+    "final_price",
+    "cancel_ts",
+    "reaction_ts",
+    "outcome",
+    "done_ts"
+  ],
+  "files": {
+    "feed_snapshots.csv": {
+      "sha256": "4ad2dfe0931e2f75cde32cc4a03a66f287d0f2483c154ae1e6e0354b804e6b31"
+    },
+    "smart_notifications.csv": {
+      "sha256": "c0e39f516d4265d98e3d27959906d0aa8ddb4ec90f2c2741f77e1b249b046c23"
+    },
+    "orders.csv": {
+      "sha256": "918215b11ce8f2ce2fe03cc4440aa78899430131bf1fd9fca0b7e91cbdad5210"
+    },
+    "zone_distances.csv": {
+      "sha256": "e33069d982f15c28af20d6018b0fbfb033e4e36fa80e2658517ee20e25822063"
+    }
+  },
+  "recording_metadata": {
+    "shift_id": "16670",
+    "driver_id": "1398",
+    "source_start": "2025-12-19 00:01:42.000",
+    "start_at": "2025-12-19 00:01:42.000",
+    "timezone": "Asia/Yakutsk"
+  }
+}

@@ -39,6 +39,7 @@ public final class SmokeInstrumentation extends Instrumentation {
     private int screenshotIndex;
     private LatencyGateProxy latencyProxy;
     private boolean voiceUiMode;
+    private boolean recordedMode;
 
     @Override public void onCreate(Bundle args) { super.onCreate(args); arguments = args == null ? new Bundle() : args; start(); }
     @Override public void onStart() {
@@ -50,9 +51,14 @@ public final class SmokeInstrumentation extends Instrumentation {
             String server = arguments.getString("server", "http://10.0.2.2:8000");
             String upstream = server;
             String pairing = arguments.getString("pairingcode", "");
-            String driver = arguments.getString("driver", "23357");
+            String driver = arguments.getString("driver", "true".equals(arguments.getString("recorded", "false")) ? "" : "23357");
             if (pairing.isEmpty()) throw new IllegalArgumentException("Supply -e pairingcode with the server pairing code");
             voiceUiMode = "true".equals(arguments.getString("voiceui", "false"));
+            recordedMode = "true".equals(arguments.getString("recorded", "false"));
+            if (recordedMode) {
+                assertTrue(!voiceUiMode && !"true".equals(arguments.getString("latency", "false")), "recorded is a separate mode");
+                requirePrivateVoiceTestServer(server, 8002);
+            }
             if (voiceUiMode) {
                 assertTrue(!"true".equals(arguments.getString("latency", "false")), "voiceui and latency are separate modes");
                 requirePrivateVoiceTestServer(server);
@@ -80,6 +86,7 @@ public final class SmokeInstrumentation extends Instrumentation {
             await(() -> findId("orders_tab") != null && findId("server_input") == null && !textOfId("demo_status").contains("Нет соединения")
                     && findText("Доступные заказы", false) != null, 45000, "Connection failed");
             pass("paired_real_server"); assertNoConfiguredExpenses(); screenshot("orders");
+            if (recordedMode) { testRecordedUi(); success = true; return; }
             if (voiceUiMode) {
                 testVoiceUi(latencyProxy, upstream, pairing, driver);
                 success = true;
@@ -186,7 +193,8 @@ public final class SmokeInstrumentation extends Instrumentation {
             try {
                 report.put("success", success).put("checks", checks).put("screenshots", screenshots)
                         .put("elapsed_ms", SystemClock.elapsedRealtime() - started)
-                        .put("method", voiceUiMode ? "Final-text dispatcher injection by reflection on main thread; real APK, UI, plan and mutation APIs; NOT ASR/microphone verification"
+                        .put("method", recordedMode ? "Recorded scenario UI/button and final-text dispatcher checks; separate interactive ledger, immutable recording; NOT ASR or hardware playback timing verification"
+                                : voiceUiMode ? "Final-text dispatcher injection by reflection on main thread; real APK, UI, plan and mutation APIs; NOT ASR/microphone verification"
                                 : latencyProxy == null ? "Android Instrumentation + UiAutomation, actual APK and real local model API"
                                 : "Android Instrumentation + UiAutomation, real API through latch-controlled loopback proxy")
                         .put("screenshots_directory", directory == null ? JSONObject.NULL : directory.getAbsolutePath());
@@ -204,6 +212,9 @@ public final class SmokeInstrumentation extends Instrumentation {
     }
 
     private void requirePrivateVoiceTestServer(String server) throws Exception {
+        requirePrivateVoiceTestServer(server, 8001);
+    }
+    private void requirePrivateVoiceTestServer(String server, int port) throws Exception {
         assertTrue("true".equals(arguments.getString("isolated", "false")), "voiceui requires -e isolated true for an expendable test database");
         URI uri = new URI(server);
         String host = uri.getHost() == null ? "" : uri.getHost();
@@ -212,10 +223,242 @@ public final class SmokeInstrumentation extends Instrumentation {
         for (String part : octets) if (!part.matches("[0-9]{1,3}") || Integer.parseInt(part) > 255) { ipv4 = false; break; }
         boolean local = host.equals("localhost") || (ipv4 && (host.equals("127.0.0.1") || host.startsWith("10.")
                 || host.startsWith("192.168.") || host.matches("172\\.(?:1[6-9]|2[0-9]|3[01])\\..+")));
-        assertTrue(local && uri.getPort() == 8001 && "http".equals(uri.getScheme())
+        assertTrue(local && uri.getPort() == port && "http".equals(uri.getScheme())
                 && uri.getUserInfo() == null && uri.getQuery() == null && uri.getFragment() == null
                 && (uri.getPath() == null || uri.getPath().isEmpty()),
-                "voiceui accepts only a private HTTP test server on port 8001, never the active port 8000");
+                "This mode accepts only a private HTTP test server on port " + port);
+    }
+
+    private void testRecordedUi() throws Exception {
+        JSONObject session = readDemo("/demo/session");
+        assertTrue("recorded_shift".equals(session.optString("mode")), "Expected isolated recorded server");
+        assertTrue(!session.optString("driver_id").isEmpty(), "Recorded server did not return canonical CSV driver");
+        assertTrue(session.optString("driver_id").equals(((JSONObject)activityField("session")).optString("driver_id")),
+                "Optional empty input overwrote the canonical CSV driver");
+        pass("recorded_connection_accepts_empty_driver_and_uses_csv_identity");
+        JSONObject state = session.optJSONObject("recorded_state");
+        assertTrue(state != null && "running".equals(state.optString("status")), "Start an expendable recording from its panel before this test");
+        assertTrue(textOfId("orders_sort").contains("порядок и состав из CSV"), "Recorded feed is presented as resorted city feed");
+        assertTrue(findId("status_button") != null && findId("status_button").isEnabled(), "Recorded notification preference is disabled");
+        boolean notificationsWereEnabled = findId("status_button").isChecked();
+        if (notificationsWereEnabled) {
+            clickId("status_button");
+            await(() -> findId("status_button") != null && findId("status_button").isEnabled()
+                    && !findId("status_button").isChecked(), 12000, "Could not disable recorded popup preference");
+        }
+        assertTrue(readDemo("/demo/recorded/notifications").optJSONArray("notifications") != null,
+                "Disabling popups removed access to raw CSV notifications");
+        pass("recorded_notifications_are_a_presentation_preference");
+        clickId("voice_activation_indicator");
+        boolean voiceWasEnabled = textOfId("voice_toggle").equals("Выключить микрофон");
+        if (voiceWasEnabled) clickId("voice_toggle");
+        back();
+        clickId("district_tab");
+        assertTrue(findId("district_select") == null || !findId("district_select").isEnabled(), "Recorded district can be changed");
+        pass("recorded_time_and_driver_state_are_read_only");
+        clickId("priority_tab");
+        assertTrue(findText("Уведомления", false) != null, "Recorded notifications tab missing");
+        pass("recorded_notifications_have_separate_screen"); screenshot("recorded_notifications");
+        clickId("orders_tab");
+        dispatchVoiceText("не принимай первый заказ");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")), 12000, "Negative command did not finish");
+        assertNoServerTrip();
+        String first = firstVisibleOrderId();
+        JSONArray shownOrders = (JSONArray)activityField("orders");
+        double passengerPrice = shownOrders.getJSONObject(0).optDouble("offered_price");
+        openFirstOrder("available_orders");
+        assertTrue(first.equals(activityField("detailOrderId")), "Details opened a different recorded order");
+        clickId("order_actions_plus30");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")) && findId("active_trip_screen") != null,
+                12000, "Recorded bid did not open the simulated trip screen");
+        assertNoActionConfirmation();
+        JSONObject accepted = readDemo("/demo/trip-state").optJSONObject("order");
+        assertTrue(accepted != null && Math.abs(accepted.optDouble("offered_price") - passengerPrice - 30) < .01,
+                "Simulated acceptance did not retain the chosen bid");
+        pass("recorded_bid_simulates_acceptance_at_the_displayed_price");
+        assertTrue(first.equals(readDemo("/demo/session").optString("active_order_id")), "A different order was accepted");
+        assertTrue(findId("trip_skip") == null || !findId("trip_skip").isVisibleToUser(), "Recorded trip exposes clock skip");
+        JSONArray localOrders = (JSONArray)activityField("orders");
+        for (int i = 0; i < localOrders.length(); i++) assertTrue("open".equals(localOrders.getJSONObject(i).optString("status")), "A recorded card was pinned/accepted locally");
+        back(); assertTrue(findId("active_trip_screen") != null, "Back escaped active recorded trip");
+        pass("recorded_trip_overlay_locks_navigation_without_changing_csv_feed");
+        dispatchVoiceText("открой доходы");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")), 12000, "Navigation command did not finish");
+        assertTrue(findId("active_trip_screen") != null, "Voice navigation escaped active trip");
+        if ("true".equals(arguments.getString("recordedend", "false"))) {
+            testRecordedSessionEnd(); return;
+        }
+        dispatchVoiceText("заверши поездку");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")) && findId("active_trip_screen") == null,
+                12000, "Voice did not complete the exact recorded overlay trip");
+        assertNoActionConfirmation(); assertNoServerTrip();
+        assertTrue(session.optString("run_id").equals(readDemo("/demo/session").optString("run_id")), "Completion reset the recorded run");
+        pass("recorded_voice_completion_returns_to_live_recording");
+        dispatchVoiceText("открой доходы");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")) && findText("Демонстрационные поездки", false) != null,
+                12000, "Recorded income did not identify the separate demo ledger");
+        assertTrue(readDemo("/demo/income").optInt("completed_rides") >= 1, "Completed overlay trip missing from demo income");
+        pass("recorded_income_labels_demo_outcomes");
+        dispatchVoiceText("покажи ленту заказов");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")) && findId("available_orders") != null,
+                12000, "Recorded navigation did not restore feed");
+        assertNoServerTrip(); screenshot("recorded_feed_after_command");
+        if ("true".equals(arguments.getString("recordedadvice", "false"))) testRecordedAdvice();
+        if ("true".equals(arguments.getString("recordedsmart", "false"))) testRecordedSmartReservation();
+        if (notificationsWereEnabled && findId("status_button") != null && !findId("status_button").isChecked()) {
+            clickId("status_button");
+            await(() -> findId("status_button") != null && findId("status_button").isEnabled()
+                    && findId("status_button").isChecked(), 12000, "Could not restore notification preference");
+        }
+        if (voiceWasEnabled) { clickId("voice_activation_indicator"); clickId("voice_toggle"); back(); }
+    }
+
+    /** Optional: requires an actual upcoming CSV notification in the expendable run; never invents an offer. */
+    private void testRecordedSmartReservation() throws Exception {
+        dispatchVoiceText("прими первый заказ");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")) && findId("active_trip_screen") != null,
+                12000, "Could not start the primary simulated trip");
+        String primary = readDemo("/demo/session").optString("active_order_id");
+        dispatchVoiceText("включи уведомления");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")), 12000, "Notification preference command failed");
+        await(() -> findId("smart_offer") != null, 45000, "Fixture needs an upcoming unconsumed CSV notification within 45 seconds");
+        JSONObject offer = (JSONObject)activityField("smartOffer");
+        JSONObject announced = offer.getJSONObject("order");
+        String next = announced.optString("order_id");
+        assertTrue(!primary.equals(next), "Smart notification repeats the current trip");
+        JSONObject context = capturedVoiceContext();
+        assertTrue("smart".equals(context.optString("screen"))
+                && offer.optString("notification_id").equals(context.optString("notification_id"))
+                && next.equals(context.optString("selected_order_id")), "Popup command targets another screen or notification");
+        assertTrue(context.optJSONArray("orders").length() == 0, "Popup voice context exposes hidden feed ordinals");
+        for (String id : new String[]{"smart_timer", "smart_voice_panel", "smart_plus30", "smart_plus50", "smart_ai_propose", "smart_custom", "smart_accept"})
+            assertTrue(findId(id) != null, "Recorded smart popup lacks " + id);
+        boolean bid = "bid".equals(arguments.getString("recordedsmartaction", "accept"));
+        double expectedPrice = announced.optDouble("offered_price") + (bid ? 30 : 0);
+        clickId(bid ? "smart_plus30" : "smart_accept");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")) && findId("smart_queued_order") != null,
+                12000, "Accepted smart order was not pinned above the trip");
+        assertNoActionConfirmation();
+        JSONObject trip = readDemo("/demo/trip-state");
+        JSONObject queued = trip.optJSONObject("queued_order");
+        assertTrue(queued != null && next.equals(queued.optString("order_id"))
+                && Math.abs(queued.optDouble("offered_price") - expectedPrice) < .01, "Queued order or accepted price differs from the popup");
+        // A delayed poll carrying the previous valid offer cannot reopen a popup after reservation.
+        Method showSmart = activity.getClass().getDeclaredMethod("showSmartOffer", JSONObject.class); showSmart.setAccessible(true);
+        final Throwable[] staleFailure = {null};
+        runOnMainSync(() -> { try { showSmart.invoke(activity, offer); } catch (Throwable failure) { staleFailure[0] = failure; } });
+        assertTrue(staleFailure[0] == null && activityField("smartDialog") == null,
+                "A stale offer reopened after the next trip had been accepted");
+        clickId("smart_queued_order");
+        assertTrue(next.equals(activityField("detailOrderId")) && Boolean.TRUE.equals(activityField("detailQueued")),
+                "Next-order details opened another order");
+        assertTrue(findId("order_actions_accept") == null, "Queued details allow accepting the same order twice");
+        screenshot("recorded_smart_reserved_details");
+        // Only the modal closes at eight seconds; the reservation and full trip remain.
+        await(() -> activityField("orderDetailsDialog") == null, 10000, "Next-order details did not close after eight seconds");
+        assertTrue(findId("active_trip_screen") != null && findId("smart_queued_order") != null,
+                "Closing queued details discarded the trip or next-order button");
+        // Keep notifications enabled while crossing the source TTL; a reserved next trip suppresses popups.
+        long quietUntil = SystemClock.elapsedRealtime() + 23000;
+        while (SystemClock.elapsedRealtime() < quietUntil) {
+            assertTrue(activityField("smartDialog") == null, "Another smart popup interrupted a trip with an existing reservation");
+            SystemClock.sleep(500);
+        }
+        clickId("smart_queued_order");
+        assertTrue(next.equals(activityField("detailOrderId")) && Boolean.TRUE.equals(activityField("detailQueued")),
+                "CSV notification expiry prevented reopening the accepted next-order details");
+        assertTrue(next.equals(readDemo("/demo/session").optString("queued_order_id")), "CSV expiry erased the reservation");
+        back();
+        dispatchVoiceText("выключи уведомления");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")), 12000, "Could not pause popup presentation before fixture cleanup");
+        dispatchVoiceText("заверши поездку");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")), 12000, "Primary trip completion failed");
+        assertTrue(findId("active_trip_screen") != null && next.equals(readDemo("/demo/session").optString("active_order_id")),
+                "Reserved order did not become the full-screen current trip");
+        back(); assertTrue(findId("active_trip_screen") != null, "Promotion unlocked navigation to the feed");
+        dispatchVoiceText("заверши поездку");
+        await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending")) && findId("active_trip_screen") == null,
+                12000, "Promoted trip did not finish");
+        assertNoServerTrip();
+        pass("recorded_smart_" + (bid ? "bid" : "accept") + "_reservation_survives_csv_expiry_and_promotes");
+    }
+
+    /** Optional near-end fixture: wait for the real server deadline, without altering recorded time. */
+    private void testRecordedSessionEnd() throws Exception {
+        Object client = activityField("api");
+        await(() -> findId("active_trip_screen") == null && findText("Сессия симуляции завершена", false) != null,
+                60000, "Fixture must reach its natural recorded deadline within 60 seconds");
+        assertTrue(client == activityField("api") && Boolean.TRUE.equals(activityField("connected")), "Session end discarded the reusable connection");
+        assertTrue(activityField("recordedActiveOrder") == null && activityField("queuedOrder") == null,
+                "Finished recording kept the trip overlay locked");
+        for (String field : new String[]{"smartDialog", "orderDetailsDialog", "currentSheet", "voiceUiContext"})
+            assertTrue(activityField(field) == null, "Finished recording retained " + field);
+        assertTrue(Integer.valueOf(0).equals(activityField("tab")), "Session end did not return to the feed");
+        assertTrue(((JSONArray)activityField("orders")).length() == 0, "Finished feed still presents actionable old orders");
+        Object voice = activityField("voice");
+        Method running = voice.getClass().getDeclaredMethod("isRunning"); running.setAccessible(true);
+        assertTrue(!Boolean.TRUE.equals(running.invoke(voice)), "Voice channel survived session expiry");
+        SystemClock.sleep(3000); // Several ordinary poll responses must not restore the accepted ledger trip.
+        assertTrue(activityField("recordedActiveOrder") == null && findId("active_trip_screen") == null,
+                "Late trip snapshot resurrected the expired screen");
+        dispatchVoiceText("прими первый заказ");
+        assertTrue(activityField("recordedActiveOrder") == null && !Boolean.TRUE.equals(activityField("recordedCommandPending")),
+                "A late user command reopened a finished recording");
+        pass("recorded_natural_expiry_closes_overlays_voice_and_keeps_connection");
+        screenshot("recorded_session_finished");
+    }
+
+    /** Invokes the real seven-button dispatcher; answers still come from the isolated server. */
+    private void testRecordedAdvice() throws Exception {
+        String[] actions = {"waiting_zone", "shift_plan", "orders", "bid", "after_dropoff", "break", "daily_report"};
+        String[] titles = {"Где ждать заказ", "План смены", "Выгодные заказы", "Рекомендуемая ставка", "После высадки", "Ритм работы", "Итог дня"};
+        for (int i = 0; i < actions.length; i++) {
+            final String action = actions[i], title = titles[i];
+            final Throwable[] error = new Throwable[1];
+            runOnMainSync(() -> {
+                try {
+                    Method ask = activity.getClass().getDeclaredMethod("ask", String.class, String.class, JSONObject.class);
+                    ask.setAccessible(true);
+                    Field field = activity.getClass().getDeclaredField("orders"); field.setAccessible(true);
+                    JSONArray visible = (JSONArray)field.get(activity);
+                    ask.invoke(activity, action, title, visible.length() == 0 ? null : visible.optJSONObject(0));
+                } catch (Throwable failure) { error[0] = failure; }
+            });
+            if (error[0] != null) throw new IllegalStateException("Recorded advice dispatcher failed", error[0]);
+            await(() -> !Boolean.TRUE.equals(activityField("recordedCommandPending"))
+                    && findId("assistant_result") != null && findText(title, false) != null, 30000,
+                    "Recorded answer screen missing for " + action);
+            assertTrue(findId("audio_play") == null, "Recorded answer exposes duplicate legacy /me/speech playback");
+            if ("orders".equals(action)) {
+                JSONObject context = capturedVoiceContext();
+                JSONArray shown = (JSONArray)activityField("sheetVoiceOrders");
+                assertTrue(!context.optString("advice_view_id").isEmpty(), "Server-issued profitable-order view token was not captured");
+                assertTrue(context.optString("advice_view_id").equals(activityField("sheetVoiceAdviceViewId")), "Captured view token differs from displayed advice");
+                JSONArray refs = context.optJSONArray("orders");
+                assertTrue(shown != null && shown.length() <= 5 && refs != null && refs.length() == shown.length(), "Voice ordinal list differs from the five displayed cards");
+                for (int n = 0; n < shown.length(); n++) assertTrue(
+                        shown.optJSONObject(n).optString("order_id").equals(refs.optJSONObject(n).optString("order_id")),
+                        "Voice ordinal silently reorders the profitable cards");
+            }
+            assertNoConfiguredExpenses(); screenshot("recorded_advice_" + action);
+            back();
+            assertTrue(capturedVoiceContext().optString("advice_view_id").isEmpty(), "Closed advice view leaked its token into the feed");
+            pass("recorded_assistant_screen_" + action);
+        }
+    }
+
+    private JSONObject capturedVoiceContext() {
+        final JSONObject[] result = new JSONObject[1]; final Throwable[] error = new Throwable[1];
+        runOnMainSync(() -> {
+            try {
+                Method capture = activity.getClass().getDeclaredMethod("captureVoiceUiContext"); capture.setAccessible(true);
+                Object value = capture.invoke(activity);
+                Field context = value.getClass().getDeclaredField("context"); context.setAccessible(true);
+                result[0] = (JSONObject)context.get(value);
+            } catch (Throwable failure) { error[0] = failure; }
+        });
+        if (error[0] != null) throw new IllegalStateException("Could not observe captured voice context", error[0]);
+        return result[0];
     }
 
     /** Read actual application state for assertions; never write private fields or fabricate a plan. */

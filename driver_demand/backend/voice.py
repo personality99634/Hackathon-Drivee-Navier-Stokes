@@ -36,10 +36,12 @@ DEFAULT_MODEL = (
     / "voice"
     / "vosk-model-small-ru-0.22"
 )
-# The brand is out of vocabulary in the Russian model. These narrowly bounded
-# phonetic spellings still require the complete two-word address, including эй.
+# The brand is out of vocabulary. The finite phonetic spellings below include
+# actual final transcripts from a driver run (voiced/unvoiced consonants).
+# This is not fuzzy matching: the complete address, including эй, is required.
 WAKE_PATTERN = re.compile(
-    r"(?<!\w)эй(?:\s+(?:драйв\s+и|драйви|драйве|драйв|драйвер|драви)|драйви)(?!\w)"
+    r"(?<!\w)эй(?:\s+(?:драйв\s+и|драйви|драйве|драйв|драйвер|драви|"
+    r"трайви|трайве|трейви|трайби|трайди)|(?:драйви|драйве|трайви|трайве|трейви|трайби|трайди))(?!\w)"
 )
 
 
@@ -193,8 +195,11 @@ class VoiceSession:
     wake_at: float = 0.0
     wake_audio_at: float = 0.0
     wake_in_current_utterance: bool = False
+    wake_confirmed: bool = False
     closed: bool = False
     released: bool = False
+    disposal_started: bool = False
+    retired_result: dict | None = None
     smart_offer_id: str | None = None
     reply_deadline: float = 0.0
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -219,17 +224,33 @@ class VoiceSessions:
         self.per_driver = per_driver
         self.smart_offer_validator = smart_offer_validator
         self.sessions: dict[str, VoiceSession] = {}
+        self.pending = {}
+        self.retiring = {}
+        self.tombstones = OrderedDict()
+        self.driver_owners = {}
+        self.session_finalizer = None
         self.lock = threading.Lock()
         self.closed = False
 
     def _cleanup(self, now):
+        for key, (_, at) in list(self.tombstones.items()):
+            if now - at > max(180, self.idle_ttl * 2):
+                self.tombstones.pop(key, None)
         expired = []
         for session_id, session in list(self.sessions.items()):
             if session.closed or now - session.last_activity > self.idle_ttl:
                 del self.sessions[session_id]
                 session.closed = True
+                self._remember_closed(session_id, session.driver)
+                self.retiring[session_id] = session
                 expired.append(session)
         return expired
+
+    def _remember_closed(self, session_id, driver):
+        self.tombstones[session_id] = (driver, self.clock())
+        self.tombstones.move_to_end(session_id)
+        while len(self.tombstones) > 1024:
+            self.tombstones.popitem(last=False)
 
     @staticmethod
     def _release(session):
@@ -237,19 +258,40 @@ class VoiceSessions:
             session.released = True
             close_recognizer(session.recognizer)
 
-    def _dispose(self, sessions):
-        # Never wait for decoding or resource release under the registry lock.
+    def _dispose(self, sessions, *, finalizer=None):
+        # Detach first. A busy native decoder or recorded tail flush must not
+        # prevent the next wake/reply session from acquiring the driver's slot.
+        # Retiring resources still count towards the global bound.
+        finalizer = finalizer or self.session_finalizer
         for session in sessions:
-            with session.lock:
-                session.replies.clear()
-                self._release(session)
+            with self.lock:
+                if session.disposal_started:
+                    continue
+                session.disposal_started = True
+            def finish(item=session):
+                try:
+                    if finalizer is not None:
+                        finalizer(item)
+                finally:
+                    with item.lock:
+                        item.replies.clear()
+                        self._release(item)
+                    with self.lock:
+                        self.retiring.pop(item.session_id, None)
+            if finalizer is not None or not session.lock.acquire(blocking=False):
+                threading.Thread(target=finish, name="voice-session-close", daemon=True).start()
+            else:
+                session.lock.release()
+                finish()
 
     def _check_capacity(self, driver):
         if self.closed:
             raise HTTPException(503, "Голосовой сервер останавливается.")
-        if sum(item.driver == driver for item in self.sessions.values()) >= self.per_driver:
+        count = sum(item.driver == driver for item in self.sessions.values())
+        count += sum(item['driver'] == driver and not item['cancelled'] for item in self.pending.values())
+        if count >= self.per_driver:
             raise HTTPException(429, "Закройте предыдущую голосовую сессию этого водителя.")
-        if len(self.sessions) >= self.max_sessions:
+        if len(self.sessions) + len(self.pending) + len(self.retiring) >= self.max_sessions:
             raise HTTPException(503, "Все голосовые каналы заняты. Повторите позже.")
 
     @staticmethod
@@ -259,6 +301,8 @@ class VoiceSessions:
             "state": session.state,
             "heard": "",
             "wake_detected": False,
+            "wake_confirmed": session.wake_confirmed,
+            "wake_provisional": session.state == "listening" and not session.wake_confirmed,
             "command": None,
             "utterance_id": None,
             "next_sequence": session.next_sequence,
@@ -285,7 +329,10 @@ class VoiceSessions:
             raise HTTPException(409, "Время ответа на смарт-уведомление истекло.")
         return min(SMART_REPLY_SECONDS, remaining)
 
-    def create(self, driver, smart_offer_id=None):
+    def create(self, driver, smart_offer_id=None, client_session_id=None, *, owner=None):
+        if client_session_id is not None and not re.fullmatch(r"[a-f0-9]{32}", client_session_id):
+            raise HTTPException(422, "Некорректный идентификатор голосового запроса.")
+        session_id = client_session_id or uuid.uuid4().hex
         now = self.clock()
         remaining = (
             self._validate_smart_offer(driver, smart_offer_id)
@@ -297,16 +344,25 @@ class VoiceSessions:
         try:
             with self.lock:
                 expired = self._cleanup(self.clock())
+                if driver in self.driver_owners and self.driver_owners[driver] != owner:
+                    raise HTTPException(401, "Голосовое подключение заменено новым.")
+                if session_id in self.tombstones:
+                    raise HTTPException(409, "Голосовой запрос уже отменён.")
+                if session_id in self.sessions or session_id in self.pending:
+                    raise HTTPException(409, "Голосовой запрос уже создан.")
                 self._check_capacity(driver)
+                pending = {'driver': driver, 'cancelled': False, 'owner': owner}
+                self.pending[session_id] = pending
         finally:
             self._dispose(expired)
         factory = self.recognizer_factory
         if smart_offer_id is not None:
             factory = getattr(factory, "create_smart_reply", factory)
-        recognizer = factory()
+        recognizer = None
         installed = False
         expired = []
         try:
+            recognizer = factory()
             if smart_offer_id is not None:
                 # The model may take time to load. Revalidate before allowing
                 # capture, so that model loading never extends the offer TTL.
@@ -316,19 +372,27 @@ class VoiceSessions:
                 if self.clock() >= deadline:
                     raise HTTPException(409, "Время ответа на смарт-уведомление истекло.")
             now = self.clock()
-            session = VoiceSession(uuid.uuid4().hex, driver, recognizer, now)
+            session = VoiceSession(session_id, driver, recognizer, now)
             if smart_offer_id is not None:
                 session.smart_offer_id = smart_offer_id
                 session.reply_deadline = deadline
                 session.state = "listening_reply"
             with self.lock:
                 expired = self._cleanup(self.clock())
-                self._check_capacity(driver)
+                if self.closed:
+                    raise HTTPException(503, "Голосовой сервер останавливается.")
+                if pending['cancelled'] or session_id in self.tombstones:
+                    raise HTTPException(409, "Голосовой запрос уже отменён.")
+                if driver in self.driver_owners and self.driver_owners[driver] != owner:
+                    raise HTTPException(401, "Голосовое подключение заменено новым.")
+                self.pending.pop(session_id, None)
                 self.sessions[session.session_id] = session
                 installed = True
         finally:
+            with self.lock:
+                self.pending.pop(session_id, None)
             self._dispose(expired)
-            if not installed:
+            if not installed and recognizer is not None:
                 close_recognizer(recognizer)
         return self._response(
             session,
@@ -348,14 +412,46 @@ class VoiceSessions:
             raise HTTPException(404, "Голосовая сессия не найдена или истекла.")
         return session
 
-    def close(self, session_id, driver):
-        session = self._get(session_id, driver)
-        with session.lock:
-            session.closed = True
-            session.replies.clear()
-            self._release(session)
+    def detach(self, session_id, driver):
+        """Cancel this exact identity, including a POST whose response was lost."""
         with self.lock:
-            self.sessions.pop(session_id, None)
+            session = self.sessions.get(session_id)
+            pending = self.pending.get(session_id)
+            tombstone = self.tombstones.get(session_id)
+            actual_driver = session.driver if session else pending['driver'] if pending else tombstone[0] if tombstone else driver
+            if actual_driver != driver or not re.fullmatch(r"[a-f0-9]{32}", session_id):
+                raise HTTPException(404, "Голосовая сессия не найдена или истекла.")
+            self._remember_closed(session_id, driver)
+            if pending is not None:
+                pending['cancelled'] = True
+            if session is not None:
+                self.sessions.pop(session_id)
+                session.closed = True
+                self.retiring[session_id] = session
+            return session
+
+    def close(self, session_id, driver):
+        session = self.detach(session_id, driver)
+        if session is not None:
+            self._dispose([session])
+        return {"status": "closed"}
+
+    def retire_driver(self, driver, *, owner=None, finalizer=None):
+        """Called only after authenticated replacement of a recorded client."""
+        with self.lock:
+            if owner is not None:
+                self.driver_owners[driver] = owner
+            sessions = [item for item in self.sessions.values() if item.driver == driver]
+            for session in sessions:
+                self.sessions.pop(session.session_id)
+                session.closed = True
+                self.retiring[session.session_id] = session
+                self._remember_closed(session.session_id, driver)
+            for key, item in self.pending.items():
+                if item['driver'] == driver:
+                    item['cancelled'] = True
+                    self._remember_closed(key, driver)
+        self._dispose(sessions, finalizer=finalizer)
         return {"status": "closed"}
 
     def shutdown(self):
@@ -368,12 +464,16 @@ class VoiceSessions:
             self.sessions.clear()
             for session in sessions:
                 session.closed = True
+                self.retiring[session.session_id] = session
+            for pending in self.pending.values():
+                pending['cancelled'] = True
         self._dispose(sessions)
         close_recognizer(self.recognizer_factory)
 
     def _reset_gate(self, session):
         session.state = "waiting_wake"
         session.wake_in_current_utterance = False
+        session.wake_confirmed = False
         session.wake_at = session.wake_audio_at = 0.0
 
     def _check_smart_deadline(self, session, driver, *, validate=True):
@@ -454,6 +554,11 @@ class VoiceSessions:
                     decoded
                 )
                 raw_heard = str(result.get("text" if final else "partial", ""))
+                if final and not raw_heard.strip():
+                    # A final decoder rejection is different from an empty
+                    # streaming heartbeat. Let the client stop showing an old
+                    # provisional word and explicitly invite a fresh attempt.
+                    reason = "no_speech"
                 oversized_final = final and len(raw_heard) > 500
                 display_heard = raw_heard[:500]
                 heard = (
@@ -493,7 +598,13 @@ class VoiceSessions:
 
             decode_seconds = time.perf_counter() - decoding
             if session.closed:
-                self._release(session)
+                if self.session_finalizer is not None:
+                    # Preserve already consumed speech only for the recorded
+                    # close logger. A retired channel never returns a command.
+                    if final:
+                        session.retired_result = result
+                else:
+                    self._release(session)
                 raise HTTPException(404, "Голосовая сессия закрыта.")
             if session.smart_offer_id is not None:
                 checking = time.perf_counter()
@@ -546,12 +657,24 @@ class VoiceSessions:
                 wake_match = None
             elif addressed_wake is not None:
                 wake_match = addressed_wake
+                # This packet contains a fresh address after the previous
+                # window expired. Do not mask it with the old window's timeout.
+                if reason == "timeout":
+                    reason = None
                 if session.state == "waiting_wake":
                     session.state = "listening"
                     session.wake_at = now
                     session.wake_audio_at = session.audio_seconds
                     wake_detected = True
                 session.wake_in_current_utterance = True
+                if final:
+                    # The partial preview reserves context but does not tell the
+                    # UI that the address is confirmed. Start the command window
+                    # at the confirmed standalone address, not an earlier guess.
+                    wake_detected = not session.wake_confirmed
+                    session.wake_confirmed = True
+                    session.wake_at = now
+                    session.wake_audio_at = session.audio_seconds
 
             if final and session.state == "listening":
                 if wake_match is not None:
@@ -577,6 +700,13 @@ class VoiceSessions:
             )
             if smart_reply is not None:
                 response["smart_reply"] = smart_reply
+            if final and raw_heard:
+                # Optional metadata for recorded evaluation. Normal city mode
+                # still does not persist transcripts or audio.
+                response["speech_final_id"] = utterance_id or uuid.uuid4().hex
+                response["recognized_text"] = raw_heard
+                if isinstance(result.get("speech_end_audio_s"), (int, float)):
+                    response["speech_end_audio_s"] = result["speech_end_audio_s"]
             if reason:
                 response["reason"] = reason
             response["timing"] = {
@@ -600,6 +730,7 @@ class VoiceSessions:
 class VoiceSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     smart_offer_id: str | None = Field(default=None, min_length=1, max_length=128)
+    client_session_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
 
 def register_voice_routes(
@@ -622,7 +753,8 @@ def register_voice_routes(
         body: VoiceSessionRequest | None = None, driver=Depends(current_driver)
     ):
         return await asyncio.to_thread(
-            sessions.create, driver, body.smart_offer_id if body is not None else None
+            sessions.create, driver, body.smart_offer_id if body is not None else None,
+            body.client_session_id if body is not None else None
         )
 
     @app.post("/me/voice/sessions/{session_id}/audio")

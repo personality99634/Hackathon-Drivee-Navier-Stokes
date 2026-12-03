@@ -190,7 +190,8 @@ public final class ActiveTripView extends LinearLayout {
                        boolean busy, String error, String age) {
         this.order = order == null ? new JSONObject() : order;
         this.session = session == null ? new JSONObject() : session;
-        setText(heading, clean(this.order, "order_id").isEmpty() ? "Подключение" : "В поездке");
+        setText(heading, clean(this.order, "order_id").isEmpty() ? "Подключение"
+                : "recorded_shift".equals(clean(this.session, "mode")) ? "Демо-поездка" : "В поездке");
         boolean hasPassenger = !clean(this.order, "passenger_id").isEmpty();
         String identity = hasPassenger ? clean(this.order, "passenger_id") : clean(this.order, "source_order_id");
         if (identity.isEmpty()) identity = clean(this.order, "order_id");
@@ -218,7 +219,8 @@ public final class ActiveTripView extends LinearLayout {
         int nextTop = dp(hasNext ? 60 : 12);
         if (skipParams.topMargin != nextTop) { skipParams.topMargin = nextTop; skip.setLayoutParams(skipParams); }
         skip.setEnabled(canAct && !busy); complete.setEnabled(canAct && !busy);
-        skip.setVisibility("csv_timeline".equals(clean(this.order, "source_kind")) ? VISIBLE : GONE);
+        skip.setVisibility(!"recorded_shift".equals(clean(this.session, "mode"))
+                && "csv_timeline".equals(clean(this.order, "source_kind")) ? VISIBLE : GONE);
         skip.setAlpha(skip.isEnabled() ? 1 : .55f); complete.setAlpha(complete.isEnabled() ? 1 : .55f);
         setText(complete, busy ? "Обновляем поездку…" : "Завершить поездку");
         String problem = error == null ? "" : error.trim();

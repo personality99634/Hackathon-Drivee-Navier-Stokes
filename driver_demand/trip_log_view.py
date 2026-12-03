@@ -30,6 +30,8 @@ STAGES = {
     "trip_screen_pending": "Экран поездки: ожидание данных",
     "trip_screen_ready": "Экран поездки готов",
     "response_shown": "Результат показан на экране",
+    "command_resolved": "Команда разобрана, заказ определён",
+    "action_applied": "Действие применено к демонстрационной поездке",
     "request_failed": "Ошибка запроса",
     "request_cancelled": "Запрос отменён до отправки",
     "response_discarded": "Устаревший ответ не применён",

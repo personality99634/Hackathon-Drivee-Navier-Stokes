@@ -31,6 +31,61 @@ class SemanticEncoder:
         return np.array([self.anchors.get(text, self.query) for text in texts], dtype=np.float32)
 
 
+@pytest.mark.parametrize("text", [
+    "Открой следующий заказ", "Покажи следующий заказ", "Открывай следующий заказ",
+    "Следующий заказ", "следующий зака", "следующий закза", "Нажми на следующий заказ",
+    "Перейди к следующему заказу", "Пожалуйста, покажи мне следующий заказ",
+])
+def test_observed_next_order_requests_share_one_read_only_selector(text):
+    result = UiCommandRouter(NoEncoder()).route(text)
+    assert result["status"] == "matched" and result["action"] == "open_order"
+    assert result["selector"] == {"kind": "next", "profitable": False}
+
+
+@pytest.mark.parametrize("verb", ["возьми", "бери", "забери", "прими", "принимай"])
+@pytest.mark.parametrize("noun", ["заказ", "зака", "закза"])
+def test_accept_synonyms_and_observed_noun_errors_preserve_second_position(verb, noun):
+    result = UiCommandRouter(NoEncoder()).route(f"{verb} второй {noun}")
+    assert result["status"] == "matched" and result["action"] == "accept_order"
+    assert result["selector"] == {"kind": "ordinal", "index": 2, "profitable": False}
+
+
+@pytest.mark.parametrize("text,action", [
+    ("Выгодные районы", "assistant"), ("Когда выйти и закончить?", "assistant"),
+    ("Когда начать работу и во сколько закончить работу", "assistant"),
+    ("Покажи выгодные районы после высадки", "assistant"),
+    ("Заказы", "navigate"), ("Вернись на ленту заказов", "navigate"),
+])
+def test_observed_short_read_only_requests_do_not_require_embeddings(text, action):
+    result = UiCommandRouter(NoEncoder()).route(text)
+    assert (result["status"] if action == "assistant" else result.get("action")) == action
+    if action == "navigate":
+        assert result["tab"] == "orders"
+
+
+@pytest.mark.parametrize("text", [
+    "не возьми второй закза", "не открывай следующий зака", "если можно возьми второй зака",
+    "возьми второй закза или третий", "бери второй закза за 200 или 300",
+    "прими втрй заказ", "предложи первому закза двеcти рублей", "бери второй заказчик",
+    "второй заказ", "выгодный заказ возьми", "открой следующий заказ и прими его",
+    "выгодные районы и прими второй заказ", "когда выйти и закончить и прими заказ",
+])
+def test_typo_support_does_not_repair_intent_numbers_negation_or_extra_words(text):
+    result = UiCommandRouter(SemanticEncoder("accept_order")).route(text)
+    assert result["status"] == "clarify"
+
+
+@pytest.mark.parametrize("text,index", [
+    ("Раскрывай карточку второй заявки", 2),
+    ("Перейди к подробностям третьего заказа", 3),
+    ("Отобрази детали пятого заказа", 5),
+])
+def test_read_only_inflected_detail_requests_keep_exact_ordinal(text, index):
+    result = UiCommandRouter(NoEncoder()).route(text)
+    assert result["action"] == "open_order"
+    assert result["selector"] == {"kind": "ordinal", "index": index, "profitable": False}
+
+
 @pytest.mark.parametrize("text,action,fields", [
     ("Эй, Драйви, прими первый заказ!", "accept_order", {"selector": {"kind": "ordinal", "index": 1, "profitable": False}}),
     ("Пожалуйста, возьми третью заявку", "accept_order", {"selector": {"kind": "ordinal", "index": 3, "profitable": False}}),
@@ -180,4 +235,45 @@ def test_invalid_input_never_calls_model():
 def test_read_only_advice_is_not_blocked_by_mutation_guards(text):
     result = UiCommandRouter(SemanticEncoder("assistant")).route(text)
     assert result["status"] == "assistant"
+    assert "action" not in result
+
+
+@pytest.mark.parametrize("text", [
+    "Выгодный район.", "Эй, Драйви, выгодный район", "Выгодный район после высадки",
+    "Выгодный заказ", "Выгодные заказы", "Покажи выгодный район", "Подскажи мне выгодный заказ",
+    "План смены", "Ставка AI", "Перерыв", "Итоги смены", "Отчёт за день",
+])
+def test_short_feature_names_from_recorded_session_do_not_need_semantic_fallback(text):
+    result = UiCommandRouter(NoEncoder()).route(text)
+    assert result["status"] == "assistant", result
+    assert "action" not in result
+
+
+@pytest.mark.parametrize("text,tab", [
+    ('Перейди во вторую вкладку "Доходы".', "income"),
+    ('Переключись во вторую вкладку «Доходы»', "income"),
+    ('Покажи вторую вкладку “Доходы”', "income"),
+    ("Открой вторую вкладку", "income"),
+    ("Перейди на 2-ю вкладку доходы", "income"),
+    ("Открой вкладку номер 2", "income"),
+    ("Покажи первую вкладку заказы", "orders"),
+    ("Открой вкладку 4", "payment"),
+    ("Открой уведомления", "priority"),
+    ('Перейди в третью вкладку "Уведомления"', "priority"),
+])
+def test_navigation_accepts_matching_tab_position_and_asr_quotes(text, tab):
+    result = UiCommandRouter(NoEncoder()).route(text)
+    assert result["status"] == "matched", result
+    assert result["action"] == "navigate" and result["tab"] == tab
+
+
+@pytest.mark.parametrize("text", [
+    'Перейди в первую вкладку "Доходы"', "Открой вторую вкладку оплата",
+    '"Открой вкладку доходы"', 'Прими первый заказ "Доходы"',
+    "Выгодный заказ прими первый", "Выгодный район и прими первый заказ",
+    "Не принимай выгодный заказ", "Бери выгодный заказ", "Предложи выгодному заказу 200",
+])
+def test_feature_names_and_tab_quotes_do_not_authorize_ambiguous_mutations(text):
+    result = UiCommandRouter(SemanticEncoder("accept_order")).route(text)
+    assert result["status"] == "clarify", result
     assert "action" not in result

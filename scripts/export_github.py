@@ -101,6 +101,14 @@ def source_files(source):
         path = source / "artifacts/city-v1" / filename
         if path.is_file():
             result[path.relative_to(source).as_posix()] = path
+    for checkpoint in ('historical', 'production'):
+        for filename in ('model.pt', 'manifest.json', 'metrics.json'):
+            path = source / 'artifacts/profitability-v1' / checkpoint / filename
+            if path.is_file():
+                result[path.relative_to(source).as_posix()] = path
+    for path in (source / 'artifacts/recorded-priors').glob('before-*.json'):
+        if path.is_file():
+            result[path.relative_to(source).as_posix()] = path
     built_apk = source / "android/app/build/outputs/apk/debug/app-debug.apk"
     if built_apk.is_file():
         result["downloads/driver-ai-demo.apk"] = built_apk

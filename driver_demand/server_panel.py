@@ -19,6 +19,7 @@ from .city_map import archive_for_demo, load_layout
 from .city_map_view import CityMapView
 from .throughput_view import ThroughputView
 from .trip_log_view import TripLogWindow, log_path
+from .recorded_panel import RecordedPanel
 
 
 BG = "#111824"
@@ -29,6 +30,7 @@ MUTED = "#9dadc3"
 ACCENT = "#9CEB27"
 BLUE = "#40BEF6"
 RED = "#ff8b9a"
+SCENARIOS = {"recorded": "Запись CSV", "city": "Город"}
 STATUS = {
     "available": "Свободен",
     "on_trip": "В поездке",
@@ -189,8 +191,14 @@ class Table(ttk.Frame):
 
 
 class ServerPanel:
-    def __init__(self, root, controller):
+    def __init__(self, root, controller, *, scenario="recorded"):
+        if scenario not in SCENARIOS:
+            raise ValueError("Unknown panel scenario")
         self.root, self.controller = root, controller
+        self.scenario = scenario
+        self.recorded_state = {}
+        self.city_state = {"state": "checking"}
+        self.city_logs = ""
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="server-panel"
         )
@@ -349,6 +357,14 @@ class ServerPanel:
             state_box, "Основной сервер · порт " + str(self.controller.port), muted=True
         )
         self.power_hint.pack(anchor="e", pady=(4, 0))
+        chooser = ttk.Frame(header)
+        chooser.pack(side="right", padx=24)
+        self.label(chooser, "Сценарий", muted=True).pack(anchor="w")
+        self.scenario_choice = tk.StringVar(value=SCENARIOS[self.scenario])
+        self.scenario_selector = ttk.Combobox(chooser, textvariable=self.scenario_choice,
+            values=tuple(SCENARIOS.values()), state="readonly", width=15)
+        self.scenario_selector.pack(anchor="w", pady=(4, 0))
+        self.scenario_selector.bind("<<ComboboxSelected>>", self._scenario_changed)
         self.notice = self.label(
             shell, "Подключение к локальному серверу…", muted=True, wraplength=1190
         )
@@ -369,6 +385,7 @@ class ServerPanel:
         ):
             pages[name] = ttk.Frame(self.tabs, padding=(12, 16))
             self.tabs.add(pages[name], text=name)
+        self.pages = pages
         overview = pages["Обзор"]
         self.overview_canvas = tk.Canvas(overview, bg=BG, highlightthickness=0)
         overview_scroll = ttk.Scrollbar(
@@ -434,6 +451,9 @@ class ServerPanel:
             ],
         )
         self.events.pack(fill="both", expand=True)
+        self.recorded_panel = RecordedPanel(self.tabs, self.controller.root,
+                                            on_change=self._recorded_changed)
+        self.tabs.insert(0, self.recorded_panel, text="Записанная смена")
         self._connection(pages["Подключение"])
         self.label(
             pages["Журнал"],
@@ -448,6 +468,65 @@ class ServerPanel:
         self.button(footer, "Сохранить сводку", self.export).pack(side="right")
         self.button(footer, "Обновить", self.refresh).pack(side="right", padx=8)
         self._power_draw(False)
+        self._scenario_tabs()
+        self._buttons()
+
+    def _scenario_tabs(self):
+        recorded = self.scenario == "recorded"
+        for name, page in self.pages.items():
+            shared = name in {"Подключение", "Журнал"}
+            self.tabs.tab(page, state="normal" if shared or not recorded else "hidden")
+        self.tabs.tab(self.recorded_panel, state="normal" if recorded else "hidden")
+        self.tabs.select(self.recorded_panel if recorded else self.pages["Обзор"])
+        active = self.recorded_panel.controller if recorded else self.controller
+        self.power_hint.configure(text=("Запись CSV" if recorded else "Город") + " · порт " + str(active.port))
+
+    def _scenario_changed(self, event=None):
+        selected = next(key for key, label in SCENARIOS.items() if label == self.scenario_choice.get())
+        # Both views use their existing single operation queue. A selector
+        # change never stops a server or overlaps an in-flight UI operation.
+        if self.busy or self.recorded_panel.busy:
+            self.scenario_choice.set(SCENARIOS[self.scenario])
+            return
+        if selected == self.scenario:
+            return
+        self.scenario = selected
+        self._scenario_tabs()
+        if selected == "recorded":
+            self._recorded_changed(self.recorded_panel.current, False)
+        else:
+            self._receive((self.city_state, self.city_logs))
+        self._buttons()
+        self.refresh()
+
+    def _recorded_changed(self, state, busy, error=""):
+        self.recorded_state = dict(state)
+        if error:
+            self.recorded_state["error"] = error
+        if self.scenario != "recorded":
+            self._buttons()
+            return
+        process = state.get("process_state", "checking")
+        self.server_state = process
+        self._power_draw(process in {"starting", "running", "stopping"})
+        labels = {"running": "Сервер включён" if state.get("ready") else "Сервер готовится",
+                  "starting": "Сервер готовится", "stopping": "Сервер выключается",
+                  "stopped": "Сервер выключен", "unavailable": "Сервер недоступен панели"}
+        self.power_text.configure(text=labels.get(process, "Проверяем сервер…"),
+                                  foreground=ACCENT if state.get("ready") else MUTED)
+        simulation = state.get("simulation") or {}
+        messages = {"idle": "Сервер подготовлен. Кнопка «Начать прогон» запускает время записи.",
+                    "running": "Запись CSV воспроизводится в реальном времени 1×.",
+                    "finished": "Запись завершена. Для нового прогона выключите и снова подготовьте сервер."}
+        self.notice.configure(text=error or state.get("error") or state.get("message") or
+            (messages.get(simulation.get("status", "idle")) if state.get("ready") else "Подготовка архива и моделей…"),
+            foreground=RED if error or state.get("error") else MUTED)
+        self.updated.configure(text="Запись CSV · " +
+            ("обновление…" if busy else "Получено: " + datetime.now().strftime("%H:%M:%S")))
+        if not busy:
+            self._set_text(self.logs, self.recorded_panel.controller.logs())
+        self._connection_text()
+        self._buttons()
 
     def _overview(self, page):
         clock = ttk.Frame(page)
@@ -734,7 +813,7 @@ class ServerPanel:
         bar = ttk.Frame(page)
         bar.pack(fill="x", pady=(12, 0))
         self.button(
-            bar, "Открыть страницу APK", lambda: webbrowser.open(self.controller.base)
+            bar, "Открыть страницу APK", self.open_apk
         ).pack(side="left")
         self.button(bar, "Скопировать адреса и код", self.copy_connection).pack(
             side="left", padx=8
@@ -774,6 +853,31 @@ class ServerPanel:
             widget.yview_moveto(old_view[0])
 
     def _connection_text(self):
+        if self.scenario == "recorded":
+            controller = self.recorded_panel.controller
+            state = self.recorded_state
+            info = state.get("server") or {}
+            recording = state.get("recording") or {}
+            simulation = state.get("simulation") or {}
+            code = info.get("pairing_code", controller.config["pairing_code"])
+            driver = recording.get("driver_id", simulation.get("driver_id")) or "появится после подготовки CSV"
+            folder = info.get("folder") or controller.config.get("folder") or self.recorded_panel.folder.get()
+            self.connection_text = (
+                "Сценарий: Запись CSV · порт " + str(controller.port)
+                + "\n\nАдреса компьютера для телефона (нужна одна локальная сеть):\n"
+                + ("\n".join(controller.addresses()) or controller.base)
+                + "\n\nКод подключения: " + str(code)
+                + "\nВодитель из выбранной записи: " + str(driver)
+                + "\nСмена: " + str(recording.get("shift_id", simulation.get("shift_id")) or "появится после подготовки CSV")
+                + "\n\nAPK: <адрес компьютера>/demo/app.apk"
+                + "\nНа этом компьютере: " + controller.base
+                + "\n\nПапка исходных CSV (только чтение):\n" + str(folder)
+                + "\n\nГотовность: " + ("готов к подключению" if state.get("ready") else "ещё не подтверждена")
+                + "\n\nГлавный тумблер подготавливает или выключает сервер. Время запускается отдельно кнопкой «Начать прогон»."
+                + "\nЗакрытие панели и смена сценария оставляют сервер работать. После выключения следующий прогон начинается заново."
+            )
+            self._set_text(self.connection, self.connection_text)
+            return
         config = self.controller.config
         info = self.snapshot["server"] if self.snapshot else {}
         addresses = (
@@ -872,9 +976,16 @@ class ServerPanel:
             self.root.after(5000, self._poll)
 
     def refresh(self):
-        self._submit(self._refresh_data, self._receive)
+        if self.scenario == "recorded":
+            self.recorded_panel.refresh_once()
+            return
+        self._submit(lambda: self._refresh_data("city"), self._receive)
 
-    def _refresh_data(self):
+    def _refresh_data(self, scenario=None):
+        if (scenario or self.scenario) == "recorded":
+            # RecordedPanel alone owns its network/mutation queue. Never read
+            # the city DB, geometry, or city process for the recorded scenario.
+            return dict(self.recorded_state), self.recorded_panel.controller.logs()
         state, logs = self.controller.status(), self.controller.logs()
         try:
             snapshot = state.get("snapshot") or self.snapshot
@@ -895,6 +1006,11 @@ class ServerPanel:
 
     def _receive(self, response):
         state, logs = response[:2]
+        self.city_state, self.city_logs = state, logs
+        if state.get("snapshot"):
+            self.snapshot = state["snapshot"]
+        if self.scenario != "city":
+            return
         if len(response) > 2:
             self.city_map.set_layout(**response[2])
         self.server_state = state["state"]
@@ -1131,7 +1247,10 @@ class ServerPanel:
         )
 
     def _buttons(self):
-        enabled = self.server_state == "running" and not self.busy
+        recorded = self.scenario == "recorded"
+        child_busy = self.recorded_panel.busy
+        self.scenario_selector.configure(state="disabled" if self.busy or child_busy else "readonly")
+        enabled = not recorded and self.server_state == "running" and not self.busy
         for button in self.action_buttons:
             button.configure(state="normal" if enabled else "disabled")
         finished = bool(
@@ -1141,15 +1260,26 @@ class ServerPanel:
         for button in (self.play, self.advance_minute, self.advance_five_minutes):
             button.configure(state="normal" if playback_enabled else "disabled")
         self.speed.configure(state="readonly" if playback_enabled else "disabled")
+        clickable = (not child_busy and self.server_state in {"running", "starting", "stopped"}) if recorded else (
+            not self.busy and self.server_state in {"running", "stopped"})
         self.power.configure(
             cursor=(
-                "hand2"
-                if not self.busy and self.server_state in {"running", "stopped"}
-                else "watch"
+                "hand2" if clickable else "watch"
             )
         )
 
     def toggle_server(self):
+        if self.scenario == "recorded":
+            # Use the tab's one controller and one executor. This switch only
+            # prepares/stops its process; starting its clock is a separate act.
+            if self.recorded_panel.busy:
+                return
+            process = self.recorded_panel.current.get("process_state")
+            if process in {"starting", "running"}:
+                self.recorded_panel.stop()
+            elif process == "stopped":
+                self.recorded_panel.prepare()
+            return
         if self.busy or self.server_state not in {"running", "stopped"}:
             return
         turning_off = self.server_state == "running"
@@ -1172,7 +1302,7 @@ class ServerPanel:
         )
 
     def control(self, body):
-        if self.server_state != "running" or self.busy:
+        if self.scenario != "city" or self.server_state != "running" or self.busy:
             return
         if (
             self.snapshot
@@ -1458,12 +1588,18 @@ class ServerPanel:
         ).pack(anchor="w", pady=(12, 0))
 
     def copy_connection(self):
+        self._connection_text()
         self.root.clipboard_clear()
         self.root.clipboard_append(self.connection_text)
         self.notice.configure(text="Адреса и код скопированы", foreground=ACCENT)
 
+    def open_apk(self):
+        controller = self.recorded_panel.controller if self.scenario == "recorded" else self.controller
+        webbrowser.open(controller.base)
+
     def export(self):
-        if not self.snapshot:
+        snapshot = self.recorded_state if self.scenario == "recorded" else self.snapshot
+        if not snapshot:
             messagebox.showinfo(
                 "Нет данных",
                 "Сначала включите сервер и дождитесь сводки.",
@@ -1484,7 +1620,7 @@ class ServerPanel:
         if target:
             try:
                 Path(target).write_text(
-                    json.dumps(self.snapshot, ensure_ascii=False, indent=2),
+                    json.dumps(snapshot, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
                 self.notice.configure(
@@ -1495,6 +1631,7 @@ class ServerPanel:
 
     def close(self):
         self.closed = True
+        self.recorded_panel.close()
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()
 
@@ -1503,7 +1640,9 @@ def main():
     parser = argparse.ArgumentParser(
         description="Окно управления локальным сервером Driver AI"
     )
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--port", type=int, default=8000, help="Порт городского сценария (по умолчанию 8000)")
+    parser.add_argument("--scenario", choices=tuple(SCENARIOS), default="recorded",
+                        help="Сценарий панели: запись CSV (по умолчанию) или город")
     parser.add_argument(
         "--database",
         type=Path,
@@ -1535,14 +1674,14 @@ def main():
                 root.withdraw()
                 messagebox.showinfo(
                     "Панель уже открыта",
-                    f"Панель для порта {args.port} уже работает. Переключитесь на её окно.",
+                    "Панель управления уже работает. Переключитесь на её окно и выберите нужный сценарий.",
                     parent=root,
                 )
                 root.destroy()
                 return
-        panel = ServerPanel(root, controller)
+        panel = ServerPanel(root, controller, scenario="city" if args.tab == "map" else args.scenario)
         if args.tab == "map":
-            panel.tabs.select(1)
+            panel.tabs.select(panel.pages["Карта"])
         root.mainloop()
     finally:
         guard.close()

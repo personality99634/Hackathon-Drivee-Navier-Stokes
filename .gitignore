@@ -3,6 +3,8 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 data/
+final_shift/
+final_shifts/
 artifacts/*
 !artifacts/city-v1/
 artifacts/city-v1/*
@@ -10,6 +12,13 @@ artifacts/city-v1/*
 !artifacts/city-v1/pricing.pt
 !artifacts/city-v1/city_metrics.json
 !artifacts/city-v1/pricing_metrics.json
+!artifacts/profitability-v1/
+!artifacts/profitability-v1/**/
+!artifacts/profitability-v1/**/model.pt
+!artifacts/profitability-v1/**/manifest.json
+!artifacts/profitability-v1/**/metrics.json
+!artifacts/recorded-priors/
+!artifacts/recorded-priors/before-*.json
 *.wav
 .tools/
 android/.gradle/

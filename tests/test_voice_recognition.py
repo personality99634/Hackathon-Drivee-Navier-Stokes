@@ -112,7 +112,9 @@ def test_entire_phrase_and_quiet_initial_negation_reach_final_recognizer():
     assert submitted == pcm(0, 21) + pcm(100, 2) + pcm(1000, 4) + pcm(0, 5)
     f.jobs.finish()
     assert f.rec.AcceptWaveform(b"")
-    assert json.loads(f.rec.Result()) == {"text": "не бери этот заказ"}
+    result = json.loads(f.rec.Result())
+    assert result['text'] == 'не бери этот заказ'
+    assert result['speech_end_audio_s'] == pytest.approx(46 * vr.FRAME_SECONDS)
     assert not f.rec.AcceptWaveform(b"")
     assert not f.rec.segment and not f.rec.pre_roll
     metrics = f.rec.diagnostics()
@@ -122,6 +124,17 @@ def test_entire_phrase_and_quiet_initial_negation_reach_final_recognizer():
     assert not {"pcm", "audio", "text", "partial", "transcript"} & metrics.keys()
     metrics["last_reason"] = "mutated"
     assert f.rec.diagnostics()["last_reason"] == "recognized"
+
+
+def test_speech_end_retains_absolute_sample_offset_after_gate_reset():
+    f = recognizer()
+    f.rec.AcceptWaveform(pcm(0, 7))
+    f.rec.Reset()
+    f.rec.AcceptWaveform(pcm(1000, 4)+pcm(0, 6))
+    f.jobs.finish(text='бери')
+    assert f.rec.AcceptWaveform(b'')
+    result = json.loads(f.rec.Result())
+    assert result['speech_end_audio_s'] == pytest.approx(11*vr.FRAME_SECONDS)
 
 
 def test_quiet_initial_negation_before_short_pause_survives_200ms_packets():
@@ -203,6 +216,54 @@ def test_silent_partial_vad_tail_does_not_delay_a_ready_final():
     assert len(packet) == 6400
     assert f.rec.AcceptWaveform(packet)
     assert json.loads(f.rec.Result())["text"] == "бери"
+
+
+@pytest.mark.parametrize("mode,endpoint_frames", [("wake", 23), ("smart_reply", 29)])
+def test_decode_overlaps_endpoint_pause_but_never_releases_before_it(mode, endpoint_frames):
+    # Default production settings, with a completed model result during the
+    # pause. The speculative decode changes compute timing, not action timing.
+    f = recognizer(mode=mode, endpoint_seconds=None)
+    assert f.rec.endpoint_frames == endpoint_frames
+    assert not f.rec.AcceptWaveform(pcm(1000, 8) + pcm(0, 10))
+    assert len(f.jobs.items) == 1 and f.rec.diagnostics()["pending"]
+    assert f.jobs.items[0][0] == pcm(1000, 8) + pcm(0, 5)
+    f.jobs.finish(text="бери")
+    assert not f.rec.AcceptWaveform(pcm(0, endpoint_frames - 11))
+    assert json.loads(f.rec.Result()) == {"text": ""}
+    assert f.rec.diagnostics()["pending"]
+    assert f.rec.AcceptWaveform(pcm(0))
+    result = json.loads(f.rec.Result())
+    assert result["text"] == "бери"
+    assert result["speech_end_audio_s"] == pytest.approx(8 * vr.FRAME_SECONDS)
+    assert not f.rec.diagnostics()["pending"]
+
+
+@pytest.mark.parametrize("mode", ["wake", "smart_reply"])
+def test_ready_speculative_accept_cannot_omit_later_negative_continuation(mode):
+    f = recognizer(mode=mode, endpoint_seconds=None)
+    assert not f.rec.AcceptWaveform(pcm(1000, 8) + pcm(0, 10))
+    f.jobs.finish(text="бери")
+    # The driver pauses for 576 ms, still inside both original boundaries,
+    # then says an explicit correction. No early 'бери' may escape.
+    assert not f.rec.AcceptWaveform(pcm(0, 8))
+    assert not f.rec.AcceptWaveform(pcm(2000, 8))
+    assert not f.rec.diagnostics()["pending"]
+    assert f.rec.diagnostics()["last_reason"] == "listening"
+    assert json.loads(f.rec.Result()) == {"text": ""}
+    assert not f.rec.AcceptWaveform(pcm(0, 10))
+    assert len(f.jobs.items) == 2
+    assert f.jobs.items[1][0] == pcm(1000, 8) + pcm(0, 18) + pcm(2000, 8) + pcm(0, 5)
+    f.jobs.finish(text="бери нет не бери")
+    assert f.rec.AcceptWaveform(pcm(0, f.rec.endpoint_frames - 10))
+    assert json.loads(f.rec.Result())["text"] == "бери нет не бери"
+
+
+def test_short_prefix_is_not_discarded_at_speculative_decode_boundary():
+    f = recognizer(mode="smart_reply", endpoint_seconds=None)
+    assert not f.rec.AcceptWaveform(pcm(1000, 3) + pcm(0, 10))
+    assert f.rec.segment and not f.jobs.items
+    assert not f.rec.AcceptWaveform(pcm(2000, 8) + pcm(0, 10))
+    assert f.jobs.items[0][0] == pcm(1000, 3) + pcm(0, 10) + pcm(2000, 8) + pcm(0, 5)
 
 
 def test_failed_inference_cannot_fall_back_to_preview_command():

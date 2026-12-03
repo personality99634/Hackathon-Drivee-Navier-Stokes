@@ -133,6 +133,24 @@ def test_nearby_non_wake_phrases_do_not_trigger(phrase):
     assert result["state"] == "waiting_wake" and result["command"] is None
 
 
+def test_empty_final_is_distinct_from_heartbeat_and_never_uses_old_smart_partial():
+    manager, created, *_ = reply_session([
+        (False, "бери"), (False, ""), (True, ""), (False, ""), (True, "пропусти"),
+    ])
+    sid = created["session_id"]
+    partial = manager.feed(sid, "23357", 0, PCM)
+    assert partial["heard"] == "бери" and partial["command"] is None
+    assert "reason" not in manager.feed(sid, "23357", 1, PCM)
+    rejected = manager.feed(sid, "23357", 2, PCM)
+    assert rejected["reason"] == "no_speech"
+    assert rejected["command"] is None and "speech_final_id" not in rejected
+    assert rejected["state"] == "listening_reply"
+    assert "reason" not in manager.feed(sid, "23357", 3, PCM)
+    accepted = manager.feed(sid, "23357", 4, PCM)
+    assert accepted["smart_reply"] == {"action": "skip"}
+    assert accepted["command"] == "пропусти"
+
+
 def test_revised_partial_wake_is_not_executed_as_command():
     manager, sid, _ = session(
         [(False, "эй драйви"), (True, "эй водитель"), (True, "где ждать заказы")]
@@ -711,7 +729,7 @@ def test_recognizer_loading_does_not_hold_session_registry_lock():
     assert all(decoder.closes == 1 for decoder in made)
 
 
-def test_concurrent_factory_capacity_recheck_closes_unused_decoder():
+def test_concurrent_factory_reserves_capacity_before_loading_decoder():
     loading, release = threading.Event(), threading.Event()
     first = ManagedRecognizer([])
     second = ManagedRecognizer([])
@@ -728,14 +746,127 @@ def test_concurrent_factory_capacity_recheck_closes_unused_decoder():
         creating = pool.submit(manager.create, "23357")
         assert loading.wait(5)
         try:
-            winner = manager.create("23358")
+            with pytest.raises(HTTPException) as error:
+                manager.create("23358")
+            assert error.value.status_code == 503 and count[0] == 1
+        finally:
+            release.set()
+        winner = creating.result(timeout=5)
+    assert first.closes == 0 and second.closes == 0
+    assert list(manager.sessions) == [winner["session_id"]]
+    manager.close(winner["session_id"], "23357")
+
+
+def test_lost_creation_response_can_be_cancelled_before_factory_returns():
+    entered, release = threading.Event(), threading.Event()
+    decoder = ManagedRecognizer([])
+    sid = "a" * 32
+    def factory():
+        entered.set()
+        assert release.wait(2)
+        return decoder
+    manager = VoiceSessions(factory, per_driver=1)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        creating = pool.submit(manager.create, "d", None, sid)
+        assert entered.wait(1)
+        try:
+            assert manager.close(sid, "d") == {"status": "closed"}
+            assert manager.close(sid, "d") == {"status": "closed"}
+            assert manager.pending[sid]['cancelled']
         finally:
             release.set()
         with pytest.raises(HTTPException) as error:
-            creating.result(timeout=5)
-    assert error.value.status_code == 503 and first.closes == 1 and second.closes == 0
-    assert list(manager.sessions) == [winner["session_id"]]
-    manager.close(winner["session_id"], "23358")
+            creating.result(timeout=2)
+    assert error.value.status_code == 409 and decoder.closes == 1
+    assert not manager.sessions and not manager.pending
+
+
+def test_cancel_before_post_arrives_prevents_orphan_and_is_driver_scoped():
+    manager = VoiceSessions(lambda: ManagedRecognizer([]))
+    cancelled = "b" * 32
+    manager.close(cancelled, "d")
+    with pytest.raises(HTTPException) as error:
+        manager.create("d", client_session_id=cancelled)
+    assert error.value.status_code == 409 and not manager.sessions
+    current = manager.create("d")["session_id"]
+    manager.close(cancelled, "d")
+    assert current in manager.sessions
+    with pytest.raises(HTTPException) as error:
+        manager.close(current, "other")
+    assert error.value.status_code == 404 and current in manager.sessions
+    manager.close(current, "d")
+
+
+def test_retired_connection_cannot_publish_after_new_owner_connects():
+    entered, release = threading.Event(), threading.Event()
+    decoders = []
+    def factory():
+        item = ManagedRecognizer([])
+        decoders.append(item)
+        if len(decoders) == 1:
+            entered.set()
+            assert release.wait(2)
+        return item
+    manager = VoiceSessions(factory, per_driver=1)
+    manager.retire_driver("d", owner="old-connection")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old = pool.submit(manager.create, "d", owner="old-connection")
+        assert entered.wait(1)
+        try:
+            manager.retire_driver("d", owner="new-connection")
+            current = manager.create("d", owner="new-connection")["session_id"]
+        finally:
+            release.set()
+        with pytest.raises(HTTPException):
+            old.result(timeout=2)
+    with pytest.raises(HTTPException) as error:
+        manager.create("d", owner="old-connection")
+    assert error.value.status_code == 401
+    assert list(manager.sessions) == [current] and decoders[0].closes == 1
+    manager.close(current, "d")
+
+
+def test_voice_http_accepts_client_identity_and_idempotent_cancel():
+    app = FastAPI()
+    manager = VoiceSessions(lambda: ManagedRecognizer([]))
+    register_voice_routes(app, lambda: "d", manager=manager)
+    sid = "c" * 32
+    with TestClient(app) as client:
+        response = client.post("/me/voice/sessions", json={"client_session_id": sid})
+        assert response.status_code == 200 and response.json()["session_id"] == sid
+        assert client.delete("/me/voice/sessions/" + sid).status_code == 200
+        assert client.delete("/me/voice/sessions/" + sid).status_code == 200
+        assert client.post("/me/voice/sessions", json={"client_session_id": sid}).status_code == 409
+
+
+def test_close_detaches_busy_decoder_without_exceeding_resource_capacity():
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+    class BusyDecoder(ManagedRecognizer):
+        def AcceptWaveform(self, audio):
+            entered.set()
+            assert release.wait(2)
+            return super().AcceptWaveform(audio)
+        def close(self):
+            super().close()
+            closed.set()
+    decoder = BusyDecoder([(False, '')])
+    manager = VoiceSessions(lambda: decoder, max_sessions=1, per_driver=1)
+    sid = manager.create('d')['session_id']
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        feeding = pool.submit(manager.feed, sid, 'd', 0, PCM)
+        assert entered.wait(1)
+        try:
+            assert pool.submit(manager.close, sid, 'd').result(timeout=.5) == {'status': 'closed'}
+            assert sid not in manager.sessions and sid in manager.retiring
+            with pytest.raises(HTTPException) as error:
+                manager.create('other')
+            assert error.value.status_code == 503  # The native resource is still counted.
+        finally:
+            release.set()
+        with pytest.raises(HTTPException) as error:
+            feeding.result(timeout=2)
+        assert error.value.status_code == 404
+    assert closed.wait(2) and decoder.closes == 1
 
 
 def test_optional_diagnostics_are_bounded_metadata_and_retries_remain_identical():

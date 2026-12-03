@@ -40,7 +40,7 @@ V3_FILES = (
 # A narrow diagnostic trigger, never permission to activate. A second final
 # model AND the provisional decoder must confirm the complete direct address.
 _UNCERTAIN_WAKE = re.compile(
-    r"^\s*(?:(?:эй|э|3)[ ,.!?:;]+)?(?:драйви|драйве|драйвик|дройвик|драви|эдрайви)(?!\w)",
+    r"^\s*(?:(?:эй|э|3)[ ,.!?:;]+)?(?:драйви|драйве|драйвик|дройвик|драви|эдрайви|трайви|трайве|трейви|трайби|трайди)(?!\w)",
     re.IGNORECASE,
 )
 
@@ -170,6 +170,12 @@ class QualityRecognizer:
         self.preview, self.vad, self.submit = preview, vad, submit
         self.engine, self.mode, self.clock = engine, mode, clock
         self.endpoint_frames = int(np.ceil((endpoint_seconds or (0.928 if mode == "smart_reply" else 0.736)) / FRAME_SECONDS))
+        # Decode during the existing endpoint pause, not after it. This is only
+        # speculative computation: a result cannot leave the recognizer before
+        # the full pause, and any newly received speech revokes that result.
+        # Keeping the same five trailing frames makes its PCM identical to the
+        # former late submission when the speaker does not resume.
+        self.decode_frames = min(self.endpoint_frames, int(np.ceil(0.320 / FRAME_SECONDS)))
         self.max_frames = int(max_segment_seconds / FRAME_SECONDS)
         # Retain quiet initial negations and a short pause before louder speech.
         self.pre_roll = deque(maxlen=24)  # 768 ms, bounded per audio channel.
@@ -181,6 +187,11 @@ class QualityRecognizer:
         self.blocked = self.closed = False
         self.partial = ""
         self.final = None
+        # Absolute PCM position, retained across wake-gate resets. A final's
+        # timestamp is the last voiced frame, not the trailing endpoint silence.
+        self.received_samples = 0
+        self.frame_end_sample = 0
+        self.last_speech_end_sample = 0
         self.metrics = {"engine": engine, "mode": mode, "segment_ms": 0.0,
                         "inference_ms": 0.0, "queue_ms": 0.0, "last_reason": "listening"}
 
@@ -216,6 +227,8 @@ class QualityRecognizer:
     def _frame(self, frame):
         probability = self.vad(frame)
         speech = probability >= (0.35 if self.segment or self.blocked else 0.55)
+        if speech:
+            self.last_speech_end_sample = self.frame_end_sample
         if self.blocked:
             self.silent_frames = 0 if speech else self.silent_frames + 1
             if self.silent_frames >= self.endpoint_frames:
@@ -238,6 +251,7 @@ class QualityRecognizer:
             if self.pending is not None:
                 # Speech resumed while decoding: its previous result is stale.
                 self._cancel()
+            self.metrics["last_reason"] = "listening"
         else:
             self.silent_frames += 1
         if speech and len(self.segment) >= self.max_frames * FRAME_BYTES:
@@ -254,9 +268,12 @@ class QualityRecognizer:
             self.metrics["last_reason"] = "recognizer_busy"
             self.final = {"text": ""}
             return
-        if self.silent_frames >= self.endpoint_frames and self.pending is None:
+        if self.silent_frames >= self.decode_frames and self.pending is None:
             if self.speech_frames < 4:
-                self._clear_segment()
+                # Do not shorten the separation between a quiet prefix and a
+                # continuation just because speculative decoding starts early.
+                if self.silent_frames >= self.endpoint_frames:
+                    self._clear_segment()
                 return
             tail = max(0, self.silent_frames - 5) * FRAME_BYTES
             pcm = bytes(self.segment[:-tail] if tail else self.segment)
@@ -276,9 +293,11 @@ class QualityRecognizer:
         if text:
             self.partial = str(text)
         self.remaining.extend(audio)
+        self.received_samples += len(audio) // 2
         while len(self.remaining) >= FRAME_BYTES:
             frame = bytes(self.remaining[:FRAME_BYTES])
             del self.remaining[:FRAME_BYTES]
+            self.frame_end_sample = self.received_samples - len(self.remaining) // 2
             self._frame(frame)
         if self.pending is not None and self.remaining:
             # 200 ms network packets do not align with 32 ms VAD frames. Inspect
@@ -287,7 +306,7 @@ class QualityRecognizer:
                 self._cancel()
         if self.pending is not None:
             future, revision, created = self.pending
-            if future.done():
+            if future.done() and self.silent_frames >= self.endpoint_frames:
                 result = future.result()
                 # A timely result can be collected late because of networking
                 # or a busy HTTP worker. Budget the actual job, not the next
@@ -307,9 +326,10 @@ class QualityRecognizer:
                                         last_reason="recognized" if result["text"] else "no_speech")
                     self.metrics["wake_rechecked"] = bool(result.get("wake_rechecked"))
                     self.metrics["wake_recovered"] = bool(result.get("wake_recovered"))
-                    self.final = {"text": result["text"]}
+                    self.final = {"text": result["text"],
+                                  "speech_end_audio_s": self.last_speech_end_sample / SAMPLE_RATE}
                     self._clear_segment()
-            elif self.clock() - created > 4.0:
+            elif not future.done() and self.clock() - created > 4.0:
                 self._cancel()
                 raise TimeoutError("Speech inference exceeded its time budget")
         return self.final is not None

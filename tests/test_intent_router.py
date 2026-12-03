@@ -65,3 +65,18 @@ def test_blank_text_does_not_call_encoder():
     result = SemanticRouter(encoder).route("  \n\t ")
     assert result["status"] == "out_of_scope" and result["action"] is None
     assert not encoder.calls
+
+
+@pytest.mark.parametrize("text,action", [
+    ("Выгодные районы", "waiting_zone"), ("Покажи выгодный район", "waiting_zone"),
+    ("Когда выйти и закончить?", "shift_plan"), ("План смены", "shift_plan"),
+    ("Выгодный заказ", "orders"), ("Ставка AI", "bid"),
+    ("Выгодные районы после высадки", "after_dropoff"), ("Перерыв", "break"),
+    ("Итоги смены", "daily_report"),
+])
+def test_explicit_feature_names_share_city_and_recorded_contract_without_fake_cosine(text, action):
+    encoder = Encoder()
+    result = SemanticRouter(encoder).route(text)
+    assert result["status"] == "matched" and result["action"] == action
+    assert result["method"] == "explicit_advice_name" and result["score"] is None
+    assert not encoder.calls

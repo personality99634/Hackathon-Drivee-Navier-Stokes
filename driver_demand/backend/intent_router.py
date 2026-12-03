@@ -12,6 +12,7 @@ import threading
 import numpy as np
 
 from .embedding import SentenceEncoder
+from .advice_commands import explicit_advice_action
 
 
 INTENTS = {
@@ -185,6 +186,12 @@ class SemanticRouter:
                 "candidates": [],
                 "reason": "empty_text",
             }
+        named = explicit_advice_action(text)
+        if named is not None:
+            return {"status": "matched", "action": named,
+                    "method": "explicit_advice_name", "matched_example": text.strip(),
+                    "candidates": [], "score": None, "margin": None,
+                    "score_meaning": "exact_phrase_match_not_probability"}
         with self._lock:
             if self._vectors is None:
                 self._vectors = self.encoder.encode(

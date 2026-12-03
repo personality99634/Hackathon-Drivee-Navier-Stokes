@@ -18,6 +18,7 @@ import threading
 import numpy as np
 
 from .embedding import EmbeddingUnavailable
+from .advice_commands import AI_REFERENCE, explicit_advice_action
 from .intent_router import INTENTS, default_router
 from .smart_commands import _money
 
@@ -83,9 +84,9 @@ _PROFIT_WORD = r"выгодн(?:ый|ого|ому|ым|ом|ые|ых|ыми|а
 _ACCEPT = r"(?:прими|принять|принимай|возьми|взять|бери|забери|забирай)"
 _BID = r"(?:предложи|предложить|предлагай|поставь|поставить|ставь|выстави|выставить|отправь)"
 _COMPLETE = r"(?:заверши|завершить|закончить|закончи|заканчивай|завершай)"
-_OPEN = r"(?:открой|открыть|покажи|показать|разверни|раскрой)"
+_OPEN = r"(?:открой|открыть|открывай|покажи|показать|показывай|разверни|разворачивай|раскрой|раскрывай|отобрази|отображай)"
 _TRIP = r"(?:(?:эту|текущую|мою) )?(?:поездку|доставку)|(?:(?:этот|текущий|мой) )?заказ"
-_AI = r"(?:ai|аи|ай|эй ай|ии|искусственного интеллекта|помощника|нейросети)"
+_AI = AI_REFERENCE
 _ACTION_WORDS = rf"\b(?:{_ACCEPT}|{_BID}|{_COMPLETE}|{_OPEN}|закрой|закрыть|скип|скипни|пропусти|включи|выключи|листай|прокрути|забронируй|соглашайся|подтверди)\b"
 _UI_IMPERATIVE = r"\b(?:прими|принимай|возьми|бери|забери|забирай|предложи|предлагай|поставь|ставь|выстави|отправь|заверши|закончи|заканчивай|завершай|открой|покажи|разверни|раскрой|закрой|сверни|убери|скип|скипни|пропусти|перемотай|промотай|включи|выключи|листай|прокрути|забронируй|соглашайся|подтверди|отметь|пометь)\b"
 _NEGATIVE = r"\b(?:не|нет|ни|нельзя|минус|плюс|отменяй|отмени|отмена|передумал|передумала)\b"
@@ -93,10 +94,39 @@ _CONDITIONAL = r"\b(?:если|когда-нибудь|вдруг|может|н�
 _TAB_PATTERNS = {
     "orders": r"(?:заказы|заказов|ленту|лента|ленту заказов|список заказов)",
     "income": r"(?:доход|доходы|доходов|доходами|с моими доходами|заработок)",
-    "priority": r"(?:приоритет|приоритета)",
+    "priority": r"(?:приоритет|приоритета|уведомления|уведомлений|смарт уведомления)",
     "payment": r"(?:оплата|оплату|оплаты)",
     "zone": r"(?:район|районы|района|выбор района|выбора района|смену района)",
 }
+_TAB_ORDER = ("orders", "income", "priority", "payment", "zone")
+
+
+def _navigation(text: str) -> dict | None:
+    match = re.fullmatch(r"(?:открой|открыть|покажи|показать|перейди (?:в|во|на)|переключи(?:сь)? (?:в|во|на)) (.+)", text)
+    if not match:
+        return None
+    tail = match[1]
+    position = None
+    section = re.fullmatch(r"(?:(\S+) )?(?:вкладку|раздел)(?: (.+))?", tail)
+    if section:
+        position, tail = section[1], section[2] or ""
+        # The ordinal refers to fixed navigation, never to a changing feed.
+        numbered = re.fullmatch(r"(?:номер )?([1-5])(?:-?(?:ю|ую|й|ый))?", tail)
+        if not position and numbered:
+            position, tail = numbered[1], ""
+    tab = next((name for name, pattern in _TAB_PATTERNS.items() if re.fullmatch(pattern, tail)), None)
+    if position:
+        index = _ORDINALS.get(position)
+        numeric = re.fullmatch(r"([0-9]+)(?:-?(?:ю|ую|й|ый))?", position)
+        if numeric:
+            index = int(numeric[1])
+        if index is None or not 1 <= index <= len(_TAB_ORDER):
+            return None
+        numbered_tab = _TAB_ORDER[index - 1]
+        if tail and tab != numbered_tab:
+            return _clarify(text, "conflicting_tab", "Номер и название вкладки не совпадают. Назовите вкладку.")
+        tab = numbered_tab
+    return _matched(text, "navigate", tab=tab) if tab else None
 
 
 def _semantic_text(text: str) -> str:
@@ -124,8 +154,11 @@ def _matched(text: str, action: str, **fields) -> dict:
 def _selector(text: str) -> dict | None:
     """Consume the whole reference; unparsed qualifiers must never disappear."""
     text = text.strip()
+    # Observed noun-only ASR errors. Never fuzzy-correct an action, number,
+    # price or negation, and never drop an unknown word from the reference.
+    text = re.sub(r"\b(?:закза|зака)\b", "заказ", text)
     text = re.sub(r"^(?:на|по|к|для|у) ", "", text)
-    text = re.sub(r"^(?:карточк[ауи]|подробности|детали|информацию о) ", "", text)
+    text = re.sub(r"^(?:карточк[ауи]|подробности|подробностям|детали|деталям|информацию о) ", "", text)
     text = re.sub(r" (?:из|в) (?:списка|списке|ленты|ленте)$", "", text)
     text = re.sub(r" по счету\b", "", text)
     profitable = bool(re.search(rf"\b{_PROFIT_WORD}\b", text))
@@ -194,7 +227,7 @@ def _bid_parts(text: str) -> dict | None:
 def _advice(text: str) -> bool:
     # These are read-only recommendations handled by the existing seven functions.
     # In particular, 'Не пора ли отдохнуть?' is not a forbidden negative command.
-    return bool(re.match(
+    return explicit_advice_action(text) is not None or bool(re.match(
         r"(?:где (?:выгод|лучше|ждать|сейчас (?:больше|выгод))|куда (?:ехать после|поехать после|после|переехать)|"
         r"когда (?:выгоднее|лучше|мне сделать|сделать|выйти|начать|закончить)|"
         r"(?:составь|покажи|подведи) (?:план|итоги|отчет)|"
@@ -255,9 +288,11 @@ class UiCommandRouter:
         clean = re.sub(r"^эй[, ]+драйви[,.!?: ]*", "", clean).strip()
         # Some ASR models quote a tab label. This exception is deliberately
         # restricted to a complete known navigation target, never order actions.
-        quoted_tab = re.fullmatch(r'(?:открой|покажи|переключи на|переключись на) вкладку ["«]([^"»]+)["»][.!?]*', clean)
-        if quoted_tab and any(re.fullmatch(pattern, quoted_tab[1]) for pattern in _TAB_PATTERNS.values()):
-            clean = re.sub(r'["«»]', '', clean)
+        quoted_tab = re.fullmatch(r'([^"«»“”\']+)["«“]([^"»”]+)["»”][.!?]*', clean)
+        if quoted_tab and any(re.fullmatch(pattern, quoted_tab[2]) for pattern in _TAB_PATTERNS.values()):
+            unquoted = quoted_tab[1] + quoted_tab[2]
+            if _navigation(unquoted) is not None:
+                clean = unquoted
         if any(quote in clean for quote in ('"', "«", "»", "“", "”", "'")):
             return _clarify(clean, "quoted_command")
         clean = clean.rstrip(" .!?;")
@@ -275,6 +310,8 @@ class UiCommandRouter:
         clean = re.sub(r"^поездка закончена (заверши) (?:ее|поездку)$", r"\1 поездку", clean)
         if not clean:
             return _clarify(clean, "empty_command")
+        if explicit_advice_action(clean) is not None:
+            return {"status": "assistant", "text": clean}
         if _advice(clean) and not re.search(_ACTION_WORDS, clean):
             return {"status": "assistant", "text": clean}
         # Forecast questions can legitimately contain 'or', 'tomorrow', 'not'
@@ -321,6 +358,16 @@ class UiCommandRouter:
         return {**_clarify(clean, "ambiguous_or_unsupported"), "semantic": semantic}
 
     def _strict(self, text: str) -> dict | None:
+        # A tab name or queued-card label after the wake word is read-only.
+        # It cannot accept an order or infer an amount.
+        if re.fullmatch(r"(?:следующ(?:ий|его|ему|ую|ей) (?:заказ|зака|закза)|(?:заказ|зака|закза) следующий)", text):
+            return _matched(text, "open_order", selector={"kind": "next", "profitable": False})
+        named_tab = next((name for name, pattern in _TAB_PATTERNS.items()
+                          if re.fullmatch(pattern, text)), None)
+        if named_tab:
+            return _matched(text, "navigate", tab=named_tab)
+        if re.fullmatch(r"вернись на ленту(?: заказов)?", text):
+            return _matched(text, "navigate", tab="orders")
         if re.fullmatch(r"(?:включи|включить|разреши) уведомления(?: о (?:новых )?заказах)?|(?:я )?свободен|(?:поставь|установи) статус свободен", text):
             return _matched(text, "notifications", enabled=True)
         if re.fullmatch(r"(?:выключи|выключить|отключи|отключить) уведомления(?: о (?:новых )?заказах)?|(?:я )?занят|(?:поставь|установи) статус занят", text):
@@ -331,7 +378,7 @@ class UiCommandRouter:
             return _matched(text, "complete_trip")
         if re.fullmatch(r"(?:скип|скипни|скипнуть)(?: (?:поездку|время|заказ))?|(?:пропусти|перемотай|промотай) (?:время|поездку|время поездки)(?: до смарт уведомления)?", text):
             return _matched(text, "skip_trip")
-        accept = re.fullmatch(rf"{_ACCEPT}(?: (.*))?", text)
+        accept = re.fullmatch(rf"{_ACCEPT}(?: (?:мне )?(.*))?", text)
         if accept:
             target = accept[1] or ""
             if " за " in f" {target} ":
@@ -339,7 +386,7 @@ class UiCommandRouter:
                 return _matched(text, "bid_order", **parts) if parts else _clarify(text, "invalid_price_or_target")
             selector = _selector(target)
             return _matched(text, "accept_order", selector=selector) if selector else _clarify(text, "missing_or_ambiguous_target", "Уточните номер заказа в ленте: например, «прими второй заказ».")
-        bid = re.fullmatch(rf"{_BID}(?: (.*))?", text)
+        bid = re.fullmatch(rf"{_BID}(?: (?:мне )?(.*))?", text)
         if bid and not text.startswith("поставь отметку "):
             parts = _bid_parts(bid[1] or "")
             return _matched(text, "bid_order", **parts) if parts else _clarify(text, "invalid_price_or_target", "Назовите заказ и одну сумму: например, «предложи первому заказу 200 рублей».")
@@ -349,11 +396,9 @@ class UiCommandRouter:
             return _matched(text, "bid_order", **parts) if parts else _clarify(text, "invalid_price_or_target")
         if re.fullmatch(r"(?:закрой|закрыть|сверни|убери)(?: (?:это |эту |текущую )?(?:окно|карточку|карточку заказа|подробности))?|назад|вернись(?: к списку заказов| в ленту)?", text):
             return _matched(text, "close")
-        nav = re.fullmatch(r"(?:открой|открыть|покажи|перейди (?:в|на)|переключи(?:сь)? (?:в|на))(?: (?:вкладку|раздел))? (.+)", text)
-        if nav:
-            for tab, pattern in _TAB_PATTERNS.items():
-                if re.fullmatch(pattern, nav[1]):
-                    return _matched(text, "navigate", tab=tab)
+        nav = _navigation(text)
+        if nav is not None:
+            return nav
         scroll = re.fullmatch(r"(?:прокрути|прокрутить|пролистай|листай|пролистать)(?: (?:ленту|список|заказы))? (вниз|вверх)(?: (?:ленту|список|заказы))?", text)
         if scroll:
             return _matched(text, "scroll", direction="down" if scroll[1] == "вниз" else "up")
@@ -363,7 +408,7 @@ class UiCommandRouter:
             return _matched(text, "trip_info")
         if re.fullmatch(r"(?:что ты умеешь|помощь|справка|какие (?:есть |доступны )?голосовые команды|какие голосовые команды доступны|как управлять (?:приложением )?голосом|расскажи что ты умеешь)", text):
             return _matched(text, "help")
-        opened = re.fullmatch(rf"{_OPEN} (?:мне )?(.+)", text)
+        opened = re.fullmatch(rf"(?:{_OPEN}|нажми(?: на)?|перейди к) (?:мне )?(.+)", text)
         if opened:
             selector = _selector(opened[1])
             if selector is not None:

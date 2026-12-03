@@ -223,6 +223,7 @@ public final class TripTraceTest {
     }
 
     public static void main(String[] args) throws Exception {
+        resolvedOrderBindsOnlyOnce();
         delayedWorker();
         crossTraceIsolation();
         rejectedTraceDoesNotPoisonAnother();
@@ -231,5 +232,25 @@ public final class TripTraceTest {
         capacityIncludesDelivery();
         oldReadyEventsExpire();
         System.out.println("TripTrace reporter: " + passed + " tests passed");
+    }
+
+    private static void resolvedOrderBindsOnlyOnce() {
+        Harness h = new Harness();
+        TripTrace trace = new TripTrace("run", "", "voice_command", h.reporter);
+        trace.bindOrder(null); trace.bindOrder("null"); trace.bindOrder(" ");
+        check(trace.orderId.isEmpty(), "Unknown target became a fabricated order ID");
+        h.response(trace, 200);
+        h.time.advance(250);
+        check(h.api.delivered.isEmpty() && h.reporter.bufferedEvents() == 0, "Unresolved order leaked into strict telemetry API");
+        trace.bindOrder("recorded-42");
+        trace.mark("response_shown", "");
+        trace.bindOrder("recorded-43");
+        check("recorded-42".equals(trace.orderId), "Later callback rebound trace to another order");
+        h.time.advance(250);
+        JSONArray events = h.api.delivered.get(0);
+        check("recorded-42".equals(events.optJSONObject(0).getString("order_id")), "Early request event did not receive the authoritative target");
+        check("recorded-42".equals(events.optJSONObject(events.length() - 1).getString("order_id")),
+                "Rendered response did not bind the exact resolved order");
+        passed("unresolved command events wait locally, then bind once to the authoritative order");
     }
 }

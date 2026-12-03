@@ -240,6 +240,24 @@ def test_reservation_starts_after_dropoff_and_income_counts_once(replay, manual)
     )
 
 
+def test_reserved_next_trip_suppresses_poll_without_selecting_new_candidates(replay, monkeypatch):
+    rt = begin(replay)
+    offer = poll(replay)["offer"]
+    assert respond(replay, offer, {"action": "accept"}).json()["status"] == "queued"
+    instant = rt._at()
+    claims = rt.engine.claims("23357")
+
+    def unexpected_candidate(*args, **kwargs):
+        raise AssertionError("A full next-trip slot must not select another smart offer")
+
+    monkeypatch.setattr(rt.smart_offers, "_select_card", unexpected_candidate)
+    for _ in range(3):
+        value = poll(replay)
+        assert value["offer"] is None and value["queued_order"]["order_id"] == "101"
+    assert rt.smart_offers.next_offer_at("23357", rt.active_order("23357")) is None
+    assert rt.engine.claims("23357") == claims and rt._at() == instant
+
+
 def test_large_step_completes_queue_chronologically_and_seek_discards_it(replay):
     rt = begin(replay)
     offer = poll(replay)["offer"]

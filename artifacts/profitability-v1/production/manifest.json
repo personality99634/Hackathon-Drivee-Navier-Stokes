@@ -1,0 +1,271 @@
+{
+  "schema_version": 1,
+  "model_id": "profitability-v1-production",
+  "feature_names": [
+    "log_passenger_price",
+    "log_recommended_price",
+    "log_price_ratio",
+    "log_trip_km",
+    "log_trip_minutes",
+    "log_pickup_km",
+    "log_pickup_minutes",
+    "log_quoted_gross_per_hour",
+    "log_order_age_minutes",
+    "log_shift_minutes",
+    "log_feed_count_30s",
+    "log_feed_orders_mean_30s",
+    "log_notification_count_30s",
+    "same_pickup_zone",
+    "hour_sin",
+    "hour_cos",
+    "weekday_sin",
+    "weekday_cos",
+    "missing_recommended",
+    "missing_trip_distance",
+    "missing_trip_duration",
+    "missing_pickup",
+    "missing_shift",
+    "missing_feed",
+    "missing_notifications"
+  ],
+  "zones": [
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16",
+    "17",
+    "18",
+    "19",
+    "20",
+    "21",
+    "22",
+    "23",
+    "24",
+    "25",
+    "26",
+    "27",
+    "28",
+    "29",
+    "30",
+    "31",
+    "32",
+    "33",
+    "34",
+    "35",
+    "36",
+    "37",
+    "38",
+    "39",
+    "40",
+    "41",
+    "42",
+    "43",
+    "44",
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51",
+    "52",
+    "53",
+    "54",
+    "55",
+    "56",
+    "57",
+    "other"
+  ],
+  "feature_mean": [
+    5.578926086425781,
+    5.730256080627441,
+    -0.15175789594650269,
+    1.5863531827926636,
+    2.4895691871643066,
+    0.4957049787044525,
+    1.2717816829681396,
+    7.041261196136475,
+    0.21570618450641632,
+    3.168323040008545,
+    1.051134467124939,
+    1.5676318407058716,
+    0.29669973254203796,
+    0.7379934191703796,
+    -0.09628220647573471,
+    -0.17474199831485748,
+    -0.03394199162721634,
+    -0.03248634189367294,
+    3.11465555569157e-05,
+    0.0,
+    0.0,
+    0.0,
+    0.25083187222480774,
+    0.25040102005004883,
+    0.24946315586566925
+  ],
+  "feature_std": [
+    0.4226754903793335,
+    0.462625652551651,
+    0.23126065731048584,
+    0.5377679467201233,
+    0.5285269618034363,
+    0.3541330397129059,
+    0.37058132886886597,
+    0.3118303716182709,
+    0.26325640082359314,
+    2.1585233211517334,
+    0.955116868019104,
+    1.3724234104156494,
+    0.46853533387184143,
+    0.4408106207847595,
+    0.734351396560669,
+    0.6486784219741821,
+    0.6987212896347046,
+    0.7133870720863342,
+    0.10000000149011612,
+    0.10000000149011612,
+    0.10000000149011612,
+    0.10000000149011612,
+    0.4333871006965637,
+    0.43321916460990906,
+    0.43271857500076294
+  ],
+  "temperature": 0.9616302251815796,
+  "decision_threshold": 0.2933209240436554,
+  "threshold_policy": "maximum F1 on chronological validation, no test threshold tuning",
+  "pickup_estimator": {
+    "pickup_intercept_s": 69.44909972139092,
+    "pickup_seconds_per_m": 0.13094579663242878
+  },
+  "max_train_ts": "2025-12-21 23:59:59",
+  "pickup_estimator_max_observation_ts": "2025-12-21 23:59:59",
+  "training_observation_cutoff_exclusive": "2025-12-22 00:00:00",
+  "calibration_cutoff_exclusive": null,
+  "target": {
+    "definition": "completed order AND final_price/(known pickup time + trip duration)*3600 >= training completed-observation 65th percentile",
+    "official_label": false,
+    "revenue_basis": "gross",
+    "expenses_used": false,
+    "rate_threshold": 1443.3437816121238,
+    "quantile": 0.65,
+    "availability": "done_ts from completed bid or cancel_ts; missing availability excluded",
+    "bias": "Only observed orders with timestamped outcomes; gross rate is a context-based proxy, not guaranteed profit for this driver."
+  },
+  "calibration_provenance": "transferred_validation_temperature",
+  "all_archive_files": {
+    "orders.csv": {
+      "sha256": "1ccc94f688945519249e9b6151aea741bb3121f867abd9b677e487091398f068",
+      "rows": 1532344
+    },
+    "bids.csv": {
+      "sha256": "815d7ac5d7f3b5dc54a4da7e291cd592c40ef74b10de5f48601848f1f666af28",
+      "rows": 459226
+    },
+    "shifts.csv": {
+      "sha256": "2feffbff840b1249bf36524e75fd170e34547970a0ea05290a57c439132fd6ec",
+      "rows": 35705
+    },
+    "feed_snapshots.csv": {
+      "sha256": "551e387144edbcbd4bfd956091a9aefcca7459f3b63e107198455939dc7f0c58",
+      "rows": 15794372
+    },
+    "smart_notifications.csv": {
+      "sha256": "d4d462cd59d6b03c515d32746488af44bdc155c78388ef8517367d797ed4b92c",
+      "rows": 1187661
+    },
+    "zone_demand.csv": {
+      "sha256": "3011d0115e54f56aed2356595c48e0fafbe3103fd471c7344148b3907cb103ee",
+      "rows": 58020
+    },
+    "zone_distances.csv": {
+      "sha256": "b9e5ee08f71693a7880a36e6b7b45085b7a3e7cebaacd3e911737f0b2e6b48a6",
+      "rows": 3249
+    }
+  },
+  "preparation": {
+    "schema_version": 3,
+    "source_signatures": {
+      "orders.csv": {
+        "bytes": 100769658,
+        "mtime_ns": 1795862490210883200
+      },
+      "bids.csv": {
+        "bytes": 35520588,
+        "mtime_ns": 1795862474186470500
+      },
+      "shifts.csv": {
+        "bytes": 2033243,
+        "mtime_ns": 1795862490231723200
+      },
+      "feed_snapshots.csv": {
+        "bytes": 3367100778,
+        "mtime_ns": 1795862489618679500
+      },
+      "smart_notifications.csv": {
+        "bytes": 84150824,
+        "mtime_ns": 1795862490713985700
+      },
+      "zone_demand.csv": {
+        "bytes": 2324483,
+        "mtime_ns": 1795862490736200600
+      },
+      "zone_distances.csv": {
+        "bytes": 36452,
+        "mtime_ns": 1795862490746276100
+      }
+    },
+    "all_orders": 1532344,
+    "orders_with_timestamped_target": 495114,
+    "completed_with_done_ts": 120089,
+    "excluded_unknown_target_time": 1037230,
+    "all_notification_rows": 1187661,
+    "all_bid_rows": 459226,
+    "excluded_unknown_pickup": 162,
+    "future_shift_start_hidden": 573,
+    "training_observations": 577913,
+    "unique_orders": 339433,
+    "observation_sources": {
+      "notification": 456067,
+      "bid": 121846
+    },
+    "feature_history": "feed and notification rows strictly before each observation; 30 second window"
+  },
+  "seed": 42,
+  "trained_epochs": 20,
+  "training_history_dropout": 0.25,
+  "training_feature_exclusions": [
+    "status",
+    "final_price",
+    "cancel_ts",
+    "outcome",
+    "done_ts",
+    "accept_ts",
+    "reaction_ts",
+    "shift_end",
+    "earnings",
+    "future_zone_demand"
+  ],
+  "model_sha256": "8865c885c6b6f1eadcd7fc36cb8bd472d42be0c21c05994345de7513a10a5698",
+  "parameters": 3261,
+  "operating_thresholds": {
+    "balanced": 0.2933209240436554,
+    "high_precision": 0.7387134432792664
+  },
+  "quality_audit": {
+    "excluded_unknown_pickup": 162,
+    "future_shift_start_hidden": 573,
+    "retrained_with_same_architecture_and_hyperparameters": true
+  }
+}
