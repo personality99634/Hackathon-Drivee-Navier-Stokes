@@ -16,7 +16,7 @@ from pydantic import Field, field_validator
 from .schemas import StrictModel
 
 ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
-OPERATIONS = {"accept", "complete", "skip", "assistant", "smart_reply", "trip_state", "speech"}
+OPERATIONS = {"accept", "complete", "skip", "assistant", "smart_reply", "trip_state", "speech", "voice_command"}
 _active_trace = ContextVar("trip_trace", default=None)
 
 
@@ -233,12 +233,12 @@ def install_trip_tracing(app, runtime):
             request._body = bytes(data)
             return await call_next(request)
         matched = re.fullmatch(r"/demo/orders/([^/]+)/(accept|complete|skip)", path)
-        operation = matched[2] if matched else "assistant" if path == "/me/assistant" else "smart_reply" if re.fullmatch(r"/demo/smart-offer/[^/]+/respond", path) else "trip_state" if path == "/demo/trip-state" else "speech" if path == "/me/speech" else None
+        operation = matched[2] if matched else "assistant" if path == "/me/assistant" else "smart_reply" if re.fullmatch(r"/demo/smart-offer/[^/]+/respond", path) else "trip_state" if path == "/demo/trip-state" else "speech" if path == "/me/speech" else "voice_command" if path == "/demo/voice-command" else None
         if operation is None:
             return await call_next(request)
         supplied_trace = request.headers.get("x-trace-id", "")
         # Routine recovery polling must not create an endless diagnostic history.
-        if operation in {"trip_state", "speech"} and not re.fullmatch(ID_PATTERN, supplied_trace):
+        if operation in {"trip_state", "speech", "voice_command"} and not re.fullmatch(ID_PATTERN, supplied_trace):
             return await call_next(request)
         driver = await asyncio.to_thread(authenticated_driver, request.headers.get("authorization", ""))
         if not driver:

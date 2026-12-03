@@ -31,19 +31,28 @@ final class LatencyGateProxy implements AutoCloseable {
         boolean held() { return entered.getCount() == 0 && release.getCount() != 0; }
     }
     private final String upstream;
+    private final boolean voicePlanMode;
     private final ServerSocket server;
     private final ExecutorService workers = Executors.newCachedThreadPool();
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
     private final Set<HttpURLConnection> connections = ConcurrentHashMap.newKeySet();
     private final Gate income = new Gate(), smart = new Gate(), notifications = new Gate(), trip = new Gate();
+    private final Gate voicePlan = new Gate();
     private volatile boolean armed, closed;
     volatile JSONObject acceptedResponse;
     volatile long acceptDeliveredNanos;
     volatile Exception failure;
     final AtomicInteger acceptedRequests = new AtomicInteger();
+    final AtomicInteger completedRequests = new AtomicInteger(), voicePlanRequests = new AtomicInteger(), voicePlanDelivered = new AtomicInteger();
+    volatile JSONObject lastVoicePlanResponse;
+    volatile String lastAcceptedOrderId, lastCompletedOrderId;
 
     LatencyGateProxy(String upstream) throws Exception {
+        this(upstream, false);
+    }
+    LatencyGateProxy(String upstream, boolean voicePlanMode) throws Exception {
         this.upstream = upstream.replaceAll("/+$", "");
+        this.voicePlanMode = voicePlanMode;
         server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
         workers.submit(() -> {
             while (!closed) {
@@ -58,14 +67,17 @@ final class LatencyGateProxy implements AutoCloseable {
     void arm() { armed = true; }
     boolean backgroundHeld() { return income.held() && smart.held() && notifications.held(); }
     boolean tripHeld() { return trip.held(); }
+    boolean voicePlanHeld() { return voicePlan.held(); }
+    void releaseVoicePlan() { voicePlan.release.countDown(); }
     boolean staleResponsesDelivered() {
         return income.delivered.getCount() == 0 && smart.delivered.getCount() == 0 && notifications.delivered.getCount() == 0;
     }
     void releaseBackground() { income.release.countDown(); smart.release.countDown(); notifications.release.countDown(); }
-    void releaseAll() { releaseBackground(); trip.release.countDown(); }
+    void releaseAll() { releaseBackground(); trip.release.countDown(); releaseVoicePlan(); }
 
     private Gate gateFor(String path) {
         if (!armed) return null;
+        if (voicePlanMode) return path.equals("/demo/voice-command") && voicePlan.claimed.compareAndSet(false, true) ? voicePlan : null;
         Gate selected = path.equals("/demo/income") ? income
                 : path.equals("/demo/smart-offer") ? smart
                 : path.equals("/me/notifications") ? notifications
@@ -100,7 +112,11 @@ final class LatencyGateProxy implements AutoCloseable {
             }
             String path = request[1].split("\\?", 2)[0];
             boolean acceptance = request[0].equals("POST") && path.matches("/demo/orders/[^/]+/accept");
-            if (acceptance) acceptedRequests.incrementAndGet();
+            boolean completion = request[0].equals("POST") && path.matches("/demo/orders/[^/]+/complete");
+            boolean voiceCommand = request[0].equals("POST") && path.equals("/demo/voice-command");
+            if (acceptance) { acceptedRequests.incrementAndGet(); lastAcceptedOrderId = path.split("/")[3]; }
+            if (completion) { completedRequests.incrementAndGet(); lastCompletedOrderId = path.split("/")[3]; }
+            if (voiceCommand) voicePlanRequests.incrementAndGet();
             remote = (HttpURLConnection) new URL(upstream + request[1]).openConnection();
             connections.add(remote);
             remote.setConnectTimeout(5000); remote.setReadTimeout(15000); remote.setInstanceFollowRedirects(false);
@@ -117,6 +133,8 @@ final class LatencyGateProxy implements AutoCloseable {
             byte[] response = read(status >= 400 ? remote.getErrorStream() : remote.getInputStream());
             if (acceptance && status >= 200 && status < 300)
                 acceptedResponse = new JSONObject(new String(response, StandardCharsets.UTF_8));
+            if (voiceCommand && status >= 200 && status < 300)
+                lastVoicePlanResponse = new JSONObject(new String(response, StandardCharsets.UTF_8));
             gate = gateFor(path);
             if (gate != null) {
                 if (status < 200 || status >= 300) throw new IOException("Gate requires a successful real API response: " + path + " (" + status + ")");
@@ -128,6 +146,7 @@ final class LatencyGateProxy implements AutoCloseable {
                     + (type == null ? "application/json" : type) + "\r\nContent-Length: " + response.length + "\r\n\r\n";
             output.write(responseHeaders.getBytes(StandardCharsets.US_ASCII)); output.write(response); output.flush();
             if (acceptance) acceptDeliveredNanos = System.nanoTime();
+            if (voiceCommand) voicePlanDelivered.incrementAndGet();
             if (gate != null) gate.delivered.countDown();
         } catch (Exception error) {
             // Normal cancellation closes a socket; only uncancelled fixture errors fail this test.

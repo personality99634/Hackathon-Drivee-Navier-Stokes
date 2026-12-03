@@ -44,6 +44,19 @@ def fake_upstream(calls):
     return fetch
 
 
+def test_voice_ui_plans_are_forwarded_only_with_public_credentials(tmp_path, config):
+    calls = []
+    with TestClient(create_gateway(config, tmp_path / "sessions.db", transport=fake_upstream(calls))) as client:
+        body = {"text": "прими первый заказ", "context": {"run_id": "run-1", "screen": "orders",
+                "orders": [{"order_id": "100", "profitable": True}]}}
+        assert client.post("/demo/voice-command", json=body).status_code == 401
+        token = exchange(client).json()["access_token"]
+        result = client.post("/demo/voice-command", json=body, headers={"Authorization": "Bearer " + token})
+        assert result.status_code == 200
+        assert calls[-1][1] == "/demo/voice-command" and json.loads(calls[-1][3]) == body
+        assert client.get("/demo/voice-command", headers={"Authorization": "Bearer " + token}).status_code == 404
+
+
 def test_individual_codes_cannot_select_another_driver_or_use_the_local_pairing_code(
     tmp_path, config
 ):

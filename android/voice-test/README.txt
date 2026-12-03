@@ -1,9 +1,14 @@
-VoiceController: проверка жизненного цикла микрофона на JVM
+VoiceController и VoiceUiGuard: проверки голоса на JVM
 
 Запуск из корня проекта:
     .\.venv\Scripts\python.exe android/voice-test/run.py
 
 Нужен JDK 17 из .tools/jdk17 либо JAVA_HOME. Android-устройство не требуется.
+С версии 1.28 также выполняются 16 проверок VoiceUiGuard: смена экрана,
+подключения, прогона, выбранного заказа, текущей и следующей поездки,
+ревизии состояния, истечение 30 секунд и повторное применение плана.
+Эти проверки не исполняют MainActivity на устройстве; для этого есть
+отдельный сценарий android/ui-test.
 Скрипт компилирует реальные VoiceController.java и PcmTransport.java вместе
 с тестовыми реализациями Android AudioRecord, Handler, audiofx и HTTP-клиента.
 

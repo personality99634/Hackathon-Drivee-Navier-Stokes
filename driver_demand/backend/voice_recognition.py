@@ -14,13 +14,14 @@ import logging
 import os
 from pathlib import Path
 import queue
+import re
 import threading
 import time
 
 import numpy as np
 from fastapi import HTTPException
 
-from .voice import SAMPLE_RATE, VoskRecognizerFactory
+from .voice import SAMPLE_RATE, VoskRecognizerFactory, direct_wake_span, normalized
 
 
 MODEL_ROOT = Path(__file__).resolve().parents[2] / "artifacts" / "voice"
@@ -35,6 +36,37 @@ V3_FILES = (
     "v3_rnnt_encoder.int8.onnx", "v3_rnnt_decoder.int8.onnx",
     "v3_rnnt_joint.int8.onnx", "v3_vocab.txt", "config.json",
 )
+
+# A narrow diagnostic trigger, never permission to activate. A second final
+# model AND the provisional decoder must confirm the complete direct address.
+_UNCERTAIN_WAKE = re.compile(
+    r"^\s*(?:(?:эй|э|3)[ ,.!?:;]+)?(?:драйви|драйве|драйвик|дройвик|драви|эдрайви)(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def wake_recheck_span(text: str, preview_text: str):
+    if not text or len(text) > 500 or direct_wake_span(text) is not None:
+        return None
+    if direct_wake_span(preview_text) is None:
+        return None
+    candidate = _UNCERTAIN_WAKE.match(text)
+    return candidate.span() if candidate else None
+
+
+def restore_wake_prefix(text: str, span, verification: str) -> str:
+    """Restore only the address; prices/negations/entities stay from v4 final."""
+    verified_span = direct_wake_span(verification)
+    if span is None or verified_span is None:
+        return text
+    tail = text[span[1]:]
+    # A second final which hears an extra refusal/condition cannot authorize the
+    # first model's positive command by merely fixing its wake prefix.
+    safeguards = {"не", "нет", "нельзя", "если", "потом", "позже", "отмена", "передумал", "передумала", "сказал", "сказала"}
+    secondary = set(normalized(verification[verified_span[1]:]).split()) & safeguards
+    if secondary - set(normalized(tail).split()):
+        return text
+    return "эй драйви" + (tail if not tail or tail[0] in " ,.!?:;" else " " + tail)
 
 
 def model_ready(root, engine):
@@ -273,6 +305,8 @@ class QualityRecognizer:
                 if revision == self.revision:
                     self.metrics.update(inference_ms=result["inference_ms"], queue_ms=result["queue_ms"],
                                         last_reason="recognized" if result["text"] else "no_speech")
+                    self.metrics["wake_rechecked"] = bool(result.get("wake_rechecked"))
+                    self.metrics["wake_recovered"] = bool(result.get("wake_recovered"))
                     self.final = {"text": result["text"]}
                     self._clear_segment()
             elif self.clock() - created > 4.0:
@@ -336,14 +370,14 @@ class QualityRecognizerFactory:
         return {"engine": self.engine, "ready": self.warmed and not self.closed and self.error is None,
                 "error": self.error}
 
-    def _submit(self, pcm, mode="wake"):
+    def _submit(self, pcm, mode="wake", preview_text=""):
         with self.job_lock:
             if self.closed:
                 return None
             future = Future()
             try:
                 transcriber = self.reply_transcriber if mode == "smart_reply" else self.transcriber
-                self.jobs.put_nowait((future, pcm, time.monotonic(), transcriber))
+                self.jobs.put_nowait((future, pcm, time.monotonic(), transcriber, mode, str(preview_text)[:500]))
             except queue.Full:
                 return None
             if self.worker is None:
@@ -354,7 +388,7 @@ class QualityRecognizerFactory:
     def _work(self):
         while not self.closed:
             try:
-                future, pcm, queued, transcriber = self.jobs.get(timeout=0.2)
+                future, pcm, queued, transcriber, mode, preview_text = self.jobs.get(timeout=0.2)
             except queue.Empty:
                 continue
             try:
@@ -366,9 +400,29 @@ class QualityRecognizerFactory:
                 if started - queued > 2.5:
                     raise TimeoutError("Speech recognition queue is full")
                 text = transcriber.transcribe(DECODE_PADDING + pcm + DECODE_PADDING)
+                rechecked = recovered = False
+                candidate = wake_recheck_span(text, preview_text) if mode == "wake" else None
+                if (self.engine == "hybrid" and candidate is not None
+                        and len(pcm) <= SAMPLE_RATE * 2 * 8
+                        and time.monotonic() - queued < 2.75):
+                    # Run once inside this same worker, never enqueue a nested
+                    # future. The original four-second total job budget applies.
+                    rechecked = True
+                    try:
+                        verification = self.reply_transcriber.transcribe(DECODE_PADDING + pcm + DECODE_PADDING)
+                    except Exception:
+                        # Optional rechecking must fail closed, not synthesize
+                        # an address from Vosk or hide a working v4 transcript.
+                        verification = ""
+                    corrected = restore_wake_prefix(text, candidate, verification)
+                    recovered = corrected != text
+                    text = corrected
                 completed = time.monotonic()
+                if completed - queued > 4.0:
+                    raise TimeoutError("Speech inference exceeded its time budget")
                 future.set_result({"text": text, "inference_ms": (completed - started) * 1000,
                                    "completed_at": completed,
+                                   "wake_rechecked": rechecked, "wake_recovered": recovered,
                                    "queue_ms": (started - queued) * 1000})
             except Exception as exc:
                 future.set_exception(exc)
@@ -380,8 +434,12 @@ class QualityRecognizerFactory:
         try:
             self.warmup()
             decoder = self.reply_transcriber if mode == "smart_reply" else self.transcriber
-            return QualityRecognizer(self.preview(), SileroStream(self.vad_session),
-                                     lambda pcm: self._submit(pcm, mode), engine=decoder.engine, mode=mode)
+            recognizer = None
+            def submit(pcm):
+                return self._submit(pcm, mode, recognizer.partial)
+            recognizer = QualityRecognizer(self.preview(), SileroStream(self.vad_session),
+                                           submit, engine=decoder.engine, mode=mode)
+            return recognizer
         except HTTPException:
             raise
         except Exception as exc:
@@ -400,7 +458,7 @@ class QualityRecognizerFactory:
             self.closed = True
             while True:
                 try:
-                    future, _, _, _ = self.jobs.get_nowait()
+                    future, *_ = self.jobs.get_nowait()
                 except queue.Empty:
                     break
                 future.cancel()

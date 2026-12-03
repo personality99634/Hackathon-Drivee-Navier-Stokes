@@ -65,6 +65,22 @@ def wake_span(text: str):
     return (first, last) if first is not None and last is not None else None
 
 
+def direct_wake_span(text: str):
+    """An address at the start, optionally preceded by a short greeting.
+
+    A quoted or reported wake phrase is not an instruction to this application.
+    Never remove a meaningful prefix such as 'не надо' or 'он сказал' to expose
+    an executable command which the speaker did not directly address to us.
+    """
+    match = wake_span(text)
+    if match is None or any(mark in text[:match[1]] for mark in ('"', "'", "«", "»", "“", "”")):
+        return None
+    prefix = normalized(text[:match[0]])
+    if prefix not in {"", "привет", "здравствуй", "здравствуйте", "слушай", "пожалуйста", "ну"}:
+        return None
+    return match
+
+
 def close_recognizer(recognizer):
     """Optional wrapper resources must not outlive their voice session."""
     close = getattr(recognizer, "close", None)
@@ -497,6 +513,7 @@ class VoiceSessions:
                 reason = "timeout"
             session.last_activity = now = self.clock()
             wake_match = wake_span(raw_heard) if not expired_after_decode else None
+            addressed_wake = direct_wake_span(raw_heard) if wake_match else None
             wake_detected = False
             command = None
             utterance_id = None
@@ -520,7 +537,15 @@ class VoiceSessions:
                         command = reply_text
                         utterance_id = uuid.uuid4().hex
                         session.state = "reply_complete"
-            elif wake_match is not None:
+            elif wake_match is not None and addressed_wake is None:
+                # Do not turn 'он сказал: эй драйви, прими первый заказ' into an
+                # actual acceptance by silently discarding the reporting clause.
+                if final:
+                    self._reset_gate(session)
+                    reason = "wake_not_addressed"
+                wake_match = None
+            elif addressed_wake is not None:
+                wake_match = addressed_wake
                 if session.state == "waiting_wake":
                     session.state = "listening"
                     session.wake_at = now

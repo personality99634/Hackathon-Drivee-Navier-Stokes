@@ -154,11 +154,17 @@ def create_backend(
             with store.connect() as db:
                 db.execute("UPDATE jobs SET state='pending' WHERE state='processing'")
             app.state.voice_lifecycle.start()
+            ui_commands = getattr(app.state, "ui_commands", None)
+            if ui_commands is not None:
+                ui_commands.start(enabled=app.state.voice_lifecycle.enabled)
             task = asyncio.create_task(worker(stop)) if worker_interval > 0 else None
             yield
         finally:
             stop.set()
             app.state.voice_lifecycle.stop()
+            ui_commands = getattr(app.state, "ui_commands", None)
+            if ui_commands is not None:
+                ui_commands.stop()
             try:
                 if task:
                     await task
@@ -214,12 +220,16 @@ def create_backend(
 
     @app.get("/health")
     def health():
-        return {
+        result = {
             "status": "ok",
             "models": ["city_demand", "bid_acceptance"],
             "timezone": timezone,
             "voice": app.state.voice_lifecycle.status(),
         }
+        ui_commands = getattr(app.state, "ui_commands", None)
+        if ui_commands is not None:
+            result["ui_commands"] = ui_commands.status()
+        return result
 
     @app.post("/admin/drivers", dependencies=[Depends(admin)])
     def register(request: RegisterDriver):

@@ -1,5 +1,54 @@
 Standalone native Android UI verification
 
+Optional final-text voice UI regression (new mode, compiled but NOT run here):
+  .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e voiceui true -e isolated true -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
+Use the isolated test-server setup below. This mode requires an explicit
+isolated=true acknowledgement, a private HTTP address on port 8001, and an
+unfinished paused CSV day. It refuses the active server port 8000 and public
+hostnames. Prepare enough available archive orders for TWO consecutive trips,
+including after the first trip advances the simulation clock to its CSV finish.
+Do not run it against the shared demonstration database or a tester's session.
+The paired driver must initially have no active or queued trip.
+
+This mode invokes MainActivity.executeVoiceUiCommand(String) by reflection on
+the Android main thread, supplying finished recognition text. It does NOT send
+microphone audio or simulate a successful wake phrase; it does NOT measure ASR,
+microphone quality, acoustic echo handling or recognition latency. The existing
+activity dispatcher, authenticated /demo/voice-command endpoint, real semantic
+router, ordinary acceptance/completion endpoints and rendered UI are exercised.
+No production test hooks, fabricated plans/orders or private state assignments
+are used. Reflection additionally reads current API/pending/detail identity for
+assertions and authenticated read-only server checks.
+
+Checks in voiceui mode:
+  - Navigate to income and back to the order feed with final spoken text.
+  - Open the exact first rendered card by its accessible CSV order ID.
+  - Ask the current district and keep the same order-details window open.
+  - Reject 'не принимай первый заказ' without an acceptance request or trip.
+  - Hold an actual successful acceptance-plan response in a loopback proxy,
+    navigate to income using the real tab, then release the response. The stale
+    feed plan must not accept anything; private application state is not faked.
+  - Accept the current first order at the passenger price, then complete THAT
+    order; no confirmation dialogs or duplicate API submissions are allowed.
+  - Submit a spoken explicit price of passenger price +30 for the next first
+    order, verify the agreed price and exact order ID, then complete THAT trip.
+  - Verify income increments by exactly two completed trips. Successful cleanup
+    restores notification/microphone preferences and the direct test-server URL.
+
+Actual microphone capture is temporarily disabled through the regular UI to
+prevent ambient speech from mixing with injected final text. Real TTS is allowed
+to finish before the next command. Notification polling is disabled through its
+ordinary switch so smart-offer overlays do not interrupt this dedicated UI test.
+The proxy forwards API content unchanged;
+only one completed read-only plan response is held, within the normal timeout.
+On failure proxy gates and sockets are released, but a real test trip may remain
+active and the saved connection may still point to the closed loopback proxy.
+Restore the direct port-8001 test URL and finish that isolated test trip before
+rerunning. No automatic cleanup mutation is made after an uncertain failure.
+Notification and microphone preferences may also need their usual switches restored.
+voiceui and latency are separate modes and cannot be combined. Building the APK
+only compiles these checks; a device/emulator is required to execute them.
+
 Build after building the main app:
   .venv\Scripts\python.exe android\ui-test\build.py
 
@@ -113,8 +162,10 @@ UI regression checks:
     Start with available archive orders, at least one valid actionable AI price,
     and enough remaining source time in the separate test run. Source data and
     predictions are not fabricated to satisfy these prerequisites.
-The checks assert rendered views and user actions. They do not parse source text
-or set application state to simulate a successful wake phrase.
+The default checks assert rendered views and user actions. They do not parse
+source text or set application state to simulate a successful wake phrase.
+The optional voiceui mode injects finished text at the real activity dispatcher
+as described above; it is deliberately not an acoustic/wake test.
 
 Optional playback-control check: add -e audio true.
 This also replays a waiting-zone result three seconds into its post-narration
@@ -215,7 +266,8 @@ wait for the spoken answer, then check pause/resume and background microphone st
 Collect result.json, screenshots and a text dump if a check failed:
   .tools\android-sdk\platform-tools\adb.exe pull /sdcard/Android/data/ru.drive.demo/files/ui-smoke runs/android_demo/ui-smoke
 
-This uses platform Instrumentation and UiAutomation only. It has no application
-test hooks, no direct database access and no fake predictions. It signs with the
+This uses platform Instrumentation, UiAutomation and optional dispatcher/read-only
+reflection in voiceui mode. It has no application test hooks, no direct database
+access and no fake predictions. It signs with the
 same local debug key as the app. Tests accept and complete a simulated order and
 advance the simulation clock, so run against the isolated demo database only.

@@ -19,13 +19,15 @@ def main() -> None:
     build = HERE / "build"
     build.mkdir(parents=True, exist_ok=True)
     production = ROOT / "android/app/src/main/java/ru/drive/demo"
-    sources = [production / "VoiceController.java", production / "PcmTransport.java",
+    sources = [production / "VoiceController.java", production / "PcmTransport.java", production / "VoiceUiGuard.java",
                *sorted((HERE / "src").rglob("*.java"))]
     subprocess.run([str(jdk / "bin" / ("javac" + extension)), "-encoding", "UTF-8",
                     "-source", "8", "-target", "8", "-d", str(build),
                     *(str(path) for path in sources)], cwd=ROOT, check=True)
     subprocess.run([str(jdk / "bin" / ("java" + extension)), "-ea", "-cp", str(build),
                     "ru.drive.demo.VoiceControllerTest"], cwd=ROOT, check=True)
+    subprocess.run([str(jdk / "bin" / ("java" + extension)), "-ea", "-cp", str(build),
+                    "ru.drive.demo.VoiceUiGuardTest"], cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":

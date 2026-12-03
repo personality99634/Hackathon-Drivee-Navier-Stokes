@@ -20,10 +20,13 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.math.BigDecimal;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.net.URI;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Runs against the installed APK using only publicly visible Android accessibility UI. */
+/** Real APK/API UI checks; optional voiceui injects final text at the real activity dispatcher. */
 public final class SmokeInstrumentation extends Instrumentation {
     private Bundle arguments;
     private UiAutomation automation;
@@ -35,6 +38,7 @@ public final class SmokeInstrumentation extends Instrumentation {
     private long narrationFinishedAt;
     private int screenshotIndex;
     private LatencyGateProxy latencyProxy;
+    private boolean voiceUiMode;
 
     @Override public void onCreate(Bundle args) { super.onCreate(args); arguments = args == null ? new Bundle() : args; start(); }
     @Override public void onStart() {
@@ -48,7 +52,13 @@ public final class SmokeInstrumentation extends Instrumentation {
             String pairing = arguments.getString("pairingcode", "");
             String driver = arguments.getString("driver", "23357");
             if (pairing.isEmpty()) throw new IllegalArgumentException("Supply -e pairingcode with the server pairing code");
-            if ("true".equals(arguments.getString("latency", "false"))) {
+            voiceUiMode = "true".equals(arguments.getString("voiceui", "false"));
+            if (voiceUiMode) {
+                assertTrue(!"true".equals(arguments.getString("latency", "false")), "voiceui and latency are separate modes");
+                requirePrivateVoiceTestServer(server);
+                latencyProxy = new LatencyGateProxy(server, true);
+                server = latencyProxy.address();
+            } else if ("true".equals(arguments.getString("latency", "false"))) {
                 latencyProxy = new LatencyGateProxy(server);
                 server = latencyProxy.address();
             }
@@ -70,6 +80,11 @@ public final class SmokeInstrumentation extends Instrumentation {
             await(() -> findId("orders_tab") != null && findId("server_input") == null && !textOfId("demo_status").contains("Нет соединения")
                     && findText("Доступные заказы", false) != null, 45000, "Connection failed");
             pass("paired_real_server"); assertNoConfiguredExpenses(); screenshot("orders");
+            if (voiceUiMode) {
+                testVoiceUi(latencyProxy, upstream, pairing, driver);
+                success = true;
+                return;
+            }
             if (latencyProxy != null) {
                 testAcceptanceLatency(latencyProxy, upstream, pairing, driver);
                 success = true;
@@ -171,7 +186,8 @@ public final class SmokeInstrumentation extends Instrumentation {
             try {
                 report.put("success", success).put("checks", checks).put("screenshots", screenshots)
                         .put("elapsed_ms", SystemClock.elapsedRealtime() - started)
-                        .put("method", latencyProxy == null ? "Android Instrumentation + UiAutomation, actual APK and real local model API"
+                        .put("method", voiceUiMode ? "Final-text dispatcher injection by reflection on main thread; real APK, UI, plan and mutation APIs; NOT ASR/microphone verification"
+                                : latencyProxy == null ? "Android Instrumentation + UiAutomation, actual APK and real local model API"
                                 : "Android Instrumentation + UiAutomation, real API through latch-controlled loopback proxy")
                         .put("screenshots_directory", directory == null ? JSONObject.NULL : directory.getAbsolutePath());
                 if (directory != null) write(new File(directory, "result.json"), report.toString(2));
@@ -185,6 +201,185 @@ public final class SmokeInstrumentation extends Instrumentation {
     private void quick(String action, String title, String name) throws Exception {
         clickId("voice_activation_indicator"); clickText(action, true); awaitResult(title); pass(name); screenshot("assistant_" + name);
         assertNoConfiguredExpenses(); assertResultAutoCloses(5000);
+    }
+
+    private void requirePrivateVoiceTestServer(String server) throws Exception {
+        assertTrue("true".equals(arguments.getString("isolated", "false")), "voiceui requires -e isolated true for an expendable test database");
+        URI uri = new URI(server);
+        String host = uri.getHost() == null ? "" : uri.getHost();
+        String[] octets = host.split("\\.");
+        boolean ipv4 = octets.length == 4;
+        for (String part : octets) if (!part.matches("[0-9]{1,3}") || Integer.parseInt(part) > 255) { ipv4 = false; break; }
+        boolean local = host.equals("localhost") || (ipv4 && (host.equals("127.0.0.1") || host.startsWith("10.")
+                || host.startsWith("192.168.") || host.matches("172\\.(?:1[6-9]|2[0-9]|3[01])\\..+")));
+        assertTrue(local && uri.getPort() == 8001 && "http".equals(uri.getScheme())
+                && uri.getUserInfo() == null && uri.getQuery() == null && uri.getFragment() == null
+                && (uri.getPath() == null || uri.getPath().isEmpty()),
+                "voiceui accepts only a private HTTP test server on port 8001, never the active port 8000");
+    }
+
+    /** Read actual application state for assertions; never write private fields or fabricate a plan. */
+    private Object activityField(String name) {
+        final Object[] value = new Object[1]; final Throwable[] error = new Throwable[1];
+        runOnMainSync(() -> {
+            try { Field field = activity.getClass().getDeclaredField(name); field.setAccessible(true); value[0] = field.get(activity); }
+            catch (Throwable failure) { error[0] = failure; }
+        });
+        if (error[0] != null) throw new IllegalStateException("Cannot observe activity field " + name, error[0]);
+        return value[0];
+    }
+
+    private JSONObject readDemo(String path) throws Exception {
+        Object client = activityField("api");
+        assertTrue(client != null, "App has no paired API client");
+        Method get = client.getClass().getDeclaredMethod("get", String.class); get.setAccessible(true);
+        // Instrumentation thread only: actual authenticated read, never block the UI thread.
+        return (JSONObject) get.invoke(client, path);
+    }
+
+    private void dispatchVoiceText(String text) throws Exception {
+        final Throwable[] error = new Throwable[1];
+        runOnMainSync(() -> {
+            try {
+                Method dispatch = activity.getClass().getDeclaredMethod("executeVoiceUiCommand", String.class);
+                dispatch.setAccessible(true); dispatch.invoke(activity, text);
+            } catch (Throwable failure) { error[0] = failure; }
+        });
+        if (error[0] != null) throw new IllegalStateException("Could not dispatch final voice text", error[0]);
+    }
+
+    private void awaitVoiceSettled() throws Exception {
+        await(() -> {
+            assertNoActionConfirmation();
+            return !Boolean.TRUE.equals(activityField("voiceUiPending")) && !Boolean.TRUE.equals(activityField("audioPending"))
+                    && activityField("player") == null && !Boolean.TRUE.equals(activityField("orderSubmitting"));
+        }, 45000, "Voice action or its real TTS did not settle");
+    }
+
+    private void voiceCommand(String text) throws Exception {
+        int before = latencyProxy.voicePlanDelivered.get();
+        dispatchVoiceText(text);
+        await(() -> {
+            assertNoActionConfirmation();
+            assertTrue(latencyProxy.failure == null, "Voice proxy failed: " + latencyProxy.failure);
+            return latencyProxy.voicePlanDelivered.get() > before;
+        }, 10000, "No real voice-command response for: " + text);
+        awaitVoiceSettled();
+        assertTrue(latencyProxy.voicePlanDelivered.get() == before + 1, "One final text caused duplicate plan requests");
+    }
+
+    private String firstVisibleOrderId() {
+        final String[] id = new String[1];
+        runOnMainSync(() -> {
+            ViewGroup group = (ViewGroup) activity.findViewById(resource("available_orders"));
+            assertTrue(group != null && group.getChildCount() > 0, "Paused CSV test period needs an available order");
+            CharSequence description = group.getChildAt(0).getContentDescription();
+            Matcher match = Pattern.compile("^Заказ ([A-Za-z0-9_.:-]+)\\. Нажмите").matcher(description == null ? "" : description.toString());
+            assertTrue(match.find(), "First rendered order lacks its exact accessible ID"); id[0] = match.group(1);
+        });
+        return id[0];
+    }
+
+    private void assertNoServerTrip() throws Exception {
+        JSONObject state = readDemo("/demo/session");
+        assertTrue(state.isNull("active_order_id") || state.optString("active_order_id").isEmpty(), "Rejected command created a server trip");
+        assertTrue(state.isNull("queued_order_id") || state.optString("queued_order_id").isEmpty(), "Voice fixture must not have a queued smart order");
+        assertTrue(findId("active_trip_screen") == null, "Rejected command created a local trip");
+    }
+
+    private void testVoiceUi(LatencyGateProxy proxy, String upstream, String pairing, String driver) throws Exception {
+        JSONObject simulation = readDemo("/demo/simulation");
+        assertTrue(simulation.has("running") && !simulation.optBoolean("running", true) && !simulation.optBoolean("period_finished"),
+                "voiceui needs a paused, unfinished, independently prepared CSV test day");
+        assertNoServerTrip();
+        AccessibilityNodeInfo notification = findId("status_button");
+        assertTrue(notification != null && notification.isCheckable(), "Voice fixture needs the available-order feed");
+        boolean notificationsWereEnabled = notification.isChecked();
+        if (notificationsWereEnabled) {
+            clickId("status_button");
+            await(() -> findId("status_button") != null && findId("status_button").isEnabled()
+                    && !findId("status_button").isChecked(), 10000, "Could not disable smart interruptions for the voice UI fixture");
+        }
+        // Disable actual capture through its ordinary UI, preventing room speech from joining text injection.
+        clickId("voice_activation_indicator");
+        boolean voiceWasEnabled = textOfId("voice_toggle").equals("Выключить микрофон");
+        if (voiceWasEnabled) clickId("voice_toggle");
+        back(); pass("voiceui_private_paused_server_and_microphone_isolated");
+
+        voiceCommand("открой доходы");
+        await(() -> rideCount() >= 0, 10000, "Voice navigation did not open income");
+        int initialRides = rideCount(); pass("voiceui_navigate_income");
+        voiceCommand("покажи ленту заказов");
+        await(() -> findId("available_orders") != null, 10000, "Voice navigation did not return to orders");
+        String first = firstVisibleOrderId();
+        voiceCommand("открой первый заказ");
+        await(() -> findId("order_details") != null, 10000, "Voice did not open order details");
+        assertTrue(first.equals(activityField("detailOrderId")), "Voice opened a different order than the first rendered card");
+        assertOrderDetails(); pass("voiceui_first_order_resolves_exact_rendered_id");
+        voiceCommand("в каком мы районе");
+        assertTrue(findId("order_details") != null && first.equals(activityField("detailOrderId")), "Current-zone question closed or changed details");
+        assertTrue("current_zone".equals(proxy.lastVoicePlanResponse.optString("action")), "Current-zone question routed incorrectly");
+        pass("voiceui_current_zone_keeps_details_open");
+        int noMutations = proxy.acceptedRequests.get();
+        voiceCommand("не принимай первый заказ");
+        assertTrue("clarify".equals(proxy.lastVoicePlanResponse.optString("status")), "Negative command was not rejected");
+        assertTrue(proxy.acceptedRequests.get() == noMutations, "Negative command submitted acceptance");
+        assertNoServerTrip(); pass("voiceui_negative_accept_never_mutates");
+        voiceCommand("закрой карточку заказа");
+        await(() -> findId("order_details") == null && findId("available_orders") != null, 10000, "Voice did not close details");
+
+        // Hold an actual read-only plan, navigate using the real UI, then deliver that stale plan.
+        String staleFirst = firstVisibleOrderId();
+        proxy.arm(); dispatchVoiceText("прими первый заказ");
+        try {
+            await(() -> proxy.voicePlanHeld() || proxy.failure != null, 5000, "Could not hold the real acceptance plan");
+            assertTrue(proxy.failure == null, "Voice proxy failed: " + proxy.failure);
+            assertTrue(proxy.lastVoicePlanResponse != null && "matched".equals(proxy.lastVoicePlanResponse.optString("status"))
+                    && staleFirst.equals(proxy.lastVoicePlanResponse.optString("order_id")), "Stale-plan test did not obtain a real matching plan");
+            clickId("income_tab");
+        } finally { proxy.releaseVoicePlan(); }
+        awaitVoiceSettled();
+        assertTrue(proxy.acceptedRequests.get() == noMutations, "A plan from the old feed accepted an order after navigation");
+        assertNoServerTrip(); pass("voiceui_delayed_plan_rejected_after_real_navigation");
+        voiceCommand("открой заказы");
+        await(() -> findId("available_orders") != null, 10000, "Feed missing after stale-plan test");
+
+        for (int trip = 0; trip < 2; trip++) {
+            String expectedId = firstVisibleOrderId();
+            voiceCommand("открой первый заказ");
+            assertTrue(expectedId.equals(activityField("detailOrderId")), "Displayed quote belongs to another order");
+            BigDecimal price = displayedPrice(textOfId("order_actions_accept"));
+            if (trip == 1) price = price.add(new BigDecimal("30"));
+            String priceText = price.stripTrailingZeros().toPlainString();
+            voiceCommand("закрой карточку заказа");
+            assertTrue(expectedId.equals(firstVisibleOrderId()), "Paused feed changed before acceptance; select a stable isolated run");
+            int beforeAccepts = proxy.acceptedRequests.get(), beforeCompletes = proxy.completedRequests.get();
+            voiceCommand(trip == 0 ? "прими первый заказ" : "предложи первому заказу " + priceText + " рублей");
+            await(() -> { assertNoActionConfirmation(); return tripActionsReady(); }, 15000, "Voice acceptance did not open the ready full-screen trip");
+            assertTrue(proxy.acceptedRequests.get() == beforeAccepts + 1 && expectedId.equals(proxy.lastAcceptedOrderId), "Voice acceptance targeted another order or submitted twice");
+            assertTrue(expectedId.equals(readDemo("/demo/session").optString("active_order_id")), "Server active trip differs from the spoken target");
+            assertActiveTrip(priceText); pass(trip == 0 ? "voiceui_accept_exact_order_without_confirmation" : "voiceui_bid_exact_price_without_confirmation");
+            screenshot(trip == 0 ? "voiceui_accepted_trip" : "voiceui_bid_trip");
+            voiceCommand("заверши текущую поездку");
+            await(() -> { assertNoActionConfirmation(); return findId("active_trip_screen") == null && findId("available_orders") != null; }, 15000,
+                    "Voice completion did not return to feed");
+            assertTrue(proxy.completedRequests.get() == beforeCompletes + 1 && expectedId.equals(proxy.lastCompletedOrderId), "Voice completed another trip or submitted twice");
+            assertNoServerTrip(); pass("voiceui_complete_same_trip_without_confirmation_" + (trip + 1));
+        }
+        voiceCommand("открой доходы");
+        await(() -> rideCount() == initialRides + 2, 15000, "Two voice trips did not increment income exactly twice");
+        pass("voiceui_two_real_trips_reflected_in_income");
+        voiceCommand("открой заказы");
+        if (notificationsWereEnabled) {
+            clickId("status_button");
+            await(() -> findId("status_button") != null && findId("status_button").isEnabled()
+                    && findId("status_button").isChecked(), 10000, "Could not restore notification preference");
+        }
+        if (voiceWasEnabled) { clickId("voice_activation_indicator"); clickId("voice_toggle"); back(); }
+        clickId("settings_button"); clickText("Подключение к компьютеру", true);
+        setText("server_input", upstream); setText("pairing_input", pairing); setText("driver_input", driver); clickId("connect_button");
+        await(() -> findId("server_input") == null && findId("orders_tab") != null, 10000, "Could not restore the direct private test-server URL");
+        pass("voiceui_restored_notification_microphone_preferences_and_direct_test_connection");
     }
 
     private void assertResultAutoCloses(long expectedMillis) throws Exception {

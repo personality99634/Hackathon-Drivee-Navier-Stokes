@@ -61,6 +61,11 @@ class StateRequest(StrictModel):
 
 class AcceptRequest(StrictModel):
     price: float | None = Field(default=None, gt=0, le=100000)
+    run_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
+
+
+class TripActionRequest(StrictModel):
+    run_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
 class SmartOfferRequest(StrictModel):
@@ -847,6 +852,17 @@ def create_demo_app(
         )
         return value
 
+    from .ui_command_api import install_ui_commands
+
+    install_ui_commands(app, runtime, driver)
+
+    def require_run(request):
+        # Called under the same runtime lock as the mutation. A voice plan must
+        # never operate on a reused archive order ID after a simulation seek.
+        selected = request.run_id if request is not None else None
+        if selected is not None and selected != getattr(runtime, "run_id", "legacy"):
+            raise HTTPException(409, "Период симуляции изменился. Обновите экран.")
+
     @app.post("/demo/connect")
     def connect(request: ConnectRequest):
         if not hmac.compare_digest(request.pairing_code, pairing_code):
@@ -932,6 +948,7 @@ def create_demo_app(
     @app.post("/demo/orders/{order_id}/accept")
     def accept(order_id: str, request: AcceptRequest, current=Depends(driver)):
         with runtime.lock:
+            require_run(request)
             with stage("accept_runtime"):
                 result = runtime.accept(current, identifier(order_id), request.price)
             with stage("trip_snapshot"):
@@ -939,8 +956,9 @@ def create_demo_app(
             return result
 
     @app.post("/demo/orders/{order_id}/complete")
-    def complete(order_id: str, current=Depends(driver)):
+    def complete(order_id: str, request: TripActionRequest | None = None, current=Depends(driver)):
         with runtime.lock:
+            require_run(request)
             with stage("complete_runtime"):
                 result = runtime.complete(current, identifier(order_id))
             with stage("trip_snapshot"):
@@ -948,10 +966,11 @@ def create_demo_app(
             return result
 
     @app.post("/demo/orders/{order_id}/skip")
-    def skip_order(order_id: str, current=Depends(driver)):
+    def skip_order(order_id: str, request: TripActionRequest | None = None, current=Depends(driver)):
         if not replay:
             raise HTTPException(409, "Промотка доступна в воспроизведении архива")
         with runtime.lock:
+            require_run(request)
             with stage("skip_runtime"):
                 result = runtime.skip(current, identifier(order_id))
             with stage("trip_snapshot"):

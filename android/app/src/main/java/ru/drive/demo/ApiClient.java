@@ -65,6 +65,12 @@ final class ApiClient {
 
     JSONObject get(String path) throws Exception { return json("GET", path, null); }
     JSONObject post(String path, JSONObject body) throws Exception { return json("POST", path, body); }
+    JSONObject voiceCommand(JSONObject body) throws Exception {
+        // A plan is read-only. Do not retry it automatically against a later UI context.
+        return new JSONObject(new String(request("POST", "/demo/voice-command",
+                body.toString().getBytes(StandardCharsets.UTF_8), "application/json; charset=utf-8", 8000),
+                StandardCharsets.UTF_8));
+    }
     private JSONObject json(String method, String path, JSONObject body) throws Exception {
         JSONObject result = new JSONObject(new String(request(method, path, body), StandardCharsets.UTF_8));
         if (trace != null) trace.mark("response_parsed", method + " " + path);

@@ -112,6 +112,12 @@ public final class MainActivity extends Activity {
     private int tab = 0;
     private long lastNotification = 0;
     private String errorText = "", selectedOrder = "";
+    private UiVoiceContext voiceUiContext;
+    private boolean voiceUiPending;
+    private JSONArray sheetVoiceOrders;
+    private String sheetVoiceOrderId = "";
+    private JSONObject sheetVoiceSelectedOrder;
+    private String voiceActionFeedback = "";
     private Dialog smartDialog, smartPriceDialog;
     private JSONObject smartOffer, queuedOrder;
     private SmartVoiceView smartVoicePanel;
@@ -139,6 +145,7 @@ public final class MainActivity extends Activity {
                     handler.removeCallbacks(voiceRetry);
                 }
                 if (state.equals("microphone_blocked") || voice.isMicrophoneBlocked()) {
+                    if (!voiceUiPending) voiceUiContext = null;
                     listeningForQuestion = false; heardText = ""; voiceAcknowledgedUntil = 0;
                     handler.removeCallbacks(voiceAckReset);
                     voiceState = MICROPHONE_BLOCKED;
@@ -151,6 +158,7 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 if (state.equals("transport_recovered")) { voiceFailures = 0; voiceRetryNotBefore = 0; return; }
+                if (!voiceUiPending && (state.equals("waiting_wake") || state.equals("timeout"))) voiceUiContext = null;
                 boolean delayed = state.equals("transport_delayed") || state.equals("session_delayed")
                         || state.equals("response_delayed") || state.equals("server_delayed");
                 if (smartDialog != null) {
@@ -183,7 +191,8 @@ public final class MainActivity extends Activity {
                 // Incidental speech before the wake phrase is not presented as a user's question.
                 if (state.equals("listening") && !heard.isEmpty()) heardText = heard;
                 updateVoiceViews();
-                if (listeningForQuestion && !wasListening) {
+                if (listeningForQuestion && voiceUiContext == null) {
+                    voiceUiContext = captureVoiceUiContext();
                     View indicator = sheetVoiceIndicator != null ? sheetVoiceIndicator : mainVoiceIndicator;
                     if (indicator != null) {
                         indicator.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -212,7 +221,7 @@ public final class MainActivity extends Activity {
                     if (!wasListening) indicator.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                     indicator.announceForAccessibility("Запрос принят. Рассчитываю ответ.");
                 }
-                ask("auto", command, voiceOrderContext());
+                executeVoiceUiCommand(command);
             }
             @Override public void onError(Exception error) {
                 if (smartDialog != null && isSmartNarrating()) { showSmartNarrating(); return; }
@@ -232,6 +241,7 @@ public final class MainActivity extends Activity {
                 }
                 listeningForQuestion = false;
                 voiceState = "Микрофон приостановлен: " + failure;
+                if (!voiceUiPending) voiceUiContext = null;
                 updateVoiceViews();
                 voiceFailures++;
                 voiceFailureClient = api;
@@ -283,6 +293,7 @@ public final class MainActivity extends Activity {
         voiceBusy = false; listeningForQuestion = false;
         updateVoiceViews();
         generation++;
+        voiceUiContext = null; voiceUiPending = false; voiceActionFeedback = "";
         refreshing = false; tripRefreshing = false; polling = false; notificationsUpdating = false; tripSkipping = false; zoneUpdating = false; orderSubmitting = false;
         handler.removeCallbacks(pollTask);
         handler.removeCallbacks(smartPollTask);
@@ -428,6 +439,8 @@ public final class MainActivity extends Activity {
             return new JSONObject[]{freshSession, freshOrders, client.get("/demo/income")};
         }, result -> {
             if (revision != stateRevision) { refreshing = false; refresh(); return; }
+            // Keep the list the driver began referring to stable until the command is resolved.
+            if (voiceUiContext != null) { refreshing = false; return; }
             String sessionRun = result[0].optString("run_id"), ordersRun = result[1].optString("run_id"), incomeRun = result[2].optString("run_id");
             if ((!sessionRun.isEmpty() && !ordersRun.isEmpty() && !sessionRun.equals(ordersRun))
                     || (!sessionRun.isEmpty() && !incomeRun.isEmpty() && !sessionRun.equals(incomeRun))) {
@@ -1161,7 +1174,7 @@ public final class MainActivity extends Activity {
             if (!requireConnection() || findOrder(orderId) == null) return;
         }
         closeOrderDetails(); dismissSheet(); stopSpeechPlayback();
-        holdVoice("Подробности заказа • распознавание на паузе");
+        voiceUiContext = null;
         detailQueued = queued;
         detailOrderId = orderId; detailRunId = session.optString("run_id"); selectedOrder = orderId;
         Dialog dialog = new Dialog(this); dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -1189,7 +1202,7 @@ public final class MainActivity extends Activity {
         dialog.show();
         if (window != null) window.setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - dp(12), dp(652)),
                 (int)(getResources().getDisplayMetrics().heightPixels * .93));
-        updateOrderDetails(); loadCityMap(true);
+        updateOrderDetails(); loadCityMap(true); resumeVoice();
     }
 
     private void closeOrderDetails() {
@@ -1556,12 +1569,15 @@ public final class MainActivity extends Activity {
         render();
         markTripFrame(trace, "trip_screen_pending");
         ApiClient client = api;
-        actionWork(trace, () -> client.traced(trace).post("/demo/orders/" + orderId + "/accept", price == null ? new JSONObject() : obj("price", price)), result -> {
+        JSONObject acceptance = obj("run_id", runId);
+        if (price != null) put(acceptance, "price", price);
+        actionWork(trace, () -> client.traced(trace).post("/demo/orders/" + orderId + "/accept", acceptance), result -> {
             if (client != api || !runId.equals(session.optString("run_id"))) return;
             orderSubmitting = false; stateRevision++; tripScreenState.beginMutation();
             if (applyTripSnapshot(result.optJSONObject("trip_snapshot"), runId)) {
                 resumeVoice();
                 toast(price == null ? "Заказ принят в демонстрации" : "Ваша ставка принята в демонстрации");
+                finishVoiceAction();
                 return;
             }
             try { pendingTripOrder = new JSONObject(latest.toString()); } catch (Exception ignored) { pendingTripOrder = latest; }
@@ -1570,9 +1586,10 @@ public final class MainActivity extends Activity {
             put(session, "status", "on_trip"); put(session, "active_order_id", orderId);
             saveTripCache();
             render(); resumeVoice();
-            toast(price == null ? "Заказ принят в демонстрации" : "Ваша ставка принята в демонстрации"); refresh();
+            toast(price == null ? "Заказ принят в демонстрации" : "Ваша ставка принята в демонстрации"); refresh(); finishVoiceAction();
         }, error -> {
             orderSubmitting = false; stateRevision++;
+            voiceActionFeedback = "";
             // A lost response can still mean the server accepted the order.
             updateActiveTrip(); refresh(); resumeVoice(); showError(readable(error));
         });
@@ -1665,13 +1682,13 @@ public final class MainActivity extends Activity {
         final TripTrace trace = tripTrace("complete", orderId); pendingTripTrace = trace;
         stopSpeechPlayback(); holdVoice("Завершаем поездку…"); updateActiveTrip();
         ApiClient client = api;
-        actionWork(trace, () -> client.traced(trace).post("/demo/orders/" + orderId + "/complete", new JSONObject()), result -> {
+        actionWork(trace, () -> client.traced(trace).post("/demo/orders/" + orderId + "/complete", obj("run_id", runId)), result -> {
             if (client != api || !runId.equals(session.optString("run_id"))) return;
             tripSkipping = false; stateRevision++; closeOrderDetails();
             if (!applyTripSnapshot(result.optJSONObject("trip_snapshot"), runId)) { updateActiveTrip(); refresh(); }
             else if (!tripScreenState.isLocked()) refresh();
-            resumeVoice(); toast("Поездка завершена");
-        }, error -> { tripSkipping = false; stateRevision++; updateActiveTrip(); refresh(); resumeVoice(); showError(readable(error)); });
+            resumeVoice(); toast("Поездка завершена"); finishVoiceAction();
+        }, error -> { voiceActionFeedback = ""; tripSkipping = false; stateRevision++; updateActiveTrip(); refresh(); resumeVoice(); showError(readable(error)); });
     }
     private void skipToSmartOffer(JSONObject order) {
         if (!requireConnection() || order == null || !"accepted".equals(order.optString("status")) || tripSkipping || notificationsUpdating || zoneUpdating || orderSubmitting || tripScreenState.isPending()) return;
@@ -1682,7 +1699,7 @@ public final class MainActivity extends Activity {
         final TripTrace trace = tripTrace("skip", order.optString("order_id")); pendingTripTrace = trace;
         stopSpeechPlayback(); holdVoice("Переходим к смарт-уведомлению…"); render(); updateOrderDetails();
         ApiClient client = api;
-        actionWork(trace, () -> client.traced(trace).post("/demo/orders/" + order.optString("order_id") + "/skip", new JSONObject()), result -> {
+        actionWork(trace, () -> client.traced(trace).post("/demo/orders/" + order.optString("order_id") + "/skip", obj("run_id", runId)), result -> {
             if (client != api || !runId.equals(session.optString("run_id"))) return;
             tripSkipping = false;
             stateRevision++;
@@ -1733,6 +1750,7 @@ public final class MainActivity extends Activity {
                 String token = result.optString("access_token");
                 if (token.isEmpty()) { message.setText("Сервер не выдал токен"); dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true); return; }
                 generation++; lastNotification = 0; refreshing = false; tripRefreshing = false; polling = false;
+                voiceUiContext = null; voiceUiPending = false; voiceActionFeedback = "";
                 tripSkipping = false; notificationsUpdating = false; zoneUpdating = false; smartPolling = false; orderSubmitting = false;
                 clearSessionViews();
                 mapLayout = null; mapClient = null; mapError = ""; mapLoading = false;
@@ -1806,7 +1824,7 @@ public final class MainActivity extends Activity {
 
     private void ensureVoiceStarted(boolean allowInitialPermission) {
         if (smartDialog != null) return;
-        if (!visible || !connected || api == null || !voiceEnabled || voiceBusy || audioPending || player != null || orderDialog != null || orderDetailsDialog != null) return;
+        if (!visible || !connected || api == null || !voiceEnabled || voiceBusy || audioPending || player != null || orderDialog != null) return;
         if (voiceFailureClient != api) { voiceFailureClient = api; voiceFailures = 0; voiceRetryNotBefore = 0; }
         if (SystemClock.uptimeMillis() < voiceRetryNotBefore) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -1859,7 +1877,7 @@ public final class MainActivity extends Activity {
 
     private void resumeVoice() {
         if (smartDialog != null) { startSmartListening(); return; }
-        if ((orderDialog != null && orderDialog.isShowing()) || orderDetailsDialog != null) return;
+        if (orderDialog != null && orderDialog.isShowing()) return;
         voiceBusy = false;
         listeningForQuestion = false;
         handler.removeCallbacks(voiceAckReset); voiceAcknowledgedUntil = 0;
@@ -1870,6 +1888,178 @@ public final class MainActivity extends Activity {
         voiceState = "Возвращаемся к «Эй, драйви»…"; updateVoiceViews();
         handler.removeCallbacks(voiceRetry);
         handler.postDelayed(voiceRetry, Math.max(0, voiceRetryNotBefore - SystemClock.uptimeMillis()));
+    }
+
+    private String voiceScreen() {
+        if (orderDetailsDialog != null) return "details";
+        if (currentSheet != null || drawer != null) return "assistant";
+        if (tripScreenState.isLocked()) return "trip";
+        return new String[]{"orders", "income", "priority", "payment", "zone"}[Math.max(0, Math.min(4, tab))];
+    }
+    private String voiceSelectedId() { return orderDetailsDialog != null ? detailOrderId : currentSheet != null ? sheetVoiceOrderId : ""; }
+    private String voiceCurrentId() { JSONObject value = currentTripOrder(); return value == null ? "" : value.optString("order_id"); }
+    private String voiceQueuedId() { JSONObject value = nextTripOrder(); return value == null ? "" : value.optString("order_id"); }
+
+    private final class UiVoiceContext {
+        final ApiClient client = api;
+        final Dialog sheet = currentSheet, details = orderDetailsDialog;
+        final View menu = drawer;
+        final VoiceUiGuard guard = new VoiceUiGuard(session.optString("run_id"), voiceScreen(), voiceSelectedId(),
+                voiceCurrentId(), voiceQueuedId(), generation, stateRevision, SystemClock.elapsedRealtime());
+        final JSONObject context;
+        final JSONObject frozenOrders = new JSONObject();
+        UiVoiceContext() {
+            JSONArray refs = new JSONArray();
+            JSONArray shown = currentSheet != null ? sheetVoiceOrders : tab == 0 && !tripScreenState.isLocked() && orderDetailsDialog == null ? orders : null;
+            if (shown != null) for (int i = 0; i < Math.min(2000, shown.length()); i++) {
+                JSONObject order = shown.optJSONObject(i);
+                if (order == null || !"open".equals(order.optString("status", "open"))) continue;
+                String id = order.optString("order_id");
+                if (id.isEmpty() || frozenOrders.has(id)) continue;
+                refs.put(obj("order_id", id, "profitable", order.optBoolean("profitable")));
+                remember(order);
+            }
+            remember(findOrder(guard.selected)); remember(currentTripOrder()); remember(nextTripOrder());
+            if (currentSheet != null) remember(sheetVoiceSelectedOrder);
+            context = obj("run_id", guard.run, "screen", guard.screen, "orders", refs,
+                    "selected_order_id", guard.selected.isEmpty() ? JSONObject.NULL : guard.selected,
+                    "current_order_id", guard.current.isEmpty() ? JSONObject.NULL : guard.current,
+                    "queued_order_id", guard.queued.isEmpty() ? JSONObject.NULL : guard.queued);
+        }
+        void remember(JSONObject order) {
+            if (order == null) return;
+            try { put(frozenOrders, order.optString("order_id"), new JSONObject(order.toString())); }
+            catch (Exception ignored) { /* An incomplete snapshot is never replaced with a different order. */ }
+        }
+        boolean matches() {
+            return visible && connected && client == api && sheet == currentSheet && details == orderDetailsDialog
+                    && menu == drawer && smartDialog == null && !orderSubmitting && !tripSkipping && !smartSubmitting
+                    && !notificationsUpdating && !zoneUpdating && !tripScreenState.isPending()
+                    && guard.matches(session.optString("run_id"), voiceScreen(), voiceSelectedId(), voiceCurrentId(),
+                        voiceQueuedId(), generation, stateRevision, SystemClock.elapsedRealtime());
+        }
+    }
+    private UiVoiceContext captureVoiceUiContext() { return new UiVoiceContext(); }
+
+    private void executeVoiceUiCommand(String command) {
+        if (voiceUiPending) return;
+        if (!requireConnection()) { voiceUiContext = null; resumeVoice(); return; }
+        final UiVoiceContext captured = voiceUiContext == null ? captureVoiceUiContext() : voiceUiContext;
+        voiceUiContext = captured;
+        if (!captured.matches()) { voiceUiContext = null; showVoiceInformation("Экран изменился. Повторите команду."); return; }
+        voiceUiPending = true;
+        holdVoice("Определяю действие…");
+        final long began = SystemClock.elapsedRealtime();
+        String contextId = captured.guard.current.isEmpty() ? captured.guard.selected : captured.guard.current;
+        final TripTrace trace = tripTrace("voice_command", contextId);
+        actionWork(trace, () -> captured.client.traced(trace).voiceCommand(obj("text", command, "context", captured.context)), result -> {
+            voiceUiPending = false; voiceUiContext = null;
+            android.util.Log.i("DriverVoiceUI", "plan_ms=" + (SystemClock.elapsedRealtime() - began)
+                    + " status=" + result.optString("status") + " action=" + result.optString("action"));
+            if (!captured.matches() || !captured.guard.run.equals(result.optString("run_id", captured.guard.run)) || !captured.guard.consume()) {
+                resumeVoice(); toast("Экран или поездка изменились. Повторите команду."); return;
+            }
+            voiceBusy = false;
+            if ("assistant".equals(result.optString("status"))) {
+                JSONObject order = captured.frozenOrders.optJSONObject(captured.guard.selected.isEmpty() ? captured.guard.current : captured.guard.selected);
+                ask("auto", command, order); return;
+            }
+            if (!"matched".equals(result.optString("status"))) {
+                showVoiceInformation(result.optString("speech_text", result.optString("message", "Уточните действие и заказ."))); return;
+            }
+            applyVoiceUiPlan(result, captured);
+        }, error -> {
+            voiceUiPending = false; voiceUiContext = null;
+            resumeVoice();
+            showVoiceInformation(error instanceof ApiClient.ApiException && ((ApiClient.ApiException)error).status == 404
+                    ? "Обновите сервер для голосового управления." : readable(error));
+        });
+    }
+
+    private void applyVoiceUiPlan(JSONObject plan, UiVoiceContext captured) {
+        String action = plan.optString("action"), id = plan.optString("order_id");
+        JSONObject frozen = captured.frozenOrders.optJSONObject(id), latest = findOrder(id);
+        if (action.equals("accept_order") || action.equals("bid_order")) {
+            if (frozen == null || latest == null || !"open".equals(latest.optString("status", "open"))) {
+                showVoiceInformation("Этот заказ уже недоступен. Обновите ленту."); return;
+            }
+            Double price = null;
+            if (action.equals("bid_order")) {
+                price = "ai".equals(plan.optString("price_mode")) ? frozen.optDouble("ai_recommended_price", Double.NaN) : plan.optDouble("price", Double.NaN);
+                if (!validOfferPrice(price)) { showVoiceInformation("Для этого заказа нет доступной ставки. Назовите сумму."); return; }
+            } else if (Math.abs(frozen.optDouble("offered_price") - latest.optDouble("offered_price")) > .001) {
+                showVoiceInformation("Цена заказа изменилась. Повторите команду."); return;
+            }
+            voiceActionFeedback = price == null ? "Заказ принят" : "Ставка " + money(price) + " принята";
+            acceptOrder(latest, price, "ai".equals(plan.optString("price_mode")));
+        } else if (action.equals("complete_trip") || action.equals("skip_trip")) {
+            JSONObject current = currentTripOrder();
+            if (current == null || !id.equals(current.optString("order_id"))) { showVoiceInformation("Эта поездка уже изменилась."); return; }
+            dismissSheet(); closeOrderDetails();
+            if (action.equals("complete_trip")) { voiceActionFeedback = "Поездка завершена"; complete(current); }
+            else skipToSmartOffer(current);
+        } else if (action.equals("open_order")) {
+            if (id.equals(voiceCurrentId())) { dismissSheet(); closeOrderDetails(); render(); resumeVoice(); }
+            else if (id.equals(voiceQueuedId())) showOrderDetails(id, true);
+            else if (frozen != null && latest != null) showOrderDetails(id);
+            else showVoiceInformation("Этот заказ уже недоступен.");
+        } else if (action.equals("navigate")) {
+            if (tripScreenState.isLocked()) { showVoiceInformation("Сначала завершите текущую поездку."); return; }
+            String destination = plan.optString("tab");
+            int next = destination.equals("orders") ? 0 : destination.equals("income") ? 1
+                    : destination.equals("priority") ? 2 : destination.equals("payment") ? 3 : destination.equals("zone") ? 4 : -1;
+            if (next < 0) { showVoiceInformation("Этот раздел недоступен."); return; }
+            dismissSheet(); closeOrderDetails();
+            if (drawer != null) { root.removeView(drawer); drawer = null; }
+            tab = next; render(); resumeVoice();
+        } else if (action.equals("close")) {
+            if (orderDetailsDialog != null) closeOrderDetails();
+            else if (currentSheet != null) closeSheet();
+            else if (drawer != null) { root.removeView(drawer); drawer = null; resumeVoice(); }
+            else if (tab == 4 && !tripScreenState.isLocked()) { tab = 0; render(); resumeVoice(); }
+            else { resumeVoice(); toast("Окно уже закрыто"); }
+        } else if (action.equals("scroll")) {
+            ScrollView scroll = orderDetailsDialog != null ? detailScroll : currentSheet != null ? null : contentScroll;
+            if (scroll != null) scroll.smoothScrollBy(0, (int)(scroll.getHeight() * .75) * ("up".equals(plan.optString("direction")) ? -1 : 1));
+            else toast("Этот экран не прокручивается");
+            resumeVoice();
+        } else if (action.equals("notifications")) {
+            boolean enabled = plan.optBoolean("enabled");
+            if (enabled != notificationsEnabled()) toggleNotifications();
+            else toast(enabled ? "Уведомления уже включены" : "Уведомления уже выключены");
+            resumeVoice();
+        } else if (action.equals("current_zone") || action.equals("trip_info") || action.equals("help")) {
+            showVoiceInformation(plan.optString("speech_text", "Уточните вопрос."));
+        } else showVoiceInformation("Не удалось определить действие. Повторите запрос.");
+        if (!orderSubmitting && !tripSkipping && !audioPending && player == null) {
+            voiceActionFeedback = ""; resumeVoice();
+        }
+    }
+
+    private void showVoiceInformation(String message) {
+        toast(message);
+        if (api == null || !visible || smartDialog != null) { resumeVoice(); return; }
+        stopSpeechPlayback(); holdVoice(message); audioPending = true;
+        final int attempt = ++audioGeneration; final ApiClient client = api;
+        work(() -> client.audio(obj("text", message)), wav -> {
+            if (attempt != audioGeneration || client != api || smartDialog != null) return;
+            try {
+                releaseAudio(); audioFile = File.createTempFile("ui-voice-", ".wav", getCacheDir());
+                try (FileOutputStream stream = new FileOutputStream(audioFile)) { stream.write(wav); }
+                MediaPlayer media = new MediaPlayer(); player = media;
+                media.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+                media.setDataSource(audioFile.getAbsolutePath());
+                media.setOnPreparedListener(p -> { if (player == p && attempt == audioGeneration) { audioPending = false; p.start(); } });
+                media.setOnCompletionListener(p -> { if (player == p && attempt == audioGeneration) { stopSpeechPlayback(); resumeVoice(); } });
+                media.setOnErrorListener((p, what, extra) -> { if (player == p && attempt == audioGeneration) { stopSpeechPlayback(); resumeVoice(); } return true; });
+                media.prepareAsync();
+            } catch (Exception error) { stopSpeechPlayback(); resumeVoice(); }
+        }, error -> { if (attempt == audioGeneration) { stopSpeechPlayback(); resumeVoice(); } });
+    }
+    private void finishVoiceAction() {
+        String message = voiceActionFeedback; voiceActionFeedback = "";
+        if (!message.isEmpty()) showVoiceInformation(message);
     }
 
     /** Only an accepted trip or a deliberately selected order is context for a spoken question. */
@@ -1883,16 +2073,18 @@ public final class MainActivity extends Activity {
 
     private void showAssistant(JSONObject selected) {
         LinearLayout panel = column(); panel.setPadding(dp(22), dp(18), dp(22), dp(24));
-        sheetHeading(panel, "Эй, драйви", "Скажите ключевую фразу, затем задайте вопрос. Например: «Эй, драйви, где выгодный район поблизости?»");
+        sheetHeading(panel, "Эй, драйви", "Скажите «Эй, драйви», затем команду или вопрос: «Предложи первому выгодному заказу 200 рублей», «Прими первый заказ», «В каком мы районе?»");
         if (selected != null) selectedOrder = selected.optString("order_id");
         voicePanelStatus = text("", 19, CYAN, true); voicePanelStatus.setId(R.id.voice_panel_status);
         voicePanelStatus.setPadding(0, dp(12), 0, dp(12)); panel.addView(voicePanelStatus);
         voiceTranscript = text("", 15, TEXT, false); voiceTranscript.setId(R.id.voice_transcript);
         voiceTranscript.setPadding(0, dp(4), 0, dp(12)); panel.addView(voiceTranscript);
+        paragraph(panel, "Можно открыть заказ, предложить свою или AI-ставку, завершить поездку, перейти в доходы, прокрутить ленту и узнать свой район. «Первый выгодный» — первая карточка с пометкой «Выгодный» в показанном списке. Говорите по одной команде. В открытой карточке можно сказать «Прими этот заказ».", TEXT);
         paragraph(panel, "Микрофон работает, пока приложение открыто, голос включён и Android разрешает запись. Звук для распознавания передаётся вашему компьютеру. Смарт-уведомление сначала озвучивает заказ, затем принимает голосовой ответ. При отправке заказа и прослушивании рекомендаций распознавание приостановлено. Во время звонка в Discord или другом приложении Android может отключить нам микрофон. После его освобождения помощник возобновит работу.", MUTED);
         voiceToggle = button("", SURFACE, TEXT, v -> {
             if (voiceEnabled) {
                 voiceEnabled = false; preferences.edit().putBoolean("voice_enabled", false).apply();
+                if (!voiceUiPending) voiceUiContext = null;
                 handler.removeCallbacks(voiceRetry); voice.stop(); updateVoiceViews();
             } else enableVoice();
         }); voiceToggle.setId(R.id.voice_toggle); panel.addView(voiceToggle);
@@ -1912,7 +2104,8 @@ public final class MainActivity extends Activity {
                 else ask(actions[index], labels[index], order);
             }));
         }
-        openSheet(panel); voiceBusy = false; updateVoiceViews(); ensureVoiceStarted(false);
+        openSheet(panel); sheetVoiceOrderId = selected == null ? "" : selected.optString("order_id");
+        voiceBusy = false; updateVoiceViews(); ensureVoiceStarted(false);
     }
     private JSONObject selectedOrFirst() {
         JSONObject fallback = null;
@@ -1996,6 +2189,7 @@ public final class MainActivity extends Activity {
 
     private void showResult(JSONObject result, JSONObject request, TripTrace trace) {
         if (smartDialog != null) return;
+        JSONArray shownOrders = new JSONArray();
         holdVoice("Готовим голосовой ответ • распознавание на паузе");
         LinearLayout panel = column(); panel.setId(R.id.assistant_result); panel.setPadding(dp(22), dp(20), dp(22), dp(24));
         String action = result.optString("action", request.optString("action"));
@@ -2060,6 +2254,8 @@ public final class MainActivity extends Activity {
                 JSONObject offer = offers.optJSONObject(i); if (offer == null) continue;
                 JSONObject matchingOrder = findOrder(offer.optString("order_id"));
                 JSONObject order = offer.has("ai_recommended_price") ? offer : matchingOrder != null ? matchingOrder : offer;
+                try { JSONObject shown = new JSONObject(order.toString()); put(shown, "profitable", offer.optBoolean("profitable")); shownOrders.put(shown); }
+                catch (Exception ignored) { }
                 LinearLayout card = card(panel); card.setContentDescription("Выгодный заказ " + offer.optString("order_id"));
                 route(card, "А", order.optString("from_label", "Район " + offer.optString("from_zone")), CYAN);
                 route(card, "Б", order.optString("to_label", "Район " + offer.optString("to_zone")), LIME);
@@ -2087,6 +2283,15 @@ public final class MainActivity extends Activity {
         if (all.length() == 0) all.append("Прогноз основан на исторических данных и текущем состоянии города.");
         details.setText(all.toString()); panel.addView(button("Как рассчитано и ограничения", CARD, MUTED, v -> details.setVisibility(details.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE))); panel.addView(details);
         panel.addView(button("Готово", SURFACE, TEXT, v -> closeSheet())); openSheet(panel);
+        sheetVoiceOrders = action.equals("orders") ? shownOrders : null;
+        sheetVoiceOrderId = request.optString("order_id", "");
+        JSONObject selected = findOrder(sheetVoiceOrderId);
+        if (selected != null && result.has("recommended_price")) {
+            try {
+                sheetVoiceSelectedOrder = new JSONObject(selected.toString());
+                put(sheetVoiceSelectedOrder, "ai_recommended_price", result.opt("recommended_price"));
+            } catch (Exception ignored) { sheetVoiceSelectedOrder = null; }
+        }
         Dialog resultSheet = currentSheet;
         long closeDelay = resultDisplayMillis(action);
         audio.setOnClickListener(v -> playAudio(speech, audio, trace, resultSheet, closeDelay));
@@ -2172,6 +2377,7 @@ public final class MainActivity extends Activity {
     private void closeSheet() { dismissSheet(); resumeVoice(); }
     private void dismissSheet() {
         cancelSheetClose();
+        sheetVoiceOrders = null; sheetVoiceOrderId = ""; sheetVoiceSelectedOrder = null;
         Dialog previous = currentSheet; currentSheet = null;
         sheetVoiceIndicator = null;
         if (previous != null) previous.dismiss();
@@ -2189,6 +2395,7 @@ public final class MainActivity extends Activity {
             if (currentSheet != dialog) return;
             cancelSheetClose();
             currentSheet = null;
+            sheetVoiceOrders = null; sheetVoiceOrderId = ""; sheetVoiceSelectedOrder = null;
             sheetVoiceIndicator = null;
             stopSpeechPlayback(); resumeVoice();
         }); dialog.show();
