@@ -63,15 +63,13 @@ public final class SmokeInstrumentation extends Instrumentation {
             await(() -> findId("orders_tab") != null && findId("server_input") == null && !textOfId("demo_status").contains("Нет соединения")
                     && findText("Доступные заказы", false) != null, 45000, "Connection failed");
             pass("paired_real_server"); screenshot("orders");
-            assertOrderFeed(false); pass("all_orders_sorted_by_pickup_distance");
+            assertOrderFeed(); pass("all_orders_sorted_by_pickup_distance");
             assertNavigationCentered(); pass("orders_navigation_glyphs_centered");
             assertNotificationSwitch(); pass("notification_toggle_independent_from_trip");
             testDistrictControls();
             openFirstOrder("available_orders"); assertOrderDetails();
-            confirmQuickBidWithoutAccepting("order_actions_plus30");
-            confirmQuickBidWithoutAccepting("order_actions_plus50");
-            pass("details_quick_bids_use_passenger_price_and_own_price_confirmation");
-            confirmAIPriceWithoutAccepting(); pass("details_ai_offer_confirmation");
+            pass("details_quick_bid_labels_use_passenger_price_plus_30_and_50");
+            aiPriceFor(availableAIProposal()); pass("details_ai_price_is_readable");
             clickId("order_details_close");
 
             clickId("income_tab"); await(() -> rideCount() >= 0, 10000, "Income summary not visible");
@@ -97,10 +95,7 @@ public final class SmokeInstrumentation extends Instrumentation {
             quick("Когда выйти и закончить", "План смены", "shift_plan");
             clickId("voice_activation_indicator"); clickText("Выгодные заказы", true); awaitResult("Выгодные заказы");
             assertOfferActions(); pass("profitable_order_action_layout"); screenshot("profitable_order_actions");
-            confirmAIPriceWithoutAccepting(); pass("profitable_order_ai_offer_confirmation");
-            clickId("order_actions_accept");
-            await(() -> findText("Принять заказ?", false) != null, 10000, "Accept action did not open confirmation");
-            clickText("Отмена", false); pass("profitable_order_accept_confirmation");
+            aiPriceFor(availableAIProposal()); pass("profitable_order_ai_price_is_readable");
             clickId("order_actions_custom");
             await(() -> findId("custom_price_input") != null, 10000, "Custom price entry is missing");
             setText("custom_price_input", "0"); clickId("custom_price_submit"); pause(500);
@@ -118,23 +113,24 @@ public final class SmokeInstrumentation extends Instrumentation {
             clickId("voice_activation_indicator"); clickText("Выгодные заказы", true); awaitResult("Выгодные заказы");
             AccessibilityNodeInfo aiOffer = availableAIProposal();
             String acceptedAIPrice = aiPriceFor(aiOffer);
-            click(aiOffer); await(() -> findText("Предложить ставку AI?", false) != null, 10000, "AI offer confirmation missing");
-            clickText("Предложить", false);
-            await(() -> findId("trip_status") != null, 45000, "Order did not enter active trip state");
-            assertOrderFeed(true); pass("active_trip_separate_and_open_orders_read_only");
-            assertTrue(findText(acceptedAIPrice, false) != null, "Accepted trip did not retain the displayed AI price");
-            AccessibilityNodeInfo unavailableProposal = findId("order_actions_ai_propose");
-            if (unavailableProposal != null) assertTrue(!unavailableProposal.isEnabled(), "Accepted order still allows another AI offer");
-            clickId("district_tab");
-            await(() -> findId("district_select") != null, 10000, "District tab missing during trip");
-            assertTrue(!findId("district_select").isEnabled(), "District change must be blocked during a trip");
-            pass("district_change_blocked_during_trip"); clickId("orders_tab");
-            assertNotificationSwitch(); pass("notification_toggle_during_trip");
+            click(aiOffer);
+            await(() -> {
+                assertNoActionConfirmation();
+                AccessibilityNodeInfo complete = findId("active_trip_complete");
+                return findId("active_trip_screen") != null && complete != null && complete.isEnabled();
+            }, 45000, "Direct AI offer did not enter the confirmed full-screen trip");
+            pass("ai_offer_submits_without_confirmation");
+            assertActiveTrip(acceptedAIPrice); pass("accepted_trip_owns_full_activity_viewport");
+            assertTrue(findId("smart_queued_order") == null, "Fresh trip unexpectedly has a reserved next order");
+            back(); assertActiveTrip(acceptedAIPrice); pass("back_cannot_return_to_feed_during_trip");
             pass("accept_order_at_displayed_ai_price"); screenshot("active_trip");
-            openFirstOrder("active_orders");
-            clickId("order_details_after_dropoff"); awaitResult("После высадки"); pass("after_dropoff_forecast"); screenshot("assistant_after_dropoff"); back();
-            openFirstOrder("active_orders"); clickId("order_details_complete"); clickText("Завершить", false);
-            await(() -> findId("order_details") == null && findId("trip_status") == null, 45000, "Trip did not complete");
+            clickId("active_trip_complete");
+            await(() -> {
+                assertNoActionConfirmation();
+                return findId("active_trip_screen") == null && findId("orders_tab") != null
+                        && findId("available_orders") != null;
+            }, 45000, "Direct trip completion did not return to the feed");
+            pass("trip_completes_without_confirmation");
             pause(500); assertTrue(findId("assistant_result") == null, "Completion unexpectedly opened an after-dropoff recommendation");
             pass("no_automatic_after_dropoff_popup");
             clickId("income_tab"); await(() -> rideCount() == originalRides + 1, 45000, "Income ride count did not increment");
@@ -168,7 +164,7 @@ public final class SmokeInstrumentation extends Instrumentation {
     private void quick(String action, String title, String name) throws Exception {
         clickId("voice_activation_indicator"); clickText(action, true); awaitResult(title); pass(name); screenshot("assistant_" + name); back();
     }
-    private void assertOrderFeed(boolean onTrip) throws Exception {
+    private void assertOrderFeed() throws Exception {
         final Throwable[] failure = new Throwable[1];
         runOnMainSync(() -> {
             try {
@@ -176,11 +172,8 @@ public final class SmokeInstrumentation extends Instrumentation {
                 ViewGroup available = (ViewGroup) activity.findViewById(resource("available_orders"));
                 TextView count = (TextView) activity.findViewById(resource("orders_count"));
                 TextView sort = (TextView) activity.findViewById(resource("orders_sort"));
-                assertTrue(active != null && available != null && count != null && sort != null, "Feed sections missing");
-                assertTrue(active.getChildCount() == (onTrip ? 1 : 0), "Active trip not separated from available orders");
-                ViewGroup container = (ViewGroup) active.getParent();
-                assertTrue(container == available.getParent() && container.indexOfChild(active) < container.indexOfChild(available),
-                        "Active trip must precede available orders");
+                assertTrue(available != null && count != null && sort != null, "Feed sections missing");
+                assertTrue(active == null || active.getChildCount() == 0, "An accepted trip is still pinned in the feed");
                 assertTrue(Integer.parseInt(count.getText().toString()) == available.getChildCount(), "Available count differs from rendered cards");
                 assertTrue(sort.getText().toString().contains("По расстоянию до точки А"), "Distance sort explanation missing");
                 double previous = -1;
@@ -205,6 +198,42 @@ public final class SmokeInstrumentation extends Instrumentation {
                         assertTrue(action == null, "Feed card still contains an action: " + id);
                     }
                 }
+            } catch (Throwable error) { failure[0] = error; }
+        });
+        if (failure[0] != null) throw new IllegalStateException(failure[0].getMessage(), failure[0]);
+    }
+    private void assertActiveTrip(String acceptedPrice) throws Exception {
+        for (String id : new String[]{"active_trip_screen", "active_trip_map", "active_trip_summary", "active_trip_complete", "trip_skip"})
+            assertTrue(findId(id) != null, "Active trip control missing: " + id);
+        assertTrue(displayedPrice(textOfId("active_trip_price")).compareTo(displayedPrice(acceptedPrice)) == 0,
+                "Active trip did not retain the accepted AI price");
+        AccessibilityNodeInfo map = findId("active_trip_map");
+        assertTrue(map.getContentDescription() != null, "Active trip city map has no accessible description");
+        for (String id : new String[]{"orders_tab", "income_tab", "priority_tab", "payment_tab", "district_tab",
+                "orders_list", "available_orders", "active_orders", "menu_button", "status_button", "district_select",
+                "order_details", "order_actions_accept", "order_actions_ai_propose", "order_actions_custom"})
+            assertTrue(findId(id) == null, "Feed navigation or open-order controls leaked into active trip: " + id);
+        final Throwable[] failure = new Throwable[1];
+        runOnMainSync(() -> {
+            try {
+                View trip = activity.findViewById(resource("active_trip_screen"));
+                assertTrue(trip != null && trip.getParent() instanceof ViewGroup,
+                        "Trip must belong to the activity, not a popup window");
+                ViewGroup viewport = (ViewGroup) trip.getParent();
+                Rect tripBounds = new Rect(), viewportBounds = new Rect();
+                assertTrue(trip.getGlobalVisibleRect(tripBounds) && viewport.getGlobalVisibleRect(viewportBounds),
+                        "Trip viewport is not visible");
+                // The activity root pads its content by the system status/navigation insets.
+                viewportBounds.left += viewport.getPaddingLeft();
+                viewportBounds.top += viewport.getPaddingTop();
+                viewportBounds.right -= viewport.getPaddingRight();
+                viewportBounds.bottom -= viewport.getPaddingBottom();
+                int tolerance = Math.max(1, Math.round(activity.getResources().getDisplayMetrics().density));
+                assertTrue(Math.abs(tripBounds.left - viewportBounds.left) <= tolerance
+                                && Math.abs(tripBounds.top - viewportBounds.top) <= tolerance
+                                && Math.abs(tripBounds.right - viewportBounds.right) <= tolerance
+                                && Math.abs(tripBounds.bottom - viewportBounds.bottom) <= tolerance,
+                        "Active trip must fill the activity viewport: " + tripBounds + " / " + viewportBounds);
             } catch (Throwable error) { failure[0] = error; }
         });
         if (failure[0] != null) throw new IllegalStateException(failure[0].getMessage(), failure[0]);
@@ -259,13 +288,9 @@ public final class SmokeInstrumentation extends Instrumentation {
         assertTrue(number.find(), "No price in label: " + label);
         return new BigDecimal(number.group().replace(',', '.'));
     }
-    private void confirmQuickBidWithoutAccepting(String id) throws Exception {
-        String price = textOfId(id); clickId(id);
-        await(() -> findText("Предложить свою цену?", false) != null, 10000, "Quick bid did not open its own-price confirmation");
-        assertTrue(findText("Предложить ставку AI?", false) == null, "Fixed increment is incorrectly described as an AI price");
-        StringBuilder dialogText = new StringBuilder(); collectText(automation.getRootInActiveWindow(), dialogText);
-        assertTrue(dialogText.toString().contains(price), "Confirmation differs from the displayed quick bid");
-        clickText("Отмена", false);
+    private void assertNoActionConfirmation() {
+        for (String title : new String[]{"Принять заказ?", "Предложить ставку AI?", "Предложить свою цену?", "Завершить поездку?"})
+            assertTrue(findText(title, false) == null, "Removed action confirmation is still visible: " + title);
     }
     /** Measure the actual Android text layout, rather than merely comparing full-width view bounds. */
     private void assertNavigationCentered() throws Exception {
@@ -332,11 +357,6 @@ public final class SmokeInstrumentation extends Instrumentation {
         assertTrue(!value.contains("Нет оценки") && value.contains("₽"), "AI offer price is unavailable");
         return value;
     }
-    private void confirmAIPriceWithoutAccepting() throws Exception {
-        AccessibilityNodeInfo proposal = availableAIProposal(); aiPriceFor(proposal); click(proposal);
-        await(() -> findText("Предложить ставку AI?", false) != null, 10000, "AI offer did not open the real confirmation");
-        clickText("Отмена", false);
-    }
     private AccessibilityNodeInfo findEnabledId(String id) {
         return findEnabled(automation.getRootInActiveWindow(), "ru.drive.demo:id/" + id);
     }
@@ -355,11 +375,12 @@ public final class SmokeInstrumentation extends Instrumentation {
         AccessibilityNodeInfo control = findId("status_button");
         assertTrue(control != null && control.isCheckable(), "Notification control is not a switch");
         assertTrue(findId("notification_banner") == null, "Removed notification banner is visible");
-        boolean before = control.isChecked(), wasOnTrip = findId("trip_status") != null;
+        boolean before = control.isChecked();
+        assertTrue(findId("active_trip_screen") == null, "Notification toggle is only available outside an active trip");
         clickId("status_button");
         await(() -> findId("status_button") != null && findId("status_button").isEnabled()
                 && findId("status_button").isChecked() != before, 45000, "Notification switch state did not change");
-        assertTrue((findId("trip_status") != null) == wasOnTrip, "Notification toggle changed the trip state");
+        assertTrue(findId("active_trip_screen") == null, "Notification toggle unexpectedly created an active trip");
         assertTrue(findId("notification_banner") == null, "Removed notification banner returned after toggling");
         clickId("status_button");
         await(() -> findId("status_button") != null && findId("status_button").isEnabled()

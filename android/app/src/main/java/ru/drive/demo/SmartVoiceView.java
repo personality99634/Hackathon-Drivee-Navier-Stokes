@@ -29,6 +29,7 @@ public class SmartVoiceView extends LinearLayout {
     private final GradientDrawable bannerBackground;
     private State state;
     private boolean compact;
+    private boolean compactLayout;
 
     public SmartVoiceView(Context context) {
         super(context);
@@ -118,10 +119,37 @@ public class SmartVoiceView extends LinearLayout {
         return statusView;
     }
 
+    /** A compact opaque banner for the active-trip header. Recognition state is unchanged. */
+    public void setCompactLayout(boolean value) {
+        if (compactLayout == value) return;
+        compactLayout = value;
+        setMinimumHeight(dp(value ? 44 : 68));
+        setPadding(dp(value ? 8 : 14), dp(value ? 4 : 10), dp(value ? 8 : 14), dp(value ? 4 : 10));
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, value ? 13 : 17);
+        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, value ? 10 : 14);
+        titleView.setMaxLines(value ? 1 : 2);
+        statusView.setMaxLines(value ? 1 : 2);
+        LayoutParams subtitle = (LayoutParams) statusView.getLayoutParams();
+        subtitle.topMargin = dp(value ? 1 : 3);
+        statusView.setLayoutParams(subtitle);
+        LayoutParams orbParams = (LayoutParams) orb.getLayoutParams();
+        orbParams.width = orbParams.height = dp(value ? 26 : 40);
+        orbParams.rightMargin = dp(value ? 8 : 14);
+        orb.setLayoutParams(orbParams);
+        LayoutParams iconParams = (LayoutParams) statusIcon.getLayoutParams();
+        iconParams.width = dp(value ? 18 : 28);
+        iconParams.height = dp(value ? 24 : 32);
+        iconParams.leftMargin = dp(value ? 5 : 12);
+        statusIcon.setLayoutParams(iconParams);
+        bannerBackground.setCornerRadius(dp(value ? 10 : 18));
+        compact = false;
+        requestLayout();
+    }
+
     @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         boolean narrow = MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED
                 && MeasureSpec.getSize(widthMeasureSpec) < dp(340);
-        if (compact != narrow) {
+        if (!compactLayout && compact != narrow) {
             compact = narrow;
             setPadding(dp(narrow ? 12 : 14), dp(10), dp(narrow ? 12 : 14), dp(10));
             LayoutParams orbParams = (LayoutParams) orb.getLayoutParams();

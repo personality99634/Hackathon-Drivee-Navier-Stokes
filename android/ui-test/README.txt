@@ -19,7 +19,7 @@ the test needs available AI-priced offers and does not fabricate them.
 Run against that isolated server:
   .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
 
-UI regression checks for APK 1.18:
+UI regression checks for APK 1.20:
   - All assistant banners share the opaque orb and state-specific appearance:
     idle graphite/microphone, listening navy/cyan waveform, acknowledged
     dark teal/three dots with horizontal orb eyes. Check the feed indicator,
@@ -29,8 +29,8 @@ UI regression checks for APK 1.18:
     text. Check narrow widths and large system fonts for readable labels.
   - Verify every available card is included in the displayed count and pickup
     distances are ordered nearest first, with unknown distances last. Check
-    that the active trip has its own section before the available feed and
-    feed cards contain no action buttons and open order details on tap.
+    that feed cards contain no action buttons and open order details on tap.
+    Accepted orders must not appear as a pinned section in the feed.
     Smart-offer reservation uses its separate controls. Compact pickup labels
     retain nearest-first ordering. The floating assistant button is absent;
     the assistant opens from the top microphone indicator instead.
@@ -39,8 +39,8 @@ UI regression checks for APK 1.18:
   - Open a large order sheet and verify the accessible city map is present.
     The pinned proposal row contains passenger price +30, +50, the AI price,
     and Custom price in that order. Accept and Close span the full width below
-    this row. Verify both increments against the displayed passenger price;
-    open/cancel their own-price confirmations and check the confirmed amount.
+    this row. Verify both increment labels against the displayed passenger
+    price without pressing them: selecting a fixed bid submits immediately.
     The AI price is visible on the blue proposal button and identified by its
     accessibility description. The map marks the driver and A/B zones.
     The summary must meet the footer without an empty gap. All six open-order
@@ -50,19 +50,26 @@ UI regression checks for APK 1.18:
     must remain visible at the bottom with the same height.
     The profitable-orders assistant popup keeps its existing inline AI price
     with a Propose button above its adjacent Accept and Custom price actions.
-  - Open/cancel acceptance, open custom price, reject a zero price, request the
-    AI quote through the assistant, and open/cancel AI proposal confirmation
-    from both the order-details sheet and the profitable-orders popup.
-  - Propose the displayed AI price from the popup, accept it through the real
-    API, verify the accepted trip retains that price, and complete the trip.
-    Missing AI prices and already accepted orders must not allow an AI proposal.
-    The active-trip sheet retains the manual after-dropoff forecast. Completing
-    the trip closes its sheet and does not open an automatic recommendation.
-  - Toggle notifications both before and during a trip and assert that the
-    independent trip state does not change. The removed top notification banner
-    must remain absent with notifications enabled as well as disabled.
+  - Read the AI proposal prices in the order-details sheet and profitable-orders
+    popup. Open custom price, reject zero, and cancel its input. Request the AI
+    quote through the assistant. These checks must not accept an order yet.
+  - Press the displayed AI proposal once in the profitable-orders popup. It
+    must call the real API without a confirmation dialog. Wait for the accepted
+    trip with enabled actions, verify its agreed price, and press Complete trip
+    once. Completion must also submit directly, without a confirmation dialog.
+    The accepted trip must occupy the full activity viewport, with the city
+    map, summary, actual accepted price, Skip, and Complete trip controls.
+    It must be an activity screen, not an order-details dialog. Back must keep
+    this screen visible. The feed, five bottom tabs, menu, notification switch,
+    district selector, and bid/accept controls must be absent during the trip.
+    Without a reserved next order, completion returns to the available feed;
+    no automatic after-dropoff recommendation may appear.
+  - Toggle notifications before a trip and assert that the independent trip
+    state does not change. The removed top notification banner must remain
+    absent with notifications enabled as well as disabled. The switch is not
+    shown on the active-trip screen.
   - Change the driver district and restore it. Verify district selection is
-    disabled during an active trip and that city time is read-only. Removed
+    inaccessible during an active trip and that city time is read-only. Removed
     date/time, speed, playback, and manual time-step controls must be absent.
     Start with available archive orders, at least one valid actionable AI price,
     and enough remaining source time in the separate test run. Source data and
@@ -74,6 +81,47 @@ Optional playback-control check: add -e audio true.
 The test checks voice controls and the absence of the old question EditText;
 it does not inject microphone audio or claim to test real wake phrase capture.
 Additional manual smart-offer checks (not covered by the smoke automation):
+  - On separate real CSV orders, check each immediate acceptance path: passenger
+    price in the details sheet, +30, +50, AI, and the assistant popup's passenger
+    and AI actions. One tap submits the displayed amount and opens the trip;
+    no extra Accept/Propose confirmation may appear. For a custom price, the
+    existing input is still required: enter a valid amount and press Propose
+    once. There must be no second confirmation before submission. Verify the
+    accepted price each time; rejected/expired orders must not appear accepted.
+    Repeated taps during submission must not create duplicate operations.
+  - Press Complete trip once and verify immediate submission. A server error
+    must keep the trip pending/reconciled, not locally mark it completed. After
+    successful reconciliation, check income increments exactly once and the
+    next reserved trip or feed appears according to the real server state.
+  - Start from a real CSV order in the isolated simulation. Accept from the
+    feed details or assistant result: both must go directly to the same full
+    active-trip screen without briefly showing a pinned accepted feed card.
+    Use a separately selected order for the second acceptance path.
+  - While that trip remains active, trigger and accept a real smart offer.
+    A Next order button must appear above the map only after the reservation
+    succeeds. Open it: the usual order-details popup must display the queued
+    order's map and summary, including its agreed price. Only Close is offered;
+    it must not expose another acceptance, price proposal, or trip completion.
+    Close and Android Back return to the same current-trip screen. Back again
+    must not reach the feed. A rejected or expired reservation must not create
+    a Next order button.
+  - Complete or Skip the current trip with a reserved order. The server must
+    promote that order atomically and the client must show it as the new active
+    trip with its accepted price. There must be no intermediate feed or bottom
+    navigation and no duplicate completion. The previous Next order button
+    disappears once that order becomes current. Complete the promoted trip:
+    only when no trip remains should the available feed return.
+  - Disconnect the server while a trip is active, including with a reservation.
+    The cached current-trip screen must remain visible and must not unlock
+    navigation; stale actions must not complete or alter the trip locally.
+    Reconnect, restart the app, and return from background: reconcile against
+    the real server state and recover the same trip/reservation, or the next
+    trip if the server promoted it. Check loading/reconnect states for feed
+    flashes and try Back before the first successful state response.
+  - On a small screen and with a long real order description, verify that the
+    trip summary is readable, the map remains usable, and Complete trip remains
+    reachable. Assistant and smart-offer overlays must close back to this same
+    trip. Do not inject fake orders or bypass API state to exercise these cases.
   - Use the CSV scenario in docs/smart-notifications.md and the active trip's
     skip action. Confirm map, summary, timer, voice panel, four bids, Accept
     appear in this order; no separate Close/Skip buttons appear.

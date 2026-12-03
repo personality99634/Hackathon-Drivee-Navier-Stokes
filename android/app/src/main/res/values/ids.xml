@@ -70,6 +70,14 @@
     <item type="id" name="status_button" />
     <item type="id" name="orders_list" />
     <item type="id" name="active_orders" />
+    <item type="id" name="active_trip_screen" />
+    <item type="id" name="active_trip_map" />
+    <item type="id" name="active_trip_summary" />
+    <item type="id" name="active_trip_complete" />
+    <item type="id" name="active_trip_connection" />
+    <item type="id" name="active_trip_connection_settings" />
+    <item type="id" name="active_trip_passenger" />
+    <item type="id" name="active_trip_price" />
     <item type="id" name="available_orders" />
     <item type="id" name="orders_count" />
     <item type="id" name="orders_sort" />
