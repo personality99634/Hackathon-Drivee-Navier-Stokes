@@ -19,7 +19,14 @@ the test needs available AI-priced offers and does not fabricate them.
 Run against that isolated server:
   .tools\android-sdk\platform-tools\adb.exe shell am instrument -w -r -e server http://10.0.2.2:8001 -e pairingcode 914268 -e driver 23357 ru.drive.demo.uitest/ru.drive.demo.uitest.SmokeInstrumentation
 
-UI regression checks for APK 1.17:
+UI regression checks for APK 1.18:
+  - All assistant banners share the opaque orb and state-specific appearance:
+    idle graphite/microphone, listening navy/cyan waveform, acknowledged
+    dark teal/three dots with horizontal orb eyes. Check the feed indicator,
+    result sheet indicator and smart-offer panel. Acknowledgements display
+    the actual request or selected price, not a fixed demonstration amount.
+    Connection failures, disabled microphone and retries retain real status
+    text. Check narrow widths and large system fonts for readable labels.
   - Verify every available card is included in the displayed count and pickup
     distances are ordered nearest first, with unknown distances last. Check
     that the active trip has its own section before the available feed and

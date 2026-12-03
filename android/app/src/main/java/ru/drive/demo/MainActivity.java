@@ -32,8 +32,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
-import android.view.animation.AlphaAnimation;
-import android.view.animation.Animation;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -593,7 +591,8 @@ public final class MainActivity extends Activity {
         smartSubmitting = true; stateRevision++;
         closeSmartPriceDialog(); stopSpeechPlayback(); voice.pauseRecognition();
         String id = smartOffer.optString("id"), runId = smartOffer.optString("run_id"); ApiClient client = api;
-        setSmartControlsEnabled(smartActions, false); setSmartVoiceState("Отправляем ответ", "Закрепляем следующий заказ…", false);
+        setSmartControlsEnabled(smartActions, false);
+        if (smartVoicePanel != null) smartVoicePanel.setState("Запрос принят", smartReplyCaption(reply), SmartVoiceView.State.ACCEPTED);
         work(() -> client.post("/demo/smart-offer/" + id + "/respond", reply), result -> {
             if (client != api || !runId.equals(session.optString("run_id"))) return;
             if ("clarify".equals(result.optString("status"))) {
@@ -617,6 +616,15 @@ public final class MainActivity extends Activity {
             smartSubmitting = false; setSmartControlsEnabled(smartActions, true);
             startSmartListening(); setSmartVoiceState("Не удалось отправить", readable(error), false);
         });
+    }
+
+    private String smartReplyCaption(JSONObject reply) {
+        String spoken = reply.optString("text").trim();
+        if (!spoken.isEmpty()) return spoken;
+        String action = reply.optString("action");
+        if (action.equals("bid")) return "Ставлю " + money(reply.optDouble("price", Double.NaN));
+        if (action.equals("skip")) return "Пропускаю заказ";
+        return "Принимаю заказ";
     }
 
     private void setSmartControlsEnabled(View view, boolean enabled) {
@@ -677,7 +685,6 @@ public final class MainActivity extends Activity {
         demoStatus = text(connected ? "ДЕМО  •  " + compactDate(session.optString("simulated_at")) + "  •  район " + session.optString("zone", "—") : "ДЕМО  •  " + (refreshing ? "Подключение…" : "Нет соединения"), 11, connected ? MUTED : ROSE, false);
         demoStatus.setId(R.id.demo_status); demoStatus.setPadding(dp(16), dp(2), dp(8), dp(8));
         screen.addView(demoStatus);
-        if (mainVoiceIndicator != null) mainVoiceIndicator.stopPulse();
         mainVoiceIndicator = new VoiceIndicator(false);
         microphoneStatus = mainVoiceIndicator.status; microphoneStatus.setId(R.id.voice_status);
         mainVoiceIndicator.setOnClickListener(v -> { if (requireConnection()) showAssistant(null); });
@@ -1502,7 +1509,7 @@ public final class MainActivity extends Activity {
         String message = !connected ? "Голосовой помощник: подключитесь к серверу"
                 : !voiceEnabled ? "Микрофон выключен • нажмите «Эй, драйви»" : voiceState;
         boolean active = visible && connected && voiceEnabled && listeningForQuestion && !voiceBusy;
-        boolean acknowledged = visible && connected && !active && SystemClock.uptimeMillis() < voiceAcknowledgedUntil;
+        boolean acknowledged = visible && connected && voiceEnabled && !active && SystemClock.uptimeMillis() < voiceAcknowledgedUntil;
         if (mainVoiceIndicator != null) mainVoiceIndicator.update(active, acknowledged, message);
         if (sheetVoiceIndicator != null) sheetVoiceIndicator.update(active, acknowledged, message);
         if (voicePanelStatus != null) voicePanelStatus.setText(message);
@@ -1822,7 +1829,7 @@ public final class MainActivity extends Activity {
     private void closeSheet() { dismissSheet(); resumeVoice(); }
     private void dismissSheet() {
         Dialog previous = currentSheet; currentSheet = null;
-        if (sheetVoiceIndicator != null) { sheetVoiceIndicator.stopPulse(); sheetVoiceIndicator = null; }
+        sheetVoiceIndicator = null;
         if (previous != null) previous.dismiss();
         stopSpeechPlayback();
     }
@@ -1837,7 +1844,7 @@ public final class MainActivity extends Activity {
         currentSheet = dialog; dialog.setOnDismissListener(d -> {
             if (currentSheet != dialog) return;
             currentSheet = null;
-            if (sheetVoiceIndicator != null) { sheetVoiceIndicator.stopPulse(); sheetVoiceIndicator = null; }
+            sheetVoiceIndicator = null;
             stopSpeechPlayback(); resumeVoice();
         }); dialog.show();
         if (window != null) { int height = Math.min(dp(720), (int)(getResources().getDisplayMetrics().heightPixels * .88)); window.setLayout(-1, height); }
@@ -1904,41 +1911,20 @@ public final class MainActivity extends Activity {
     private static String initials(String value) { String[] names = value.trim().split("\\s+"); if (names.length == 0 || names[0].isEmpty()) return "В"; String first = names[0].substring(0,1); return (first + (names.length > 1 ? names[1].substring(0,1) : "")).toUpperCase(RU); }
 
     /** Wake feedback stays visible even when a result sheet is scrolled or another tab is open. */
-    private final class VoiceIndicator extends LinearLayout {
-        final Icon microphone;
-        final TextView heading, status;
-        boolean pulsing;
+    private final class VoiceIndicator extends SmartVoiceView {
+        final TextView status;
         VoiceIndicator(boolean inSheet) {
-            super(MainActivity.this); setOrientation(HORIZONTAL); setGravity(Gravity.CENTER_VERTICAL);
-            setPadding(dp(12), dp(10), dp(12), dp(10));
+            super(MainActivity.this);
             setId(inSheet ? R.id.voice_sheet_indicator : R.id.voice_activation_indicator);
-            microphone = new Icon("microphone", CYAN);
-            addView(microphone, new LinearLayout.LayoutParams(dp(32), dp(32)));
-            LinearLayout labels = column(); labels.setPadding(dp(12), 0, 0, 0);
-            heading = text("Эй, драйви", 14, CYAN, true); labels.addView(heading);
-            status = text("", 12, MUTED, false); status.setPadding(0, dp(4), 0, 0); status.setMaxLines(2); labels.addView(status);
-            addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+            status = getStatusView();
             setFocusable(true); setContentDescription("Голосовой помощник");
         }
         void update(boolean active, boolean acknowledged, String message) {
-            boolean highlighted = active || acknowledged;
-            setBackground(background(active ? LIME : acknowledged ? CYAN : CARD, 14, active ? LIME : 0));
-            heading.setText(active ? "СЛУШАЮ ВАС" : acknowledged ? "ЗАПРОС ПРИНЯТ" : "Эй, драйви"); heading.setTextSize(highlighted ? 20 : 14);
-            heading.setTextColor(highlighted ? CARD : CYAN);
-            status.setText(active ? "Говорите вопрос сейчас" : acknowledged ? "Обрабатываю запрос • распознавание на паузе" : message);
-            status.setTextColor(highlighted ? CARD : MUTED);
-            microphone.setColor(highlighted ? CARD : CYAN);
-            LinearLayout.LayoutParams size = (LinearLayout.LayoutParams)microphone.getLayoutParams();
-            int side = dp(active ? 48 : 32);
-            if (size.width != side) { size.width = side; size.height = side; microphone.setLayoutParams(size); }
-            setContentDescription(active ? "Драйви активирован. Слушаю ваш вопрос" : acknowledged ? "Запрос принят. Микрофон на паузе" : message);
-            if (active && !pulsing) {
-                AlphaAnimation pulse = new AlphaAnimation(.35f, 1f); pulse.setDuration(650);
-                pulse.setRepeatMode(Animation.REVERSE); pulse.setRepeatCount(Animation.INFINITE);
-                microphone.startAnimation(pulse); pulsing = true;
-            } else if (!active) stopPulse();
+            String subtitle = active ? (heardText.isEmpty() ? "Произнесите запрос" : "Вы говорите: «" + heardText + "»")
+                    : acknowledged ? (heardText.isEmpty() ? "Обрабатываю запрос" : heardText) : message;
+            setState(active ? "Слушаю вас" : acknowledged ? "Запрос принят" : "Эй, драйви", subtitle,
+                    active ? State.LISTENING : acknowledged ? State.ACCEPTED : State.IDLE);
         }
-        void stopPulse() { microphone.clearAnimation(); microphone.setAlpha(1f); pulsing = false; }
     }
 
     /** Small vector icons drawn with platform Canvas; no font/icon or image dependency. */
