@@ -83,6 +83,7 @@ public final class MainActivity extends Activity {
     private JSONArray orders = new JSONArray();
     private String ordersSimulatedAt = "";
     private Dialog currentSheet, connectionDialog, orderDialog, orderDetailsDialog;
+    private Runnable sheetAutoClose;
     private String detailOrderId = "", detailRunId = "", orderDialogRunId = "", mapError = "";
     private LinearLayout detailContent, detailActions;
     private ScrollView detailScroll;
@@ -119,6 +120,7 @@ public final class MainActivity extends Activity {
     private SmartTimer smartTimer;
     private LinearLayout smartActions;
     private long smartDeadline;
+    private static final long SMART_OFFER_MILLIS = 30000;
     private boolean smartPolling, smartSubmitting;
     private static final Locale RU = new Locale("ru", "RU");
 
@@ -128,6 +130,10 @@ public final class MainActivity extends Activity {
         voiceEnabled = preferences.getBoolean("voice_enabled", true);
         voice = new VoiceController(this, handler, new VoiceController.Listener() {
             @Override public void onState(String state, String heard, boolean wakeDetected) {
+                // Recognition is paused for narration and recommendation requests.
+                // A late transport callback must not replace their actual status.
+                if (smartDialog != null && isSmartNarrating()) { showSmartNarrating(); return; }
+                if (smartDialog == null && (voiceBusy || audioPending || player != null)) return;
                 if (state.equals("microphone_recovered")) {
                     voiceFailures = 0; voiceRetryNotBefore = 0;
                     handler.removeCallbacks(voiceRetry);
@@ -145,15 +151,20 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 if (state.equals("transport_recovered")) { voiceFailures = 0; voiceRetryNotBefore = 0; return; }
-                boolean delayed = state.equals("transport_delayed");
+                boolean delayed = state.equals("transport_delayed") || state.equals("session_delayed")
+                        || state.equals("response_delayed") || state.equals("server_delayed");
                 if (smartDialog != null) {
                     tryStartSmartSpeech();
                     if (!smartSubmitting && smartPriceDialog == null) {
                         if (state.equals("connecting") && !voice.isMicrophoneReady()) setSmartVoiceState("Готовим голосовой канал", "Можно выбрать действие кнопкой", false);
-                        else if (delayed) setSmartVoiceState("Передаём голос", "Соединение задерживается…", false);
+                        else if (state.equals("session_delayed")) setSmartVoiceState("Подключаем распознавание", "Подключение занимает больше времени…", false);
+                        else if (state.equals("response_delayed")) setSmartVoiceState("Ожидаем ответ", "Ответ задерживается. Можно выбрать действие кнопкой", false);
+                        else if (state.equals("server_delayed")) setSmartVoiceState("Сервер обрабатывает голос", "Обработка задерживается…", false);
+                        else if (state.equals("transport_delayed")) setSmartVoiceState("Передаём голос", "Передача задерживается…", false);
+                        else if (state.equals("processing")) setSmartVoiceState("Распознаю ответ", "Проверяю фразу и сумму", false);
                         else if (state.equals("clarify")) setSmartVoiceState("Слушаю вас", "Скажите «Бери», «Ставь 200» или «Пропустить»", true);
                         else setSmartVoiceState("Слушаю вас", heard.isEmpty()
-                                ? (audioPending || player != null ? "Можно ответить во время озвучки" : "Произнесите запрос")
+                                ? "Произнесите запрос"
                                 : "Вы говорите: «" + heard + "»", voice.isMicrophoneReady());
                     }
                     return;
@@ -162,7 +173,11 @@ public final class MainActivity extends Activity {
                 if (!delayed) listeningForQuestion = state.equals("listening");
                 if (listeningForQuestion && !wasListening) heardText = "";
                 voiceState = state.equals("connecting") ? "Подключаем микрофон к серверу…"
-                        : delayed ? "Соединение задерживается, передаём голос…"
+                        : state.equals("session_delayed") ? "Подключение распознавания занимает больше времени…"
+                        : state.equals("response_delayed") ? "Ожидаем ответ сервера…"
+                        : state.equals("server_delayed") ? "Обработка голоса на сервере задерживается…"
+                        : state.equals("transport_delayed") ? "Передача голоса задерживается…"
+                        : state.equals("processing") ? "Распознаю запрос…"
                         : state.equals("listening") ? "Слушаю вопрос…"
                         : state.equals("timeout") ? "Не услышал вопрос. Скажите «Эй, драйви» ещё раз" : "Скажите «Эй, драйви»";
                 // Incidental speech before the wake phrase is not presented as a user's question.
@@ -177,7 +192,11 @@ public final class MainActivity extends Activity {
                 }
             }
             @Override public void onCommand(String command) {
-                if (smartDialog != null) { submitSmartReply(obj("text", command)); return; }
+                if (smartDialog != null) {
+                    if (!isSmartNarrating() && smartPriceDialog == null) submitSmartReply(obj("text", command));
+                    return;
+                }
+                if (voiceBusy || audioPending || player != null) return;
                 boolean wasListening = listeningForQuestion;
                 listeningForQuestion = false;
                 voiceFailures = 0;
@@ -196,12 +215,18 @@ public final class MainActivity extends Activity {
                 ask("auto", command, voiceOrderContext());
             }
             @Override public void onError(Exception error) {
+                if (smartDialog != null && isSmartNarrating()) { showSmartNarrating(); return; }
+                if (smartDialog == null && (voiceBusy || audioPending || player != null)) return;
                 int status = error instanceof ApiClient.ApiException ? ((ApiClient.ApiException)error).status : 0;
                 String failure = error instanceof java.net.SocketException || error instanceof java.net.SocketTimeoutException
                         || error instanceof java.net.UnknownHostException || status == 502 || status == 504
                         ? "Соединение прервалось. Повторите запрос." : readable(error);
                 if (smartDialog != null) {
-                    setSmartVoiceState("Микрофон недоступен", failure + " Нажмите здесь, чтобы повторить.", false);
+                    boolean microphoneUnavailable = error instanceof SecurityException
+                            || voice.isMicrophoneBlocked() || !voice.isMicrophoneReady();
+                    String title = microphoneUnavailable ? "Микрофон недоступен"
+                            : status == 503 ? "Распознавание прервалось" : "Голосовой ответ прервался";
+                    setSmartVoiceState(title, failure + " Нажмите здесь, чтобы повторить.", false);
                     tryStartSmartSpeech();
                     return;
                 }
@@ -514,7 +539,7 @@ public final class MainActivity extends Activity {
             long remaining = Math.max(0, smartDeadline - SystemClock.elapsedRealtime());
             if (remaining == 0) { closeSmartOffer(); return; }
             if (smartTimer != null) {
-                smartTimer.fraction = Math.min(1f, remaining / 20000f); smartTimer.invalidate();
+                smartTimer.fraction = Math.min(1f, remaining / (float)SMART_OFFER_MILLIS); smartTimer.invalidate();
                 smartTimer.setContentDescription("На ответ " + ((remaining + 999) / 1000) + " секунд");
             }
             handler.postDelayed(this, 80);
@@ -527,10 +552,9 @@ public final class MainActivity extends Activity {
         closeSmartOffer();
         if (orderDialog != null) orderDialog.dismiss();
         closeOrderDetails();
-        dismissSheet(); holdVoice("Смарт-уведомление • можно ответить сразу");
+        dismissSheet(); holdVoice("Озвучиваю заказ • ответьте после озвучки");
         smartOffer = offer; smartSubmitting = false;
         preferences.edit().putString("last_smart_offer", offer.optString("id")).apply();
-        smartDeadline = SystemClock.elapsedRealtime() + (long)(Math.min(20, offer.optDouble("ttl_seconds")) * 1000);
         Dialog dialog = new Dialog(this); dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         smartDialog = dialog;
         LinearLayout wrapper = column(); wrapper.setId(R.id.smart_offer);
@@ -556,17 +580,18 @@ public final class MainActivity extends Activity {
         LinearLayout footer = column(); footer.setId(R.id.smart_footer); footer.setPadding(dp(14), dp(4), dp(14), dp(12));
         wrapper.addView(footer, new LinearLayout.LayoutParams(-1, -2));
         smartTimer = new SmartTimer(); smartTimer.setId(R.id.smart_timer);
-        smartTimer.fraction = Math.min(1f, (smartDeadline - SystemClock.elapsedRealtime()) / 20000f);
+        smartTimer.fraction = Math.min(1f, (float)(offer.optDouble("ttl_seconds") * 1000 / SMART_OFFER_MILLIS));
         footer.addView(smartTimer, new LinearLayout.LayoutParams(-1, dp(20)));
         smartActions = column(); footer.addView(smartActions, new LinearLayout.LayoutParams(-1, -2));
         smartVoicePanel = new SmartVoiceView(this); smartVoicePanel.setId(R.id.smart_voice_panel);
         smartVoicePanel.getStatusView().setId(R.id.smart_voice_status);
         smartVoicePanel.setOnClickListener(v -> {
             if (smartSubmitting || smartPriceDialog != null) return;
-            stopSpeechPlayback(); voice.pauseRecognition(); startSmartListening();
+            if (isSmartNarrating()) { showSmartNarrating(); return; }
+            voice.pauseRecognition(); startSmartListening();
         });
         smartActions.addView(smartVoicePanel, new LinearLayout.LayoutParams(-1, -2));
-        setSmartVoiceState("Готовим голосовой канал", "Можно ответить во время озвучки", false);
+        setSmartVoiceState("Озвучиваю заказ", "После озвучки можно ответить голосом", false);
 
         LinearLayout bids = row();
         LinearLayout.LayoutParams bidsParams = new LinearLayout.LayoutParams(-1, -2); bidsParams.topMargin = dp(8);
@@ -604,11 +629,12 @@ public final class MainActivity extends Activity {
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         }
         dialog.show();
+        smartDeadline = SystemClock.elapsedRealtime() + (long)(Math.min(30, offer.optDouble("ttl_seconds")) * 1000);
         if (window != null) window.setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - dp(12), dp(652)),
                 (int)(getResources().getDisplayMetrics().heightPixels * .88));
         updateSmartMap(); loadCityMap(true);
         wrapper.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-        handler.post(smartTick); startSmartListening(); speakSmartOffer(offer);
+        handler.post(smartTick); speakSmartOffer(offer);
     }
 
     private void setSmartVoiceState(String title, String subtitle, boolean listening) {
@@ -668,7 +694,9 @@ public final class MainActivity extends Activity {
 
     private void speakSmartOffer(JSONObject offer) {
         stopSpeechPlayback();
+        voice.pauseRecognition();
         audioPending = true; final int attempt = ++audioGeneration;
+        showSmartNarrating();
         final String id = offer.optString("id"); ApiClient client = api;
         work(() -> client.audio(obj("text", offer.optString("speech_text"))), wav -> {
             if (attempt != audioGeneration || !isCurrentSmartOffer(id)) return;
@@ -685,41 +713,47 @@ public final class MainActivity extends Activity {
                     }
                 });
                 media.setOnCompletionListener(finished -> {
-                    if (player != finished) return;
-                    stopSpeechPlayback(); showSmartListeningReady();
+                    if (player != finished || attempt != audioGeneration || !isCurrentSmartOffer(id)) return;
+                    stopSpeechPlayback(); startSmartListening();
                 });
                 media.setOnErrorListener((failed, what, extra) -> {
-                    if (player == failed) { stopSpeechPlayback(); showSmartListeningReady(); }
+                    if (player == failed && attempt == audioGeneration && isCurrentSmartOffer(id)) {
+                        stopSpeechPlayback(); startSmartListening();
+                    }
                     return true;
                 });
                 media.prepareAsync();
-            } catch (Exception error) { stopSpeechPlayback(); showSmartListeningReady(); }
+            } catch (Exception error) { stopSpeechPlayback(); startSmartListening(); }
         }, error -> {
             if (attempt != audioGeneration || !isCurrentSmartOffer(id)) return;
-            stopSpeechPlayback(); showSmartListeningReady();
+            stopSpeechPlayback(); startSmartListening();
         });
     }
 
-    /** Wait for capture before narration; disabled/unavailable microphones retain button-only playback. */
+    private boolean isSmartNarrating() { return smartDialog != null && (audioPending || player != null); }
+
+    private void showSmartNarrating() {
+        if (smartOffer != null && !smartSubmitting && smartPriceDialog == null)
+            setSmartVoiceState("Озвучиваю заказ", "После озвучки можно ответить голосом", false);
+    }
+
+    /** Narration starts independently of capture. Recognition opens only after playback finishes. */
     private void tryStartSmartSpeech() {
         MediaPlayer prepared = smartPreparedAudio;
         if (prepared == null || prepared != player || smartOffer == null || smartSubmitting || smartPriceDialog != null
                 || !isCurrentSmartOffer(smartOffer.optString("id"))) return;
-        boolean microphoneEnabled = voiceEnabled && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
-        if (microphoneEnabled && voice.isReplyFor(smartOffer.optString("id"))
-                && !voice.isMicrophoneReady() && !voice.isMicrophoneBlocked()) return;
         smartPreparedAudio = null; audioPending = false;
-        try { prepared.start(); }
-        catch (Exception error) { stopSpeechPlayback(); }
-        showSmartListeningReady();
+        try { prepared.start(); showSmartNarrating(); }
+        catch (Exception error) { stopSpeechPlayback(); startSmartListening(); }
     }
 
     private void showSmartListeningReady() {
         if (smartOffer == null || smartSubmitting || smartPriceDialog != null) return;
+        if (isSmartNarrating()) { showSmartNarrating(); return; }
         if (voice.isMicrophoneBlocked())
             setSmartVoiceState("Микрофон недоступен", "Освободите микрофон. Пока доступны кнопки.", false);
         else if (voice.isReplyFor(smartOffer.optString("id")) && voice.isMicrophoneReady())
-            setSmartVoiceState("Слушаю вас", audioPending || player != null ? "Можно ответить во время озвучки" : "Произнесите запрос", true);
+            setSmartVoiceState("Слушаю вас", "Произнесите запрос", true);
     }
 
     private boolean isCurrentSmartOffer(String id) {
@@ -729,6 +763,7 @@ public final class MainActivity extends Activity {
 
     private void startSmartListening() {
         if (smartDialog == null || smartOffer == null || smartSubmitting || smartPriceDialog != null || !visible) return;
+        if (isSmartNarrating()) { showSmartNarrating(); return; }
         if (!voiceEnabled || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             setSmartVoiceState("Микрофон выключен", "Выберите действие кнопкой", false); return;
         }
@@ -736,8 +771,8 @@ public final class MainActivity extends Activity {
         if (voice.isReplyFor(smartOffer.optString("id"))) { showSmartListeningReady(); return; }
         voiceBusy = false;
         setSmartVoiceState(voice.isMicrophoneReady() ? "Слушаю вас" : "Готовим голосовой канал",
-                "Можно ответить во время озвучки", voice.isMicrophoneReady());
-        voice.startReply(api, smartOffer.optString("id"));
+                "Скажите «Бери», «Ставь 200» или «Пропустить»", voice.isMicrophoneReady());
+        voice.startReply(api, smartOffer.optString("id"), smartDeadline);
     }
 
     private void submitSmartReply(JSONObject reply) {
@@ -999,7 +1034,6 @@ public final class MainActivity extends Activity {
             JSONObject order = orders.optJSONObject(i);
             if (order != null && "open".equals(order.optString("status", "open"))) orderCard(available, order);
         }
-        TextView note = text("Выгода рассчитана по заданным расходам", 11, MUTED, false); note.setGravity(Gravity.CENTER); content.addView(note);
     }
     private void orderCard(LinearLayout parent, JSONObject order) {
         LinearLayout card = row(); card.setGravity(Gravity.TOP);
@@ -1340,7 +1374,6 @@ public final class MainActivity extends Activity {
         daily.addView(text(money(income.optDouble("gross_revenue")), 23, TEXT, true)); content.addView(daily);
         LinearLayout summary = card(content);
         summary.addView(text(income.optInt("completed_rides") + " завершённых поездок", 15, TEXT, true));
-        paragraph(summary, "После заданных расходов: " + optionalMoney(income, "estimated_net"), MUTED);
         summary.addView(button("Итог дня с помощником", SURFACE, CYAN, v -> ask("daily_report", "Подведи итог дня", null)));
         JSONArray trips = income.optJSONArray("trips");
         if (trips == null || trips.length() == 0) { placeholder("Начало новой смены", "Завершённые демонстрационные поездки появятся здесь."); return; }
@@ -1355,7 +1388,6 @@ public final class MainActivity extends Activity {
             if (trip.has("service") && !trip.isNull("service") && !trip.optString("service").isEmpty())
                 price.addView(chip(trip.optString("service"), CYAN, CARD));
             panel.addView(price);
-            paragraph(panel, "Комиссия по настройкам: " + money(trip.optDouble("commission")) + "\nПосле расходов: " + optionalMoney(trip, "estimated_net"), MUTED);
         }
     }
 
@@ -1857,7 +1889,7 @@ public final class MainActivity extends Activity {
         voicePanelStatus.setPadding(0, dp(12), 0, dp(12)); panel.addView(voicePanelStatus);
         voiceTranscript = text("", 15, TEXT, false); voiceTranscript.setId(R.id.voice_transcript);
         voiceTranscript.setPadding(0, dp(4), 0, dp(12)); panel.addView(voiceTranscript);
-        paragraph(panel, "Микрофон работает, пока приложение открыто, голос включён и Android разрешает запись. Звук для распознавания передаётся вашему компьютеру. На смарт-уведомление можно ответить прямо во время озвучки. При отправке заказа и прослушивании обычных рекомендаций распознавание приостановлено. Во время звонка в Discord или другом приложении Android может отключить нам микрофон. После его освобождения помощник возобновит работу.", MUTED);
+        paragraph(panel, "Микрофон работает, пока приложение открыто, голос включён и Android разрешает запись. Звук для распознавания передаётся вашему компьютеру. Смарт-уведомление сначала озвучивает заказ, затем принимает голосовой ответ. При отправке заказа и прослушивании рекомендаций распознавание приостановлено. Во время звонка в Discord или другом приложении Android может отключить нам микрофон. После его освобождения помощник возобновит работу.", MUTED);
         voiceToggle = button("", SURFACE, TEXT, v -> {
             if (voiceEnabled) {
                 voiceEnabled = false; preferences.edit().putBoolean("voice_enabled", false).apply();
@@ -1949,7 +1981,7 @@ public final class MainActivity extends Activity {
         TripTrace trace = tripTrace("assistant", contextOrder);
         holdVoice("Рассчитываем рекомендацию • распознавание на паузе");
         LinearLayout loading = column(); loading.setPadding(dp(24), dp(30), dp(24), dp(30));
-        sheetHeading(loading, "Рассчитываем рекомендацию", "Учитываем спрос, район и ваши условия"); openSheet(loading);
+        sheetHeading(loading, "Рассчитываем рекомендацию", "Учитываем спрос, район и время"); openSheet(loading);
         Dialog pending = currentSheet; ApiClient client = api;
         workOn(executor, trace, () -> client.traced(trace).post("/me/assistant", body), result -> {
             if (pending.isShowing()) showResult(result, body, trace);
@@ -1991,21 +2023,21 @@ public final class MainActivity extends Activity {
                 JSONObject option = options.optJSONObject(i); if (option == null) continue;
                 LinearLayout card = card(panel); LinearLayout top = row();
                 top.addView(text("Район " + option.optString("zone"), 20, i == 0 ? CYAN : TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
-                top.addView(text("≈ " + money(option.optDouble("estimated_net_next_hour")), 20, i == 0 ? LIME : TEXT, true)); card.addView(top);
+                top.addView(text("≈ " + money(option.optDouble("estimated_revenue_next_hour", option.optDouble("estimated_net_next_hour"))), 20, i == 0 ? LIME : TEXT, true)); card.addView(top);
                 paragraph(card, option.optDouble("travel_minutes") == 0 ? "Остаться здесь • за следующий час" : Math.round(option.optDouble("travel_minutes")) + " мин переезда • за следующий час", MUTED);
             }
         } else if (action.equals("shift_plan")) {
             LinearLayout card = card(panel); metric(card, "Начало", compactDate(result.optString("suggested_start"))); metric(card, "Окончание", compactDate(result.optString("suggested_finish")));
-            metric(card, "Начать в районе", result.optString("starting_zone")); metric(card, "Расчётный доход", money(result.optDouble("estimated_net")));
+            metric(card, "Начать в районе", result.optString("starting_zone")); metric(card, "Расчётная выручка", money(result.optDouble("estimated_revenue", result.optDouble("estimated_net"))));
             JSONArray breaks = result.optJSONArray("breaks"); if (breaks != null) for (int i = 0; i < breaks.length(); i++) { JSONObject pause = breaks.optJSONObject(i); metric(card, "Перерыв", time(pause.optString("start")) + "–" + time(pause.optString("end"))); }
         } else if (result.has("recommended_price")) {
             LinearLayout card = card(panel);
             JSONObject pricedOrder = findOrder(request.optString("order_id"));
             if (pricedOrder != null) metric(card, "Цена пассажира", money(pricedOrder.optDouble("offered_price")));
             metric(card, "Ставка AI", optionalMoney(result, "recommended_price"));
-            metric(card, "Экономический минимум", money(result.optDouble("minimum_economic_price")));
+            metric(card, "Минимальная ставка", money(result.optDouble("minimum_economic_price")));
             JSONObject recommended = result.optJSONObject("recommended");
-            if (recommended != null) { metric(card, "Оценка принятия", Math.round(recommended.optDouble("acceptance_probability") * 100) + "%"); metric(card, "Доход при завершении", money(recommended.optDouble("net_if_completed"))); }
+            if (recommended != null) { metric(card, "Оценка принятия", Math.round(recommended.optDouble("acceptance_probability") * 100) + "%"); metric(card, "Выручка при завершении", money(recommended.optDouble("revenue_if_completed", recommended.optDouble("net_if_completed")))); }
             JSONObject passenger = result.optJSONObject("passenger_context");
             if (passenger != null) paragraph(card, passenger.optInt("resolved_bids") >= 8 ? "Учтена накопленная история пассажира" : "Пока используется общая модель пассажиров", MUTED);
             if (!result.isNull("recommended_price") && result.has("recommended_price")) {
@@ -2020,7 +2052,6 @@ public final class MainActivity extends Activity {
             if (!"on_trip".equals(session.optString("status"))) panel.addView(button("Начать перерыв", SURFACE, CYAN, v -> { closeSheet(); mutate("/demo/state", obj("status", "break"), value -> refresh()); }));
         } else if (action.equals("daily_report")) {
             LinearLayout card = card(panel); metric(card, "Поездок", result.optString("completed_rides")); metric(card, "Выручка", money(result.optDouble("gross_revenue")));
-            metric(card, "После заданных расходов", optionalMoney(result, "estimated_net_after_configured_costs"));
             metric(card, "Расчётная возможность", optionalMoney(result, "modeled_extra_opportunity_vs_staying"));
             paragraph(panel, "Расчётная возможность сравнивает сценарии ожидания и переезда. Реальная прибавка заработка без контрольного сравнения неизвестна.", MUTED);
         } else if (action.equals("orders")) {
@@ -2034,38 +2065,81 @@ public final class MainActivity extends Activity {
                 route(card, "Б", order.optString("to_label", "Район " + offer.optString("to_zone")), LIME);
                 metric(card, "Цена пассажира", money(offer.optDouble("offered_price")));
                 priceComparison(card, order);
-                metric(card, "После расходов", money(offer.optDouble("estimated_net"))); metric(card, "На занятый час", money(offer.optDouble("estimated_net_per_busy_hour")));
-                card.addView(text(offer.optBoolean("profitable") ? "Выгодный по вашим условиям" : "Ниже заданного порога", 13, offer.optBoolean("profitable") ? LIME : MUTED, false));
+                metric(card, "Выручка", money(offer.optDouble("estimated_revenue", offer.optDouble("estimated_net")))); metric(card, "На занятый час", money(offer.optDouble("estimated_revenue_per_busy_hour", offer.optDouble("estimated_net_per_busy_hour"))));
+                card.addView(text(offer.optBoolean("profitable") ? "Выгодный" : "Обычный заказ", 13, offer.optBoolean("profitable") ? LIME : MUTED, false));
                 orderActions(card, order);
             }
         }
-        if (!action.equals("clarify")) paragraph(panel, "Расчёт по заданным расходам. Доход не гарантирован.", MUTED);
         TextView audio = button("▶  Прослушать ответ", SURFACE, CYAN, null);
         audio.setId(R.id.audio_play);
         JSONObject speech = obj("text", result.optString("speech_text", "Рекомендация рассчитана"));
-        audio.setOnClickListener(v -> playAudio(speech, audio, trace)); panel.addView(audio);
+        panel.addView(audio);
         if (result.has("recommendation_id")) panel.addView(button("Учесть рекомендацию", CYAN, CARD, v -> {
             mutate("/me/recommendations/" + result.optString("recommendation_id") + "/feedback", obj("decision", "accepted"), value -> { v.setEnabled(false); ((TextView)v).setText("Рекомендация отмечена"); });
         }));
         TextView details = text("", 12, MUTED, false); details.setVisibility(View.GONE); details.setPadding(0, dp(10), 0, dp(10));
         StringBuilder all = new StringBuilder();
-        for (String key : new String[]{"warnings", "assumptions", "limitations"}) { JSONArray values = result.optJSONArray(key); if (values != null) for (int i = 0; i < values.length(); i++) all.append("• ").append(values.optString(i)).append("\n\n"); }
-        String warning = session.optString("model_warning"); if (!warning.isEmpty() && !warning.equals("null")) all.append(warning);
-        if (all.length() == 0) all.append("Прогноз основан на исторических данных и текущем состоянии. Указанные расходы пока условные.");
+        for (String key : new String[]{"warnings", "assumptions", "limitations"}) { JSONArray values = result.optJSONArray(key); if (values != null) for (int i = 0; i < values.length(); i++) {
+            String note = values.optString(i);
+            if (showAdviceNote(note)) all.append("• ").append(note).append("\n\n");
+        } }
+        String warning = session.optString("model_warning"); if (!warning.isEmpty() && !warning.equals("null") && showAdviceNote(warning)) all.append(warning);
+        if (all.length() == 0) all.append("Прогноз основан на исторических данных и текущем состоянии города.");
         details.setText(all.toString()); panel.addView(button("Как рассчитано и ограничения", CARD, MUTED, v -> details.setVisibility(details.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE))); panel.addView(details);
         panel.addView(button("Готово", SURFACE, TEXT, v -> closeSheet())); openSheet(panel);
+        Dialog resultSheet = currentSheet;
+        long closeDelay = resultDisplayMillis(action);
+        audio.setOnClickListener(v -> playAudio(speech, audio, trace, resultSheet, closeDelay));
         if (currentSheet != null && currentSheet.getWindow() != null)
             markViewFrame(trace, "response_shown", currentSheet.getWindow().getDecorView());
-        playAudio(speech, audio, trace);
+        playAudio(speech, audio, trace, resultSheet, closeDelay);
     }
 
     private JSONObject findOrder(String id) { for (int i = 0; i < orders.length(); i++) { JSONObject item = orders.optJSONObject(i); if (item != null && item.optString("order_id").equals(id)) return item; } return null; }
-    private void playAudio(JSONObject request, TextView button, TripTrace trace) {
-        if (player != null || audioPending) { stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Прослушать ответ"); resumeVoice(); return; }
+    private static boolean showAdviceNote(String value) {
+        String text = value.toLowerCase(RU);
+        // Older servers can still include obsolete cost assumptions in metadata.
+        return !text.contains("расход") && !text.contains("комисси") && !text.contains("cost");
+    }
+
+    private static long resultDisplayMillis(String action) {
+        if (action.equals("daily_report")) return 8000;
+        return action.equals("waiting_zone") || action.equals("shift_plan")
+                || action.equals("after_dropoff") || action.equals("break") ? 5000 : 0;
+    }
+
+    private void cancelSheetClose() {
+        if (sheetAutoClose != null) handler.removeCallbacks(sheetAutoClose);
+        sheetAutoClose = null;
+    }
+
+    private void scheduleSheetClose(Dialog dialog, long delayMillis) {
+        if (dialog == null || currentSheet != dialog || !dialog.isShowing()) return;
+        cancelSheetClose();
+        if (delayMillis <= 0) return;
+        sheetAutoClose = () -> {
+            if (currentSheet == dialog && dialog.isShowing()) closeSheet();
+        };
+        handler.postDelayed(sheetAutoClose, delayMillis);
+    }
+    private void finishResponseAudio(Dialog sheet, TextView button, long closeDelay, boolean retry) {
+        if (currentSheet != sheet || !sheet.isShowing()) return;
+        stopSpeechPlayback();
+        button.setEnabled(true);
+        button.setText(retry ? "▶  Повторить озвучивание" : "▶  Прослушать ответ");
+        scheduleSheetClose(sheet, closeDelay);
+        resumeVoice();
+    }
+
+    private void playAudio(JSONObject request, TextView button, TripTrace trace, Dialog sheet, long closeDelay) {
+        if (sheet == null || sheet != currentSheet || !sheet.isShowing()) return;
+        // Loading and playback never consume the time reserved for reading the result.
+        cancelSheetClose();
+        if (player != null || audioPending) { finishResponseAudio(sheet, button, closeDelay, false); return; }
         holdVoice("Голосовой ответ • распознавание на паузе");
         audioPending = true;
         final int attempt = ++audioGeneration;
-        button.setEnabled(false); button.setText("Готовим голосовой ответ…"); ApiClient client = api; Dialog sheet = currentSheet;
+        button.setEnabled(false); button.setText("Готовим голосовой ответ…"); ApiClient client = api;
         if (trace != null) trace.mark("speech_requested", "");
         work(() -> client.traced(trace).audio(request), wav -> {
             if (attempt != audioGeneration || sheet != currentSheet || !sheet.isShowing()) return;
@@ -2074,29 +2148,30 @@ public final class MainActivity extends Activity {
                 try (FileOutputStream stream = new FileOutputStream(file)) { stream.write(wav); }
                 player = new MediaPlayer(); player.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
                 player.setDataSource(file.getAbsolutePath());
-                player.setOnPreparedListener(media -> { if (player == media && attempt == audioGeneration) {
+                player.setOnPreparedListener(media -> { if (player == media && attempt == audioGeneration && sheet == currentSheet && sheet.isShowing()) {
                     audioPending = false; media.start();
                     if (trace != null) trace.mark("speech_started", "");
                     button.setEnabled(true); button.setText("■  Остановить");
                 } });
                 player.setOnCompletionListener(media -> {
-                    if (player != media) return;
+                    if (player != media || attempt != audioGeneration) return;
                     if (trace != null) trace.mark("speech_finished", "");
-                    stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Прослушать ответ"); resumeVoice();
+                    finishResponseAudio(sheet, button, closeDelay, false);
                 });
-                player.setOnErrorListener((media, what, extra) -> { if (player != media) return true; stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Повторить озвучивание"); toast("Не удалось воспроизвести звук"); resumeVoice(); return true; });
+                player.setOnErrorListener((media, what, extra) -> { if (player != media || attempt != audioGeneration) return true; finishResponseAudio(sheet, button, closeDelay, true); toast("Не удалось воспроизвести звук"); return true; });
                 player.prepareAsync();
-            } catch (Exception error) { stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Повторить озвучивание"); toast(readable(error)); resumeVoice(); }
+            } catch (Exception error) { finishResponseAudio(sheet, button, closeDelay, true); toast(readable(error)); }
         }, error -> {
             if (attempt != audioGeneration || sheet != currentSheet || !sheet.isShowing()) return;
-            stopSpeechPlayback(); button.setEnabled(true); button.setText("▶  Повторить озвучивание");
-            toast("Озвучивание недоступно: " + readable(error)); resumeVoice();
+            finishResponseAudio(sheet, button, closeDelay, true);
+            toast("Озвучивание недоступно: " + readable(error));
         });
     }
     private void releaseAudio() { if (player != null) { player.release(); player = null; } if (audioFile != null) { audioFile.delete(); audioFile = null; } }
     private void stopSpeechPlayback() { audioGeneration++; audioPending = false; smartPreparedAudio = null; releaseAudio(); }
     private void closeSheet() { dismissSheet(); resumeVoice(); }
     private void dismissSheet() {
+        cancelSheetClose();
         Dialog previous = currentSheet; currentSheet = null;
         sheetVoiceIndicator = null;
         if (previous != null) previous.dismiss();
@@ -2112,6 +2187,7 @@ public final class MainActivity extends Activity {
         Window window = dialog.getWindow(); if (window != null) { window.setBackgroundDrawableResource(android.R.color.transparent); window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND); window.setDimAmount(.55f); window.setGravity(Gravity.BOTTOM); window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE); }
         currentSheet = dialog; dialog.setOnDismissListener(d -> {
             if (currentSheet != dialog) return;
+            cancelSheetClose();
             currentSheet = null;
             sheetVoiceIndicator = null;
             stopSpeechPlayback(); resumeVoice();

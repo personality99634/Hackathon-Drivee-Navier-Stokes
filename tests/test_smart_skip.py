@@ -50,7 +50,7 @@ def test_skip_stops_at_180s_preserves_duration_clock_settings_and_prompt(
     clock[0] += 5
     again = skip(replay)
     assert again["smart_offer"]["id"] == offer["id"]
-    assert again["smart_offer"]["ttl_seconds"] == 15
+    assert again["smart_offer"]["ttl_seconds"] == 25
     assert rt.store.rows("SELECT COUNT(*) n FROM demo_smart_offers")[0]["n"] == 1
 
 

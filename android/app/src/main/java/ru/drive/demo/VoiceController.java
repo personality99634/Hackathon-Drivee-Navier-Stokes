@@ -37,6 +37,7 @@ final class VoiceController {
     private static final int CAPTURE_BUFFER_BYTES = 32000; // Keep one second of hardware capacity independent of HTTP frames.
     private static final int READ_SAMPLES = 320; // 20 ms: discard only the boundary block when changing channels.
     private static final String AUDIO_LOG = "DriverAudio";
+    private static final long SMART_REPLY_MS = 30000;
     private final Context context;
     private final Handler handler;
     private final Listener listener;
@@ -47,8 +48,9 @@ final class VoiceController {
 
     /** One offer deadline survives every capture-policy interruption and HTTP session. */
     private static final class ReplyWindow {
-        volatile long expiresAt = SystemClock.elapsedRealtime() + 20000;
+        volatile long expiresAt;
         Runnable timeout;
+        ReplyWindow(long deadline) { expiresAt = Math.min(deadline, SystemClock.elapsedRealtime() + SMART_REPLY_MS); }
     }
 
     private static final class Run {
@@ -58,8 +60,11 @@ final class VoiceController {
         final PcmTransport transport = new PcmTransport(SystemClock::elapsedRealtime);
         final AtomicBoolean failed = new AtomicBoolean();
         volatile boolean cancelled, commandPending;
+        volatile RequestWatch requestWatch;
         long healthySince;
         boolean reportedHealthy;
+        String backlogState = "response_delayed";
+        long backlogThrough;
         Run(ApiClient client, String smartOfferId, ReplyWindow replyWindow) {
             this.client = client.fork();
             this.smartOfferId = smartOfferId;
@@ -70,9 +75,59 @@ final class VoiceController {
 
         synchronized void cancel() {
             cancelled = true;
+            if (requestWatch != null) requestWatch.close();
             client.close();
             transport.cancel();
         }
+    }
+
+    /** A slow in-flight request has no known cause until its response timing arrives. */
+    private final class RequestWatch {
+        final Run run;
+        final String delayedState;
+        final Runnable callback = this::showDelay;
+        volatile boolean finished;
+        RequestWatch(Run run, String delayedState) { this.run = run; this.delayedState = delayedState; }
+        void showDelay() {
+            synchronized (VoiceController.this) {
+                if (!finished && active == run && !run.cancelled && run.requestWatch == this
+                        && !isMicrophoneBlocked() && SystemClock.elapsedRealtime() < run.deadline())
+                    listener.onState(delayedState, "", false);
+            }
+        }
+        void close() { finished = true; handler.removeCallbacks(callback); }
+    }
+
+    private RequestWatch watchRequest(Run run, String delayedState) {
+        RequestWatch watch = new RequestWatch(run, delayedState);
+        synchronized (run) {
+            if (run.cancelled) watch.close();
+            else {
+                run.requestWatch = watch;
+                handler.postDelayed(watch.callback, PcmTransport.DELAY_HINT_MS);
+            }
+        }
+        return watch;
+    }
+
+    private static void rememberBacklog(Run run, String state, long through) {
+        run.backlogState = state;
+        run.backlogThrough = through;
+    }
+
+    private static String delayedPacketState(Run run, PcmTransport.Batch batch, boolean retrying) {
+        if (retrying) return "transport_delayed";
+        return batch.capturedAt <= run.backlogThrough ? run.backlogState : "response_delayed";
+    }
+
+    private static String responseDelayCause(JSONObject response, long elapsedMs) {
+        JSONObject timing = response.optJSONObject("timing");
+        double serverMs = timing == null ? Double.NaN : timing.optDouble("processing_ms", Double.NaN);
+        if (Double.isNaN(serverMs) || Double.isInfinite(serverMs) || serverMs < 0) return "response_delayed";
+        // Client elapsed minus reported server work also includes gateways/scheduling;
+        // it cannot identify a radio/Wi-Fi fault, but it does exclude ASR processing.
+        if (elapsedMs - serverMs >= PcmTransport.DELAY_HINT_MS) return "transport_delayed";
+        return serverMs >= PcmTransport.DELAY_HINT_MS ? "server_delayed" : "response_delayed";
     }
 
     /** Hardware capture outlives individual wake/reply HTTP sessions, but never the foreground owner. */
@@ -130,20 +185,24 @@ final class VoiceController {
 
     synchronized void start(ApiClient client) {
         if (closed || (isRunning() && active.smartOfferId == null)) return;
-        begin(client, null);
+        begin(client, null, Long.MAX_VALUE);
     }
 
-    /** One offer-authorized reply channel; capture stays live while the announcement plays. */
+    /** Open after the announcement; paused capture never carries narration into this channel. */
     synchronized void startReply(ApiClient client, String offerId) {
+        startReply(client, offerId, SystemClock.elapsedRealtime() + SMART_REPLY_MS);
+    }
+
+    synchronized void startReply(ApiClient client, String offerId, long deadline) {
         if (closed) return;
         if (offerId == null || offerId.isEmpty()) throw new IllegalArgumentException("Нет смарт-уведомления");
-        if (isReplyFor(offerId)) return;
-        begin(client, offerId);
+        if (isReplyFor(offerId)) { tightenDeadline(active.replyWindow, deadline); return; }
+        begin(client, offerId, deadline);
     }
 
-    private void begin(ApiClient client, String offerId) {
+    private void begin(ApiClient client, String offerId, long deadline) {
         pauseRecognition();
-        ReplyWindow window = offerId == null ? null : new ReplyWindow();
+        ReplyWindow window = offerId == null ? null : new ReplyWindow(deadline);
         Run run = new Run(client, offerId, window);
         active = run;
         if (window != null) {
@@ -205,11 +264,19 @@ final class VoiceController {
             // Early replies already enter the bounded PCM queue while HTTP creates its session.
             state(run, "buffering", "", false);
             long sessionRequestStarted = SystemClock.elapsedRealtime();
-            JSONObject created = run.smartOfferId == null ? run.client.startVoice() : run.client.startVoice(run.smartOfferId);
+            int setupTimeout = (int)Math.max(1, Math.min(8000, run.deadline() - sessionRequestStarted));
+            JSONObject created;
+            RequestWatch setupWatch = watchRequest(run, "session_delayed");
+            try { created = run.client.startVoice(run.smartOfferId, setupTimeout); }
+            finally { setupWatch.close(); }
+            long setupMs = SystemClock.elapsedRealtime() - sessionRequestStarted;
+            if (setupMs >= 1000) audioDiagnostic("slow stage=session_setup elapsedMs=" + setupMs);
+            if (setupMs >= PcmTransport.DELAY_HINT_MS)
+                rememberBacklog(run, "session_delayed", SystemClock.elapsedRealtime());
             sessionId = created.getString("session_id");
             final String currentSession = sessionId;
             if (run.replyWindow != null) tightenDeadline(run.replyWindow, sessionRequestStarted
-                    + (long)(Math.max(0, Math.min(20, created.optDouble("remaining_seconds", 0))) * 1000));
+                    + (long)(Math.max(0, Math.min(30, created.optDouble("remaining_seconds", 0))) * 1000));
             if (run.cancelled) return;
             if (SystemClock.elapsedRealtime() >= run.deadline()) throw new PcmTransport.ExpiredException();
             state(run, created.optString("state", "waiting_wake"), "", false);
@@ -218,16 +285,38 @@ final class VoiceController {
                     throw new PcmTransport.ExpiredException();
                 PcmTransport.Batch batch = run.transport.awaitBatch(500);
                 if (batch == null) continue;
+                final boolean[] retried = {false};
                 JSONObject result = run.transport.upload(batch, run.deadline(), (sequence, pcm, timeout) -> {
-                    JSONObject response = run.client.voiceChunk(currentSession, sequence, pcm, timeout);
+                    long uploadStarted = SystemClock.elapsedRealtime();
+                    JSONObject response;
+                    RequestWatch uploadWatch = watchRequest(run, "response_delayed");
+                    try { response = run.client.voiceChunk(currentSession, sequence, pcm, timeout); }
+                    finally { uploadWatch.close(); }
+                    long elapsedMs = SystemClock.elapsedRealtime() - uploadStarted;
+                    if (elapsedMs >= PcmTransport.DELAY_HINT_MS)
+                        // Idempotent retries may return timing cached from the first request.
+                        // Those server durations cannot be subtracted from this attempt's RTT.
+                        rememberBacklog(run, retried[0] ? "transport_delayed" : responseDelayCause(response, elapsedMs),
+                                SystemClock.elapsedRealtime());
+                    if (elapsedMs >= 1000) {
+                        JSONObject timing = response.optJSONObject("timing");
+                        audioDiagnostic("slow stage=audio_upload elapsedMs=" + elapsedMs
+                                + " backlogBytes=" + run.transport.pendingBytes()
+                                + " serverMs=" + (timing == null ? "unknown" : timing.optDouble("processing_ms", 0))
+                                + " validationMs=" + (timing == null ? "unknown" : timing.optDouble("validation_ms", 0)));
+                    }
                     if (response.optInt("next_sequence", -1) != sequence + 1)
                         throw new ProtocolException("Сервер не подтвердил передачу голоса. Повторите запрос.");
                     return response;
                 }, error -> PcmTransport.retryableFailure(
                         error instanceof ApiClient.ApiException ? ((ApiClient.ApiException)error).status : 0, error),
                         (delayed, retrying) -> {
-                            if (retrying) { run.healthySince = 0; run.reportedHealthy = false; }
-                            if (delayed) state(run, "transport_delayed", "", false);
+                            if (retrying) {
+                                retried[0] = true;
+                                run.healthySince = 0; run.reportedHealthy = false;
+                                rememberBacklog(run, "transport_delayed", SystemClock.elapsedRealtime());
+                            }
+                            if (delayed) state(run, delayedPacketState(run, batch, retrying), "", false);
                         });
                 checkAvailability(input, true);
                 if (run.cancelled) return;
@@ -258,6 +347,8 @@ final class VoiceController {
                 String reason = result.optString("reason");
                 String state = "timeout".equals(reason) || "clarify".equals(reason)
                         ? reason : result.optString("state", "waiting_wake");
+                JSONObject diagnostics = result.optJSONObject("diagnostics");
+                if (diagnostics != null && diagnostics.optBoolean("pending")) state = "processing";
                 state(run, state, result.optString("heard", ""), result.optBoolean("wake_detected"));
             }
         } catch (Exception error) {

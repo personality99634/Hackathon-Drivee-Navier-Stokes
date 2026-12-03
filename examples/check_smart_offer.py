@@ -1,7 +1,7 @@
 """Smart offers against the real CSV archive, using a disposable database.
 
 Run after scripts/Setup.ps1. No live server is needed or contacted. The expiry
-check waits for the actual twenty-second wall-clock deadline.
+check waits for the actual thirty-second wall-clock deadline.
 """
 
 from __future__ import annotations
@@ -126,7 +126,7 @@ def main():
                 assert offer["order"]["from_zone"] == DROPOFF
                 assert offer["order"]["profitable"]
                 assert offer["remaining_seconds"] == 174
-                assert 0 < offer["ttl_seconds"] <= 20
+                assert 0 < offer["ttl_seconds"] <= 30
                 assert offer["pickup_estimate_source"] == "bids.csv"
                 assert offer["pickup_estimate_count"] == 33
                 assert offer["order"]["offered_price"] == 260
@@ -285,7 +285,7 @@ def main():
 
             offer = prime()
             print(
-                "Checking the real 20-second deadline with simulation paused...",
+                "Checking the real 30-second deadline with simulation paused...",
                 flush=True,
             )
             started = time.monotonic()

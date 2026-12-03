@@ -12,6 +12,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ from .smart_commands import parse_smart_reply, smart_reply_grammar
 
 SAMPLE_RATE = 16000
 MAX_CHUNK_BYTES = 64000
+SMART_REPLY_SECONDS = 30.0
 DEFAULT_MODEL = (
     Path(__file__).resolve().parents[2]
     / "artifacts"
@@ -265,7 +267,7 @@ class VoiceSessions:
             raise HTTPException(409, "Смарт-уведомление уже недоступно.") from exc
         if not math.isfinite(remaining) or remaining <= 0:
             raise HTTPException(409, "Время ответа на смарт-уведомление истекло.")
-        return min(20.0, remaining)
+        return min(SMART_REPLY_SECONDS, remaining)
 
     def create(self, driver, smart_offer_id=None):
         now = self.clock()
@@ -358,11 +360,12 @@ class VoiceSessions:
         session.wake_in_current_utterance = False
         session.wake_at = session.wake_audio_at = 0.0
 
-    def _check_smart_deadline(self, session, driver):
+    def _check_smart_deadline(self, session, driver, *, validate=True):
         try:
-            self._validate_smart_offer(driver, session.smart_offer_id)
+            if validate:
+                self._validate_smart_offer(driver, session.smart_offer_id)
             # Validation may synchronize the city; read the clock afterwards.
-            if self.clock() >= session.reply_deadline or session.audio_seconds >= 20:
+            if self.clock() >= session.reply_deadline or session.audio_seconds >= SMART_REPLY_SECONDS:
                 raise HTTPException(409, "Время ответа на смарт-уведомление истекло.")
         except Exception:
             session.closed = True
@@ -377,6 +380,8 @@ class VoiceSessions:
         )
 
     def feed(self, session_id, driver, sequence, audio):
+        started = time.perf_counter()
+        validation_seconds = 0.0
         if not audio or len(audio) > MAX_CHUNK_BYTES or len(audio) % 2:
             raise HTTPException(
                 422,
@@ -389,13 +394,20 @@ class VoiceSessions:
                 raise HTTPException(404, "Голосовая сессия закрыта.")
             session.last_activity = now = self.clock()
             if session.smart_offer_id is not None:
-                self._check_smart_deadline(session, driver)
+                checking = time.perf_counter()
+                # PCM transport is not an order action. Do not synchronize the
+                # city or wait for its shared lock on every 200 ms packet.
+                # A final command is authorized again below and on submission.
+                self._check_smart_deadline(session, driver, validate=False)
+                validation_seconds += time.perf_counter() - checking
             cached = session.replies.get(sequence)
             if cached:
                 if cached[0] != digest:
                     raise HTTPException(
                         409, "Повторный номер фрагмента содержит другое аудио."
                     )
+                if session.smart_offer_id is not None and cached[1].get("command"):
+                    self._check_smart_deadline(session, driver)
                 return dict(cached[1])
             if sequence != session.next_sequence:
                 raise HTTPException(
@@ -405,17 +417,25 @@ class VoiceSessions:
                 raise HTTPException(409, "Ответ на смарт-уведомление уже распознан.")
 
             reason = None
+            decoding = time.perf_counter()
+            decode_stage = "gate_reset"
             try:
                 if self._gate_expired(session):
                     self._reset_gate(session)
                     session.recognizer.Reset()
                     reason = "timeout"
                 session.audio_seconds += len(audio) / (SAMPLE_RATE * 2)
+                decode_stage = "accept_waveform"
                 final = bool(session.recognizer.AcceptWaveform(audio))
-                result = json.loads(
+                decode_stage = "read_result"
+                decoded = (
                     session.recognizer.Result()
                     if final
                     else session.recognizer.PartialResult()
+                )
+                decode_stage = "parse_result"
+                result = json.loads(
+                    decoded
                 )
                 raw_heard = str(result.get("text" if final else "partial", ""))
                 oversized_final = final and len(raw_heard) > 500
@@ -431,6 +451,7 @@ class VoiceSessions:
                     raw_heard = ""
                     if session.smart_offer_id is None:
                         self._reset_gate(session)
+                    decode_stage = "oversized_reset"
                     session.recognizer.Reset()
                     reason = "utterance_too_long"
                 else:
@@ -441,15 +462,29 @@ class VoiceSessions:
                 session.closed = True
                 session.replies.clear()
                 self._release(session)
+                # Exception messages and tracebacks may contain decoder text.
+                # Report only the stage/type and timings, never PCM or tokens.
+                logging.getLogger(__name__).error(
+                    "Voice decoder failed mode=%s stage=%s exception_type=%s sequence=%d validation_ms=%.1f decode_ms=%.1f",
+                    "smart_reply" if session.smart_offer_id else "wake",
+                    decode_stage, type(exc).__name__, sequence,
+                    validation_seconds * 1000,
+                    (time.perf_counter() - decoding) * 1000,
+                )
                 raise HTTPException(
                     503, "Ошибка распознавания. Создайте новую голосовую сессию."
                 ) from exc
 
+            decode_seconds = time.perf_counter() - decoding
             if session.closed:
                 self._release(session)
                 raise HTTPException(404, "Голосовая сессия закрыта.")
             if session.smart_offer_id is not None:
-                self._check_smart_deadline(session, driver)
+                checking = time.perf_counter()
+                # Partial packets cannot act. Always authorize a final after
+                # decoding; the action endpoint validates again atomically.
+                self._check_smart_deadline(session, driver, validate=final)
+                validation_seconds += time.perf_counter() - checking
             expired_after_decode = self._gate_expired(session, check_audio=False)
             if expired_after_decode:
                 self._reset_gate(session)
@@ -519,6 +554,18 @@ class VoiceSessions:
                 response["smart_reply"] = smart_reply
             if reason:
                 response["reason"] = reason
+            response["timing"] = {
+                "processing_ms": round((time.perf_counter() - started) * 1000, 3),
+                "validation_ms": round(validation_seconds * 1000, 3),
+                "decode_ms": round(decode_seconds * 1000, 3),
+            }
+            if response["timing"]["processing_ms"] >= 1000:
+                logging.getLogger(__name__).warning(
+                    "Slow voice packet mode=%s processing_ms=%.1f validation_ms=%.1f decode_ms=%.1f",
+                    "smart_reply" if session.smart_offer_id else "wake",
+                    response["timing"]["processing_ms"], response["timing"]["validation_ms"],
+                    response["timing"]["decode_ms"],
+                )
             session.replies[sequence] = (digest, response)
             while len(session.replies) > 8:
                 session.replies.popitem(last=False)

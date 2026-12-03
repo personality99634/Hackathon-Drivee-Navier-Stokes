@@ -45,7 +45,7 @@ def test_inclusive_one_to_three_minutes_and_dropoff_economics(replay, remaining,
     profile = rt.store.profile("23357")
     # Profitable from B=2, not from the driver's earlier zone 1.
     rt.store.update_profile(
-        "23357", profile.model_copy(update={"minimum_net_per_hour": 2500})
+        "23357", profile.model_copy(update={"minimum_net_per_hour": 3000})
     )
     candidate = rt.engine.order("101")
     assert not rt._card("23357", candidate)["profitable"]
@@ -56,12 +56,11 @@ def test_inclusive_one_to_three_minutes_and_dropoff_economics(replay, remaining,
         assert offer["order"]["from_zone"] == rt.active_order("23357")["to_zone"] == "2"
         assert offer["order"]["profitable"]
         assert offer["remaining_seconds"] == remaining
-        assert 19 <= offer["ttl_seconds"] <= 20
+        assert 29 <= offer["ttl_seconds"] <= 30
         assert offer["pickup_minutes"] == 0
         assert offer["total_pickup_minutes"] == remaining / 60
         assert offer["pickup_estimate_count"] == 0
-        assert "не менее" in offer["speech_text"]
-        assert "Район 2, 500 рублей" in offer["speech_text"]
+        assert offer["speech_text"] == "От района 2 до 1-го, 500 рублей, 3 километра"
     assert rt.engine.order("102") is None  # archived cancellation never offered
 
 
@@ -91,15 +90,31 @@ def test_generated_narration_is_never_an_order_reply(replay):
     assert respond(replay, offer, {"text": "бери"}).json()["status"] == "queued"
 
 
-def test_twenty_wall_seconds_expiry_does_not_restart_on_poll(replay, monkeypatch):
+@pytest.mark.parametrize("km,spoken", [(3.962, "4 километра"), (1.234, "1,2 километра"), (0.012, "12 метров")])
+def test_smart_narration_rounds_distance_without_changing_card(replay, monkeypatch, km, spoken):
+    rt = begin(replay)
+    select = rt.smart_offers._select_card
+
+    def candidate(*args, **kwargs):
+        card = select(*args, **kwargs)
+        card["trip_distance_km"] = km
+        return card
+
+    monkeypatch.setattr(rt.smart_offers, "_select_card", candidate)
+    offer = poll(replay)["offer"]
+    assert offer["speech_text"].endswith(spoken)
+    assert offer["order"]["trip_distance_km"] == km
+
+
+def test_thirty_wall_seconds_expiry_does_not_restart_on_poll(replay, monkeypatch):
     rt = begin(replay)
     clock = [1000.0]
     monkeypatch.setattr(
         "driver_demand.backend.smart_offers.time.monotonic", lambda: clock[0]
     )
     offer = poll(replay)["offer"]
-    assert offer["ttl_seconds"] == 20
-    clock[0] += 19.75
+    assert offer["ttl_seconds"] == 30
+    clock[0] += 29.75
     again = poll(replay)["offer"]
     assert again["id"] == offer["id"]
     assert again["ttl_seconds"] == 0.25
@@ -131,7 +146,7 @@ def test_repeated_voice_validation_skips_pricing_and_keeps_offer_price_and_ttl(
     assert quoted == ["101"]
     assert offer["order"]["ai_recommended_price"] is not None
     assert offer["order"]["offered_price"] == 500
-    assert offer["ttl_seconds"] == 20
+    assert offer["ttl_seconds"] == 30
 
     def forbidden_quote(*args, **kwargs):
         pytest.fail("Validating a pending voice offer must not rerun AI pricing")
@@ -140,11 +155,11 @@ def test_repeated_voice_validation_skips_pricing_and_keeps_offer_price_and_ttl(
     for elapsed in (0.5, 1.0, 4.0):
         clock[0] = 1000.0 + elapsed
         result = rt.validate_smart_offer("23357", offer["id"])
-        assert result["remaining_seconds"] == 20 - elapsed
+        assert result["remaining_seconds"] == 30 - elapsed
     again = poll(replay)["offer"]
     assert again["id"] == offer["id"]
     assert again["order"] == offer["order"]
-    assert again["ttl_seconds"] == 16
+    assert again["ttl_seconds"] == 26
     response = respond(replay, offer, {"action": "accept"})
     assert response.status_code == 200, response.text
     assert response.json()["accepted_price"] == 500

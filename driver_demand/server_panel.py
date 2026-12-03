@@ -1388,7 +1388,7 @@ class ServerPanel:
         ).pack(anchor="w", pady=8)
         self.label(
             body,
-            f"За день: {income['completed_rides']} поездок · выручка {money(income['gross_revenue'])} · после заданных расходов {money(income['estimated_net'])}",
+            f"За день: {income['completed_rides']} поездок · выручка {money(income['gross_revenue'])}",
         ).pack(anchor="w", pady=(0, 16))
         tabs = ttk.Notebook(body)
         tabs.pack(fill="both", expand=True)

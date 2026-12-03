@@ -29,7 +29,7 @@ public final class VoiceControllerTest {
             throw new AssertionError("Timed out; states=" + states + ", errors=" + errors);
         }
         public void close() throws Exception {
-            backend.holdUpload = false; backend.blockStart = false;
+            backend.holdUpload = false; backend.holdRetry = false; backend.blockStart = false;
             voice.close(); await(() -> AudioRecord.live.get() == 0);
             check(AcousticEchoCanceler.live.get() == 0 && NoiseSuppressor.live.get() == 0, "Effects leaked");
         }
@@ -50,7 +50,18 @@ public final class VoiceControllerTest {
         pausedCapturePolicyDoesNotRestartRecognition();
         silenceAndRecoveryKeepOriginalReplyDeadline();
         oldAndroidAndQuietAudioRemainUsable();
-        System.out.println("PASS VoiceController: 15 scenarios; 200 ms PCM, native buffer, AEC/NS diagnostics, delayed single sender, early PCM, warm transitions, offer isolation, pause, command, expiry, capture/error cleanup, policy silence/recovery, stale command revocation, original deadlines, API 26");
+        announcementPauseAndDisplayedDeadline();
+        processingIsNotTransportDelay();
+        slowSessionSetupIsNotUploadFailure();
+        slowServerWorkKeepsItsBacklogCause();
+        slowResponseWithoutTimingHasUnknownCause();
+        slowTransportResponseStillWarns();
+        pendingInferenceDoesNotConcealStalledHttp();
+        retryWarnsAndPreservesAudioIdentity();
+        retryCannotReuseCachedServerTiming();
+        cancelledWatchdogCannotAffectNewOffer();
+        setupWatchdogCannotExtendReplyDeadline();
+        System.out.println("PASS VoiceController: 26 scenarios; 200 ms PCM, native buffer, AEC/NS diagnostics, delayed single sender, warm transitions, offer isolation, announcement pause, processing state, absolute 30 second deadlines, policy silence/recovery, API 26, setup/server/transport delay attribution, guarded HTTP watchdogs, cached retry timing");
     }
     private static void shortPacketPreservesNativeBufferAndDiagnostics() throws Exception {
         try (Fixture f = new Fixture()) {
@@ -292,7 +303,7 @@ public final class VoiceControllerTest {
             AudioRecord.silenced = true;
             f.voice.startReply(f.client, "never-available");
             f.await(() -> f.states.contains("microphone_blocked"));
-            SystemClock.advance(21000);
+            SystemClock.advance(31000);
             f.await(() -> f.errors.size() == 1);
             check(f.errors.get(0) instanceof PcmTransport.ExpiredException && f.backend.starts.get() == 0,
                     "Initial silence extended the original offer window");
@@ -346,6 +357,172 @@ public final class VoiceControllerTest {
             f.voice.start(f.client); f.await(() -> !f.backend.chunks.isEmpty());
             check(f.voice.isMicrophoneReady() && !f.voice.isMicrophoneBlocked() && f.errors.isEmpty(),
                     "Ordinary quiet PCM was incorrectly classified as policy silence");
+        }
+    }
+    private static void announcementPauseAndDisplayedDeadline() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.voice.start(f.client); f.await(() -> !f.backend.chunks.isEmpty());
+            f.voice.pauseRecognition(); f.await(() -> f.backend.ended.get() == 1);
+            int sent = f.backend.chunks.size();
+            long shownDeadline = SystemClock.elapsedRealtime() + 30000;
+            AudioRecord.tone = 222;
+            int before = AudioRecord.reads.get();
+            f.await(() -> AudioRecord.reads.get() >= before + 30);
+            check(f.backend.chunks.size() == sent && f.voice.isMicrophoneReady(),
+                    "Narration PCM was uploaded or microphone was released");
+            SystemClock.advance(6000); AudioRecord.tone = 333;
+            f.voice.startReply(f.client, "after-announcement", shownDeadline);
+            f.await(() -> f.backend.chunks.size() > sent);
+            for (ApiClient.Chunk chunk : f.backend.chunks)
+                if ("after-announcement".equals(chunk.offer)) onlyTone(chunk.pcm, 333);
+            // A retry/tap may not grant another thirty seconds after the announcement.
+            f.voice.startReply(f.client, "after-announcement", shownDeadline + 30000);
+            f.voice.pauseRecognition();
+            AudioRecord.silenced = true; f.await(f.voice::isMicrophoneBlocked);
+            f.voice.startReply(f.client, "after-announcement", shownDeadline);
+            SystemClock.advance(24500);
+            f.await(() -> !f.errors.isEmpty());
+            check(f.errors.get(0) instanceof PcmTransport.ExpiredException && f.commands.isEmpty(),
+                    "Reply lifetime restarted after announcement or retry");
+            check(AudioRecord.created.get() == 1, "Announcement transition reopened the microphone");
+        }
+    }
+    private static void processingIsNotTransportDelay() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.processing = true;
+            f.voice.startReply(f.client, "processing");
+            f.await(() -> f.states.contains("processing"));
+            check(!f.states.contains("transport_delayed") && f.errors.isEmpty(),
+                    "Pending inference was called a network failure");
+        }
+    }
+    private static void slowSessionSetupIsNotUploadFailure() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.blockStart = true;
+            f.voice.startReply(f.client, "slow-setup", SystemClock.elapsedRealtime() + 5000);
+            f.await(() -> f.states.contains("session_delayed"));
+            check(f.backend.setupTimeout > 0 && f.backend.setupTimeout <= 5000,
+                    "Session setup may outlive the displayed smart reply deadline");
+            check(f.backend.chunks.isEmpty() && !f.states.contains("transport_delayed"),
+                    "Session creation was reported as PCM transfer failure");
+            f.backend.blockStart = false;
+            f.await(() -> !f.backend.chunks.isEmpty() && f.states.contains("listening_command"));
+            ApiClient.Chunk first = f.backend.chunks.peek();
+            check(first.sequence == 0 && first.pcm.length > 6400, "Setup dropped buffered early speech");
+            onlyTone(first.pcm, 111);
+            check(!f.states.contains("transport_delayed") && f.errors.isEmpty(),
+                    "Setup backlog was relabelled as a connection fault");
+        }
+    }
+    private static void slowServerWorkKeepsItsBacklogCause() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.holdUpload = true; f.backend.serverMs = 4400; f.backend.processing = true;
+            AudioRecord.maxBlockingReads = 130; // One in-flight frame and >2 seconds queued behind it.
+            f.voice.startReply(f.client, "slow-validation");
+            f.await(() -> f.states.contains("response_delayed"));
+            check(f.backend.chunks.size() == 1, "Watchdog started a second HTTP sender");
+            f.await(() -> AudioRecord.reads.get() == 130 && AudioRecord.readBlocked);
+            SystemClock.advance(1800); // Model the measured 4.4 s server validation without a 4.4 s test sleep.
+            f.backend.holdUpload = false;
+            f.await(() -> f.backend.chunks.size() >= 3 && f.states.contains("processing"));
+            f.handler.drain();
+            long serverHints = f.states.stream().filter("server_delayed"::equals).count();
+            check(serverHints >= 2, "Server delay attribution was lost while draining multiple queued batches");
+            check(!f.states.contains("transport_delayed") && f.errors.isEmpty(),
+                    "Measured server work was misreported as transport failure");
+            ApiClient.Chunk[] chunks = f.backend.chunks.toArray(new ApiClient.Chunk[0]);
+            check(chunks[0].pcm.length == 6400 && chunks[1].pcm.length == 64000 && chunks[2].pcm.length == 12800,
+                    "Delay reporting discarded, reordered, or resized already captured audio");
+        }
+    }
+    private static void slowResponseWithoutTimingHasUnknownCause() throws Exception {
+        slowResponseCause(Double.NaN, "response_delayed", "transport_delayed");
+    }
+    private static void slowTransportResponseStillWarns() throws Exception {
+        slowResponseCause(10, "transport_delayed", "server_delayed");
+    }
+    private static void slowResponseCause(double serverMs, String expected, String forbidden) throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.holdUpload = true; f.backend.serverMs = serverMs;
+            AudioRecord.maxBlockingReads = 50;
+            f.voice.startReply(f.client, "slow-response");
+            f.await(() -> f.states.contains("response_delayed"));
+            check(f.backend.chunks.size() == 1, "Stalled HTTP was not observed while it was in flight");
+            SystemClock.advance(400); // The next frame is captured after the request begins.
+            f.states.clear();
+            f.backend.holdUpload = false;
+            f.await(() -> f.backend.chunks.size() >= 2 && f.states.contains(expected));
+            check(!f.states.contains(forbidden) && f.errors.isEmpty(),
+                    "Response timing incorrectly identified the cause of the backlog");
+        }
+    }
+    private static void pendingInferenceDoesNotConcealStalledHttp() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.processing = true;
+            f.voice.startReply(f.client, "pending-then-stalled");
+            f.await(() -> f.states.contains("processing"));
+            f.backend.holdUpload = true;
+            f.await(() -> f.states.contains("response_delayed"));
+            check(!f.states.contains("transport_delayed") && f.errors.isEmpty(),
+                    "Pending decoder led to an unsupported transport diagnosis");
+        }
+    }
+    private static void retryWarnsAndPreservesAudioIdentity() throws Exception {
+        try (Fixture f = new Fixture()) {
+            AudioRecord.maxBlockingReads = 10;
+            f.backend.uploadFailures = 1; f.backend.serverMs = 4400; // A cached response can carry old server timing.
+            f.voice.startReply(f.client, "retry");
+            f.await(() -> f.backend.chunks.size() == 2 && f.states.contains("transport_delayed"));
+            ApiClient.Chunk[] chunks = f.backend.chunks.toArray(new ApiClient.Chunk[0]);
+            check(chunks[0].sequence == 0 && chunks[1].sequence == 0
+                            && java.util.Arrays.equals(chunks[0].pcm, chunks[1].pcm),
+                    "Retry changed acknowledged PCM sequence or content");
+            check(f.errors.isEmpty() && !f.states.contains("server_delayed"),
+                    "Cached timing concealed a genuine uncertain network response");
+        }
+    }
+    private static void cancelledWatchdogCannotAffectNewOffer() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.holdUpload = true;
+            f.voice.startReply(f.client, "old-watchdog");
+            f.await(() -> !f.backend.chunks.isEmpty());
+            Thread.sleep(1600); // Watchdog is queued on the UI handler, but has not executed.
+            f.voice.pauseRecognition();
+            f.backend.holdUpload = false;
+            f.voice.startReply(f.client, "new-watchdog");
+            f.states.clear();
+            f.await(() -> f.backend.chunks.stream().anyMatch(chunk -> "new-watchdog".equals(chunk.offer)));
+            long until = System.nanoTime() + 1700000000L;
+            while (System.nanoTime() < until) { f.handler.drain(); Thread.sleep(5); }
+            check(f.states.stream().noneMatch(value -> value.endsWith("_delayed")) && f.errors.isEmpty(),
+                    "Cancelled or already completed HTTP watchdog leaked into the new offer");
+            check(AudioRecord.created.get() == 1, "Watchdog recovery reopened the microphone");
+        }
+    }
+    private static void retryCannotReuseCachedServerTiming() throws Exception {
+        try (Fixture f = new Fixture()) {
+            AudioRecord.maxBlockingReads = 50;
+            f.backend.uploadFailures = 1; f.backend.holdRetry = true; f.backend.serverMs = 4400;
+            f.voice.startReply(f.client, "cached-retry-timing");
+            f.await(() -> f.states.contains("response_delayed"));
+            check(f.backend.chunks.size() == 2, "Retry watchdog did not observe the same in-flight sequence");
+            SystemClock.advance(400);
+            f.states.clear();
+            f.backend.holdRetry = false;
+            f.await(() -> f.backend.chunks.size() >= 3 && f.states.contains("transport_delayed"));
+            check(!f.states.contains("server_delayed") && f.errors.isEmpty(),
+                    "Cached original timing concealed a delayed retry");
+        }
+    }
+    private static void setupWatchdogCannotExtendReplyDeadline() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.blockStart = true;
+            f.voice.startReply(f.client, "expires-during-setup", SystemClock.elapsedRealtime() + 600);
+            f.await(() -> f.errors.size() == 1);
+            check(f.errors.get(0) instanceof PcmTransport.ExpiredException && f.backend.setupTimeout <= 600,
+                    "Slow session setup extended the original reply window");
+            check(!f.voice.isRunning() && f.commands.isEmpty() && !f.states.contains("session_delayed"),
+                    "A request watchdog outlived the smart offer");
         }
     }
     private static void onlyTone(byte[] pcm, int expected) {

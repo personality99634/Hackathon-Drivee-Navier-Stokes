@@ -118,12 +118,10 @@ def select_examples(examples, assistant, profile, origin, at, *, count=8, exclud
         amount = quote["recommended_price"]
         different = amount is not None and abs(amount - row["passenger_price"]) >= 0.01
         duration = minutes + row["trip_duration_s"] / 60
-        net = (
-            row["passenger_price"] * (1 - profile.commission_fraction)
-            - (km + row["trip_distance_m"] / 1000) * profile.cost_per_km
-        )
+        revenue = row["passenger_price"]
         profitable = (
-            net > 0 and net / max(duration / 60, 1 / 60) >= profile.minimum_net_per_hour
+            revenue > 0
+            and revenue / max(duration / 60, 1 / 60) >= profile.minimum_net_per_hour
         )
         scored.append((row, different, profitable))
     selected = []

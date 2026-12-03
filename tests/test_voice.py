@@ -356,6 +356,8 @@ def test_smart_reply_unknown_and_negative_keep_listening_without_command():
     "echo",
     [
         "Район 2, 500 рублей, до подачи не менее 2 минут.",
+        "От района 48 до 46-го, 250 рублей, 1 километр",
+        "от района сорок восемь до сорок шестого двести пятьдесят рублей один километр",
         "район двадцать шесть пятьсот рублей до подачи примерно три минуты",
         "пятьсот рублей",
         "до подачи не менее двух минут",
@@ -384,7 +386,8 @@ def test_smart_offer_invalidation_blocks_already_open_voice_session():
     with pytest.raises(HTTPException) as error:
         manager.feed(created["session_id"], "23357", 0, PCM)
     assert error.value.status_code == 409
-    assert recognizer.calls == 0
+    # Recognition is allowed; an unavailable offer never emits a command.
+    assert recognizer.calls == 1
 
 
 def test_smart_reply_server_deadline_does_not_reset_with_new_audio():
@@ -474,6 +477,11 @@ def test_vosk_reply_grammar_is_offer_only_and_preserves_negative_unknown_speech(
         "двести",
         "тысяч",
         "район",
+        "от",
+        "района",
+        "километр",
+        "километра",
+        "километров",
         "до",
         "подачи",
         "примерно",
@@ -574,7 +582,7 @@ def test_smart_final_is_revalidated_after_decode_and_releases_resources(failure)
     assert decoder.closes == 1 and not manager.sessions[sid].replies
 
 
-def test_slow_offer_validation_uses_current_clock_before_decoding():
+def test_slow_final_offer_validation_rechecks_deadline_before_emitting_command():
     now, checks = [10.0], [0]
     decoder = ManagedRecognizer([(True, "бери")])
     def validate(driver, offer):
@@ -586,7 +594,7 @@ def test_slow_offer_validation_uses_current_clock_before_decoding():
     sid = manager.create("23357", "offer-a")["session_id"]
     with pytest.raises(HTTPException) as error:
         manager.feed(sid, "23357", 0, PCM)
-    assert error.value.status_code == 409 and decoder.calls == 0 and decoder.closes == 1
+    assert error.value.status_code == 409 and decoder.calls == 1 and decoder.closes == 1
 
 
 def test_slow_final_cannot_reopen_expired_wake_gate():
@@ -617,6 +625,64 @@ def test_model_loading_cannot_extend_original_smart_deadline():
     with pytest.raises(HTTPException) as error:
         manager.create("23357", "offer-a")
     assert error.value.status_code == 409 and decoder.closes == 1 and not manager.sessions
+
+
+def test_smart_voice_allows_reply_after_twenty_seconds_but_never_after_thirty():
+    manager, created, _, now, _, _ = reply_session([(True, "бери")], remaining=50)
+    assert created["remaining_seconds"] == 30
+    now[0] += 25
+    assert manager.feed(created["session_id"], "23357", 0, PCM)["command"] == "бери"
+    manager, created, _, now, _, decoder = reply_session([(True, "бери")], remaining=50)
+    now[0] += 30
+    with pytest.raises(HTTPException) as error:
+        manager.feed(created["session_id"], "23357", 0, PCM)
+    assert error.value.status_code == 409 and decoder.calls == 0
+
+
+def test_partial_packets_do_not_access_city_and_final_is_rechecked():
+    manager, created, _, _, checks, _ = reply_session([(False, "бери"), (True, "бери")])
+    sid = created["session_id"]
+    before = len(checks)
+    first = manager.feed(sid, "23357", 0, PCM)
+    assert len(checks) == before and first["command"] is None
+    final = manager.feed(sid, "23357", 1, PCM)
+    assert len(checks) == before + 1 and final["command"] == "бери"
+    assert set(final["timing"]) == {"processing_ms", "validation_ms", "decode_ms"}
+    assert all(value >= 0 for value in final["timing"].values())
+    assert final["timing"]["processing_ms"] >= final["timing"]["decode_ms"]
+    assert manager.feed(sid, "23357", 1, PCM) == final
+
+
+def test_cached_smart_final_is_not_replayed_after_offer_invalidation():
+    manager, created, valid, _, _, recognizer = reply_session([(True, "бери")])
+    sid = created["session_id"]
+    assert manager.feed(sid, "23357", 0, PCM)["command"] == "бери"
+    valid[0] = False
+    with pytest.raises(HTTPException) as error:
+        manager.feed(sid, "23357", 0, PCM)
+    assert error.value.status_code == 409 and recognizer.calls == 1
+
+
+@pytest.mark.parametrize("stage", ["accept_waveform", "read_result", "parse_result"])
+def test_decoder_failure_log_has_stage_and_type_without_private_content(stage, caplog):
+    decoder = ManagedRecognizer([(True, "private-transcript-token")])
+    def broken(*_):
+        raise RuntimeError("private-transcript-token PCM private-access-token")
+    if stage == "accept_waveform":
+        decoder.AcceptWaveform = broken
+    elif stage == "read_result":
+        decoder.Result = broken
+    else:
+        decoder.Result = lambda: "private-transcript-token invalid json"
+    manager = VoiceSessions(lambda: decoder)
+    sid = manager.create("23357")["session_id"]
+    with pytest.raises(HTTPException) as error:
+        manager.feed(sid, "23357", 0, PCM)
+    assert error.value.status_code == 503 and decoder.closes == 1
+    assert f"stage={stage}" in caplog.text
+    assert ("exception_type=JSONDecodeError" if stage == "parse_result" else "exception_type=RuntimeError") in caplog.text
+    assert "validation_ms=" in caplog.text and "decode_ms=" in caplog.text
+    assert "private-transcript-token" not in caplog.text and "private-access-token" not in caplog.text
 
 
 def test_recognizer_loading_does_not_hold_session_registry_lock():

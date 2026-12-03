@@ -72,9 +72,14 @@ final class ApiClient {
     }
     byte[] audio(JSONObject body) throws Exception { return request("POST", "/me/speech", body); }
 
-    JSONObject startVoice() throws Exception { return post("/me/voice/sessions", new JSONObject()); }
-    JSONObject startVoice(String offerId) throws Exception {
-        return post("/me/voice/sessions", new JSONObject().put("smart_offer_id", offerId));
+    JSONObject startVoice() throws Exception { return startVoice(null, 8000); }
+    JSONObject startVoice(String offerId) throws Exception { return startVoice(offerId, 8000); }
+    JSONObject startVoice(String offerId, int timeout) throws Exception {
+        JSONObject body = new JSONObject();
+        if (offerId != null) body.put("smart_offer_id", offerId);
+        return new JSONObject(new String(request("POST", "/me/voice/sessions",
+                body.toString().getBytes(StandardCharsets.UTF_8), "application/json; charset=utf-8", timeout),
+                StandardCharsets.UTF_8));
     }
     JSONObject voiceChunk(String session, int sequence, byte[] pcm) throws Exception {
         return voiceChunk(session, sequence, pcm, 8000);

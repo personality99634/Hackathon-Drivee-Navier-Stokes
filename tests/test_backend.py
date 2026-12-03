@@ -216,13 +216,22 @@ def test_authentication_and_driver_isolation(backend):
     )
 
 
-def test_personal_costs_change_zone_recommendation(backend):
-    _, assistant, _, _ = backend
+def test_legacy_costs_do_not_change_zone_recommendation(backend):
+    store, assistant, _, _ = backend
+    # Existing databases may still contain previously saved expense settings.
+    with store.connect() as db:
+        for driver, commission, km_cost in (("11", 0.1, 1), ("12", 0.9, 1000)):
+            profile = store.profile(driver).model_dump()
+            profile.update(commission_fraction=commission, cost_per_km=km_cost, costs_confirmed=True)
+            db.execute("UPDATE drivers SET profile=? WHERE driver_id=?", (json.dumps(profile), driver))
     a = assistant.zone_ranking("11", AT)
     b = assistant.zone_ranking("12", AT)
     assert a["recommended_zone"] == "2"
-    assert b["recommended_zone"] == "1"
+    assert b["recommended_zone"] == "2"
+    assert a["alternatives"] == b["alternatives"]
     assert len(a["alternatives"]) == 2
+    assert a["speech_text"] == f"Район 2, {round(a['alternatives'][0]['estimated_revenue_next_hour'])} рублей в час"
+    assert a["income_basis"] == "gross_revenue"
 
 
 def test_after_dropoff_uses_destination_without_future_observations(backend):
@@ -250,6 +259,45 @@ def test_shift_plan_contains_breaks_and_finish(backend):
         result["suggested_start"]
     ) == pd.Timedelta(hours=8.5)
     assert result["estimated_net"] > 0
+
+
+def test_shift_speech_uses_actual_clock_and_break_plan(backend, monkeypatch):
+    store, assistant, _, _ = backend
+    at = pd.Timestamp("2026-01-01 05:00:00")
+    store.add_state("11", DriverState(event_id="shift-start", at=str(at), zone="1", status="available"))
+    profile = store.profile("11").model_copy(update={"planned_shift_hours": 7.5})
+    store.update_profile("11", profile)
+    forecast = {"zones": ["1"], "slots": pd.date_range("2026-01-01 06:00:00", periods=96, freq="15min"), "warnings": []}
+    monkeypatch.setattr(assistant.city, "forecast", lambda *_: forecast)
+    rates = np.zeros((96, 1))
+    rates[:32] = 1000
+    monkeypatch.setattr(assistant, "market_rates", lambda *_: rates)
+    result = assistant.shift_plan("11", at)
+    assert result["suggested_start"] == "2026-01-01 06:00:00"
+    assert result["suggested_finish"] == "2026-01-01 14:00:00"
+    assert len(result["breaks"]) == 1
+    assert result["speech_text"] == "С 6 утра до 2 дня с одним перерывом"
+    assert result["estimated_revenue"] == 7500
+
+
+@pytest.mark.parametrize("minutes,decision,speech", [
+    (300, "take_break", "Да, вы работаете уже 5 часов"),
+    (60, "continue", "Нет, сейчас можно продолжать"),
+    (600, "finish_shift", "Пора закончить смену: вы работаете уже 10 часов"),
+])
+def test_break_speech_matches_actual_activity(backend, monkeypatch, minutes, decision, speech):
+    store, assistant, _, _ = backend
+    monkeypatch.setattr(store, "activity", lambda *_: {"active_minutes": minutes, "continuous_active_minutes": minutes})
+    # The assistant owns another Store object pointing at the same database.
+    monkeypatch.setattr(assistant.store, "activity", lambda *_: {"active_minutes": minutes, "continuous_active_minutes": minutes})
+    result = assistant.break_advice("11", AT)
+    assert result["decision"] == decision
+    assert result["speech_text"] == speech
+
+
+def test_old_profile_expenses_are_accepted_but_not_exposed():
+    profile = DriverProfile(commission_fraction=0.8, cost_per_km=999, costs_confirmed=True)
+    assert not {"commission_fraction", "cost_per_km", "costs_confirmed"} & profile.model_dump().keys()
 
 
 def test_break_due_even_in_profitable_area_and_after_dropoff(backend):
@@ -430,11 +478,12 @@ def test_completed_ride_is_idempotent_and_owner_checked(backend):
     result = assistant.daily_report("11", "2026-01-01", AT)
     assert result["gross_revenue"] == 600
     assert result["completed_rides"] == 1
-    assert result["estimated_net_after_configured_costs"] == 536
+    assert result["income_basis"] == "gross_revenue"
+    assert result["speech_text"] == "Вы сделали 1 заказ, заработали 600 рублей"
     assert result["actual_causal_uplift"] is None
 
 
-def test_missing_pickup_cost_is_not_reported_as_zero(backend):
+def test_revenue_is_known_without_pickup_and_ignores_old_net_snapshot(backend):
     store, assistant, _, _ = backend
     store.add_order(order(created_ts="2026-01-01 09:00:00"))
     store.update_order(
@@ -447,9 +496,13 @@ def test_missing_pickup_cost_is_not_reported_as_zero(backend):
             final_price=600,
         ),
     )
+    with store.connect() as db:
+        db.execute("UPDATE trips SET net_at_completion=1 WHERE order_id='100'")
     result = assistant.daily_report("11", "2026-01-01", AT)
-    assert result["estimated_net_after_configured_costs"] is None
-    assert result["trips_with_unknown_pickup_cost"] == 1
+    assert result["gross_revenue"] == 600
+    assert result["speech_text"] == "Вы сделали 1 заказ, заработали 600 рублей"
+    assert "estimated_net_after_configured_costs" not in result
+    assert "trips_with_unknown_pickup_cost" not in result
 
 
 def test_repeated_recommendations_cannot_inflate_daily_opportunity(backend):
@@ -461,6 +514,16 @@ def test_repeated_recommendations_cannot_inflate_daily_opportunity(backend):
     assert result["non_overlapping_scenarios"] == 1
     assert result["modeled_extra_opportunity_vs_staying"] > 0
     assert result["actual_causal_uplift"] is None
+
+
+def test_old_net_scenarios_neither_inflate_nor_block_new_revenue_scenarios(backend):
+    store, assistant, _, _ = backend
+    store.log_recommendation("11", "2026-01-01 10:00:00", "2026-01-01 11:00:00", "waiting_zone", {"costs_confirmed": True}, 999999, 0)
+    store.log_recommendation("11", "2026-01-01 10:30:00", "2026-01-01 11:30:00", "waiting_zone", {"income_basis": "gross_revenue"}, 700, 500)
+    result = assistant.daily_report("11", "2026-01-01", "2026-01-01 12:00:00")
+    assert result["recommendations_delivered"] == 2
+    assert result["non_overlapping_scenarios"] == 1
+    assert result["modeled_extra_opportunity_vs_staying"] == 200
 
 
 def test_city_history_requires_coverage_and_ignores_future(backend):

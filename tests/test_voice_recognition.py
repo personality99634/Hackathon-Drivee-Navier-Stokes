@@ -58,9 +58,10 @@ class Vad:
 
 
 class Jobs:
-    def __init__(self):
+    def __init__(self, clock=None):
         self.items = []
         self.busy = False
+        self.clock = clock
 
     def __call__(self, data):
         if self.busy:
@@ -70,11 +71,15 @@ class Jobs:
         return future
 
     def finish(self, index=-1, text="не бери этот заказ"):
-        self.items[index][1].set_result({"text": text, "inference_ms": 123.0, "queue_ms": 7.0})
+        result = {"text": text, "inference_ms": 123.0, "queue_ms": 7.0}
+        if self.clock is not None:
+            result["completed_at"] = self.clock()
+        self.items[index][1].set_result(result)
 
 
 def recognizer(**options):
-    preview, vad, jobs, clock = Preview(), Vad(), Jobs(), [10.0]
+    clock = [10.0]
+    preview, vad, jobs = Preview(), Vad(), Jobs(lambda: clock[0])
     options.setdefault("endpoint_seconds", vr.FRAME_SECONDS * 6)
     recognizer = vr.QualityRecognizer(
         preview, vad, jobs, engine="test", clock=lambda: clock[0],
@@ -314,6 +319,48 @@ def test_inference_timeout_revokes_pending_job():
     with pytest.raises(TimeoutError):
         f.rec.AcceptWaveform(b"")
     assert future.cancelled() and not f.rec.diagnostics()["pending"]
+    assert json.loads(f.rec.Result())["text"] == ""
+
+
+def test_timely_completed_result_survives_delayed_next_audio_packet():
+    f = recognizer()
+    end_phrase(f)
+    f.clock[0] += 0.125
+    f.jobs.finish(text="ставь двести")
+    # A previous city validation/network round trip delayed the next packet.
+    f.clock[0] += 4.4
+    assert f.rec.AcceptWaveform(pcm(0))
+    assert json.loads(f.rec.Result())["text"] == "ставь двести"
+
+
+def test_late_completed_inference_still_exceeds_budget():
+    f = recognizer()
+    end_phrase(f)
+    f.clock[0] += 4.01
+    f.jobs.finish(text="бери")
+    with pytest.raises(TimeoutError):
+        f.rec.AcceptWaveform(pcm(0))
+    assert not f.rec.diagnostics()["pending"]
+    assert json.loads(f.rec.Result())["text"] == ""
+
+
+def test_worker_runtime_budget_counts_work_before_submit_returned():
+    f = recognizer()
+    end_phrase(f)
+    f.jobs.items[0][1].set_result({"text": "бери", "inference_ms": 4100.0,
+                                 "queue_ms": 0.0, "completed_at": f.clock[0]})
+    with pytest.raises(TimeoutError):
+        f.rec.AcceptWaveform(pcm(0))
+    assert json.loads(f.rec.Result())["text"] == ""
+
+
+def test_speech_resumed_before_delayed_poll_revokes_timely_final():
+    f = recognizer()
+    end_phrase(f)
+    f.clock[0] += 0.125
+    f.jobs.finish(text="бери")
+    f.clock[0] += 4.4
+    assert not f.rec.AcceptWaveform(pcm(1000))
     assert json.loads(f.rec.Result())["text"] == ""
 
 

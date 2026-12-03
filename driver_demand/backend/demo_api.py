@@ -229,7 +229,7 @@ class DemoRuntime:
                 minutes = minutes / 60 if minutes is not None else None
                 price = order["final_price"] if order["final_price"] is not None else order["passenger_price"]
                 busy = minutes + order["trip_duration_s"] / 60 if minutes is not None else None
-                net = price * (1 - profile.commission_fraction) - (km + order["trip_distance_m"] / 1000) * profile.cost_per_km if km is not None else None
+                net = price
                 hourly = net / max(busy / 60, 1 / 60) if net is not None and busy is not None else None
                 display = self.store.rows("SELECT payload FROM demo_order_display WHERE order_id=?", (order["order_id"],))
                 due = timestamp(pickup["accept_ts"]) + pd.Timedelta(seconds=(pickup.get("pickup_s") or 0) + order["trip_duration_s"]) if pickup.get("accept_ts") else None
@@ -241,9 +241,12 @@ class DemoRuntime:
                         "trip_minutes": order["trip_duration_s"] / 60,
                         "estimated_dropoff_ts": str(due) if due is not None else None,
                         "ai_recommended_price": None, "ai_price_delta": None,
-                        "profitable": bool(net is not None and net > 0 and hourly is not None and hourly >= profile.minimum_net_per_hour and km <= profile.max_pickup_km),
+                        "profitable": bool(net > 0 and hourly is not None and km is not None and hourly >= profile.minimum_net_per_hour and km <= profile.max_pickup_km),
                         "estimated_net": round(net, 2) if net is not None else None,
                         "estimated_net_per_busy_hour": round(hourly, 2) if hourly is not None else None,
+                        "estimated_revenue": round(price, 2),
+                        "estimated_revenue_per_busy_hour": round(hourly, 2) if hourly is not None else None,
+                        "income_basis": "gross_revenue",
                         "simulation": True}
             return {"session": session, "order": card, "run_id": "legacy"}
 
@@ -427,14 +430,14 @@ class DemoRuntime:
                 status=state["status"] if state else "offline",
                 simulated_at=str(now),
                 shift_active_minutes=self.store.activity(driver, now)["active_minutes"],
-                costs_confirmed=profile.costs_confirmed,
+                income_basis="gross_revenue",
                 scenario=row["scenario"],
                 run_id="legacy",
                 simulation=True,
                 notifications_enabled=profile.notifications_enabled,
                 active_order_id=active["order_id"] if active else None,
                 last_dropoff_zone=row["last_dropoff_zone"],
-                model_warning="Заказы из CSV; время и поездки моделируются. Расходы условные; свежей городской ленты нет. Модель спроса пока не превзошла сезонный прогноз.",
+                model_warning="Заказы из CSV; время и поездки моделируются. Свежей городской ленты нет. Модель спроса пока не превзошла сезонный прогноз.",
             )
 
     def orders(self, driver):
@@ -471,13 +474,8 @@ class DemoRuntime:
                     if row["status"] == "accepted" and row["final_price"] is not None
                     else row["passenger_price"]
                 )
-                net = (
-                    price * (1 - profile.commission_fraction)
-                    - (km + row["trip_distance_m"] / 1000) * profile.cost_per_km
-                    if km is not None
-                    else None
-                )
-                hourly = net / max(busy / 60, 1 / 60) if net is not None else None
+                net = price
+                hourly = net / max(busy / 60, 1 / 60) if busy is not None else None
                 estimated_dropoff = (
                     at + pd.Timedelta(minutes=busy) if busy is not None else None
                 )
@@ -537,12 +535,17 @@ class DemoRuntime:
                             else "not_available_for_accepted_order"
                         ),
                         "profitable": bool(
-                            net is not None
+                            hourly is not None
                             and net > 0
                             and hourly >= profile.minimum_net_per_hour
                             and km <= profile.max_pickup_km
                         ),
                         "estimated_net": round(net, 2) if net is not None else None,
+                        "estimated_revenue": round(price, 2),
+                        "estimated_revenue_per_busy_hour": (
+                            round(hourly, 2) if hourly is not None else None
+                        ),
+                        "income_basis": "gross_revenue",
                         "estimated_net_per_busy_hour": (
                             round(hourly, 2) if hourly is not None else None
                         ),
@@ -560,7 +563,6 @@ class DemoRuntime:
     def income(self, driver):
         with self.lock:
             at = self.now()
-            profile = self.store.profile(driver)
             report = self.assistant.daily_report(driver, str(at.date()), at)
             rows = self.store.rows(
                 """SELECT t.*,d.payload FROM trips t JOIN demo_order_display d USING(order_id)
@@ -577,8 +579,8 @@ class DemoRuntime:
                         from_label=display["from_label"],
                         to_label=display["to_label"],
                         fare=row["fare"],
-                        commission=round(row["fare"] * profile.commission_fraction, 2),
-                        estimated_net=row["net_at_completion"],
+                        estimated_net=row["fare"],
+                        gross_revenue=row["fare"],
                         service=display["service"],
                         payment=display["payment"],
                         simulation=True,
@@ -587,7 +589,8 @@ class DemoRuntime:
             return dict(
                 date=str(at.date()),
                 gross_revenue=report["gross_revenue"],
-                estimated_net=report["estimated_net_after_configured_costs"],
+                estimated_net=report["gross_revenue"],
+                income_basis="gross_revenue",
                 completed_rides=report["completed_rides"],
                 trips=trips,
                 report=report,

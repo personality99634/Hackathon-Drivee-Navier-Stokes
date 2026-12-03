@@ -18,6 +18,30 @@ from .embedding import EmbeddingUnavailable
 from .intent_router import default_router, INTENTS
 
 
+def russian_count(value, forms):
+    number = abs(int(value))
+    return forms[2] if 11 <= number % 100 <= 14 else forms[0] if number % 10 == 1 else forms[1] if 2 <= number % 10 <= 4 else forms[2]
+
+
+def spoken_clock(value):
+    value = timestamp(value)
+    period = "ночи" if value.hour < 6 else "утра" if value.hour < 12 else "дня" if value.hour < 18 else "вечера"
+    hour = value.hour % 12 or 12
+    clock = f"{hour}:{value.minute:02d}" if value.minute else str(hour)
+    return f"{clock} {period}"
+
+
+def spoken_work_time(minutes):
+    minutes = max(0, int(minutes))
+    hours, remainder = divmod(minutes, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours} {russian_count(hours, ('час', 'часа', 'часов'))}")
+    if remainder or not parts:
+        parts.append(f"{remainder} {russian_count(remainder, ('минуту', 'минуты', 'минут'))}")
+    return " ".join(parts)
+
+
 class DriverAssistant:
     def __init__(
         self, store: Store, models, timezone="Asia/Yakutsk", intent_router=None
@@ -111,11 +135,7 @@ class DriverAssistant:
                 np.maximum(info["trip_minutes"] * efficiency, 1) / 60
                 + 1 / np.maximum(arrivals, 1e-6)
             )
-            net_per_ride = (
-                info["fare"] * (1 - profile.commission_fraction)
-                - info["distance_km"] * profile.cost_per_km
-            )
-            rates[:, z] = rides_per_hour * net_per_ride
+            rates[:, z] = rides_per_hour * info["fare"]
         return rates
 
     def zone_ranking(
@@ -156,12 +176,14 @@ class DriverAssistant:
             if ix >= len(rates):
                 continue
             rate = float(rates[ix : min(ix + 4, len(rates)), z].mean())
-            potential = rate * (60 - travel) / 60 - km * profile.cost_per_km
+            potential = rate * (60 - travel) / 60
             rows.append(
                 {
                     "zone": zone,
                     "estimated_net_next_hour": round(potential, 2),
                     "estimated_net_per_working_hour": round(rate, 2),
+                    "estimated_revenue_next_hour": round(potential, 2),
+                    "estimated_revenue_per_working_hour": round(rate, 2),
                     "travel_minutes": round(travel, 1),
                     "travel_km": round(km, 2),
                     "expected_city_orders_next_hour": round(
@@ -191,15 +213,15 @@ class DriverAssistant:
             "alternatives": rows[:5],
             "search_limits": {"max_travel_minutes": max_travel_minutes},
             "stay_scenario": staying,
-            "costs_confirmed": profile.costs_confirmed,
+            "income_basis": "gross_revenue",
             "completed_rides_today": facts["rides"],
             "fresh_city_history": forecast["fresh_city_history"],
             "warnings": forecast["warnings"],
             "assumptions": [
-                "Доход рассчитан по прогнозу заказов, исторической конкуренции и заданным расходам",
+                "Выручка рассчитана по прогнозу заказов, исторической конкуренции и времени поездок",
                 "Время переезда оценено по расстояниям между центрами районов; пробки и точный маршрут не учтены",
             ],
-            "speech_text": f"После учёта переезда наиболее перспективна зона {rows[0]['zone']}. Расчётный доход за следующий час — около {round(rows[0]['estimated_net_next_hour'])} рублей после заданных расходов.",
+            "speech_text": f"Район {rows[0]['zone']}, {round(rows[0]['estimated_revenue_next_hour'])} рублей в час",
         }
         if log:
             result["recommendation_id"] = self.store.log_recommendation(
@@ -244,10 +266,7 @@ class DriverAssistant:
                 start = forecast["slots"][offset]
                 if (start - at).total_seconds() / 60 < travel:
                     continue
-                net = float(
-                    rates[offset : offset + length, z][mask].sum() / 4
-                    - km * profile.cost_per_km
-                )
+                net = float(rates[offset : offset + length, z][mask].sum() / 4)
                 plans.append((net, offset, z))
         if not plans:
             raise DataError("Не удалось разместить смену в ближайшие 24 часа")
@@ -268,6 +287,8 @@ class DriverAssistant:
                 {"start": str(start + i * SLOT), "end": str(start + j * SLOT)}
             )
             i = j
+        break_text = "без перерывов" if not breaks else "с одним перерывом" if len(breaks) == 1 else f"с {len(breaks)} перерывами"
+        finish_text = spoken_clock(end) + (" следующего дня" if end.date() != start.date() else "")
         result = {
             "action": "shift_plan",
             "as_of": str(at),
@@ -278,14 +299,16 @@ class DriverAssistant:
             "breaks": breaks,
             "estimated_net": round(net, 2),
             "estimated_net_per_active_hour": round(net / (working / 4), 2),
+            "estimated_revenue": round(net, 2),
+            "estimated_revenue_per_active_hour": round(net / (working / 4), 2),
             "meets_income_goal": net / (working / 4) >= profile.minimum_net_per_hour,
-            "costs_confirmed": profile.costs_confirmed,
+            "income_basis": "gross_revenue",
             "warnings": forecast["warnings"],
             "assumptions": [
                 "Сценарий работы в одном районе; последовательность будущих поездок и перемещений пока неизвестна",
                 "План на следующие 24 часа; его следует пересчитывать по мере поступления заказов",
             ],
-            "speech_text": f"Расчётное окно смены: с {start:%H:%M} до {end:%H:%M}, начиная с зоны {forecast['zones'][z]}. В плане предусмотрено перерывов: {len(breaks)}.",
+            "speech_text": f"С {spoken_clock(start)} до {finish_text} {break_text}",
         }
         result["recommendation_id"] = self.store.log_recommendation(
             driver, at, end, "shift_plan", result
@@ -309,8 +332,7 @@ class DriverAssistant:
         goal_met = bool(
             profile.daily_net_goal
             and daily
-            and daily["estimated_net_after_configured_costs"] is not None
-            and daily["estimated_net_after_configured_costs"] >= profile.daily_net_goal
+            and daily["gross_revenue"] >= profile.daily_net_goal
         )
         poor = rate is not None and rate < profile.minimum_net_per_hour
         decision = (
@@ -348,6 +370,16 @@ class DriverAssistant:
                 )
             )
         )
+        if decision == "finish_shift":
+            speech = "Пора закончить смену: цель по выручке достигнута" if goal_met else f"Пора закончить смену: вы работаете уже {spoken_work_time(activity['active_minutes'])}"
+        elif decision == "take_break":
+            speech = f"Да, вы работаете уже {spoken_work_time(activity['continuous_active_minutes'])}"
+        elif decision == "consider_break":
+            speech = "Да, сейчас в районе низкая выручка"
+        else:
+            speech = "Нет, сейчас можно продолжать"
+        if timing == "after_dropoff":
+            speech += ". После завершения поездки"
         result = {
             "action": "break",
             "decision": decision,
@@ -355,14 +387,10 @@ class DriverAssistant:
             "reason": reason,
             "activity": activity,
             "current_zone_estimated_net_per_hour": rate,
+            "current_zone_estimated_revenue_per_hour": rate,
             "break_minutes": profile.break_minutes,
-            "costs_confirmed": profile.costs_confirmed,
-            "speech_text": reason
-            + (
-                ". Сделайте это после завершения текущей поездки."
-                if timing == "after_dropoff"
-                else "."
-            ),
+            "income_basis": "gross_revenue",
+            "speech_text": speech,
         }
         result["recommendation_id"] = self.store.log_recommendation(
             driver,
@@ -397,9 +425,9 @@ class DriverAssistant:
             pickup_minutes=round(minutes, 2),
             within_pickup_limit=km <= profile.max_pickup_km,
             speech_text=(
-                f"Расчётная ставка: {round(quote['recommended_price'])} рублей."
+                f"Ставка {round(quote['recommended_price'])} рублей"
                 if quote["recommended_price"]
-                else "В изученном диапазоне цен нет ставки, которая удовлетворяет вашему порогу дохода."
+                else "Подходящей ставки нет"
             ),
         )
         return quote
@@ -411,8 +439,8 @@ class DriverAssistant:
             return {
                 "action": "orders",
                 "orders": [],
-                "costs_confirmed": profile.costs_confirmed,
-                "speech_text": "Вы в поездке. Подбор доступных заказов возобновится после высадки пассажира.",
+                "income_basis": "gross_revenue",
+                "speech_text": "Вы в поездке",
             }
         sql = "SELECT * FROM orders WHERE historical=0 AND status='open' AND created_ts<=? AND expires_ts>?"
         args = [str(at), str(at)]
@@ -431,10 +459,7 @@ class DriverAssistant:
             if km is None or km > profile.max_pickup_km:
                 continue
             duration = minutes + order["trip_duration_s"] / 60
-            net = (
-                order["passenger_price"] * (1 - profile.commission_fraction)
-                - (order["trip_distance_m"] / 1000 + km) * profile.cost_per_km
-            )
+            net = order["passenger_price"]
             hourly = net / max(duration / 60, 1 / 60)
             rows.append(
                 {
@@ -444,6 +469,8 @@ class DriverAssistant:
                     "offered_price": order["passenger_price"],
                     "estimated_net": round(net, 2),
                     "estimated_net_per_busy_hour": round(hourly, 2),
+                    "estimated_revenue": round(net, 2),
+                    "estimated_revenue_per_busy_hour": round(hourly, 2),
                     "estimated_busy_minutes": round(duration, 2),
                     "pickup_km": round(km, 2),
                     "profitable": bool(
@@ -467,9 +494,9 @@ class DriverAssistant:
         return {
             "action": "orders",
             "orders": rows[:limit],
-            "costs_confirmed": profile.costs_confirmed,
-            "definition": "Доход после заданных расходов за время подачи и поездки; ожидание следующего заказа не включено",
-            "speech_text": f"В доступной выборке найдено выгодных по вашим параметрам заказов: {sum(r['profitable'] for r in rows[:limit])}.",
+            "income_basis": "gross_revenue",
+            "definition": "Выручка за время подачи и поездки; ожидание следующего заказа не включено",
+            "speech_text": f"Выгодных заказов: {sum(r['profitable'] for r in rows[:limit])}",
         }
 
     def daily_report(self, driver, date, as_of=None):
@@ -478,23 +505,11 @@ class DriverAssistant:
         end = min(start + pd.Timedelta(days=1), at)
         if end <= start:
             raise DataError("Дата отчёта ещё не наступила")
-        profile = self.store.profile(driver)
         trips = self.store.rows(
             "SELECT * FROM trips WHERE driver_id=? AND done_ts>=? AND done_ts<?",
             (driver, str(start), str(end)),
         )
         revenue = sum(t["fare"] for t in trips)
-        missing_pickup = sum(t["pickup_km"] is None for t in trips)
-        net = sum(
-            (
-                t["net_at_completion"]
-                if t["net_at_completion"] is not None
-                else t["fare"] * (1 - profile.commission_fraction)
-                - (t["distance_km"] + t["pickup_km"]) * profile.cost_per_km
-            )
-            for t in trips
-            if t["pickup_km"] is not None
-        )
         recommendations = self.store.rows(
             "SELECT * FROM recommendations WHERE driver_id=? AND created_ts>=? AND created_ts<? ORDER BY created_ts,id",
             (driver, str(start), str(end)),
@@ -505,6 +520,7 @@ class DriverAssistant:
             if r["kind"] in ("waiting_zone", "after_dropoff")
             and r["modeled_net"] is not None
             and r["baseline_net"] is not None
+            and json.loads(r["payload"]).get("income_basis") == "gross_revenue"
             and timestamp(r["end_ts"]) <= end
         ]
         # Use only disjoint windows. Repeated refreshes cannot inflate opportunity estimates.
@@ -520,11 +536,7 @@ class DriverAssistant:
             "date": str(start.date()),
             "completed_rides": len(trips),
             "gross_revenue": round(revenue, 2),
-            "estimated_net_after_configured_costs": (
-                round(net, 2) if not missing_pickup else None
-            ),
-            "trips_with_unknown_pickup_cost": missing_pickup,
-            "costs_confirmed": profile.costs_confirmed,
+            "income_basis": "gross_revenue",
             "recommendations_delivered": len(recommendations),
             "recommendations_marked_accepted": sum(
                 r["decision"] == "accepted" for r in recommendations
@@ -544,12 +556,7 @@ class DriverAssistant:
                 "Расчётная возможность сравнивает предложенный переезд с ожиданием в текущем районе на момент рекомендации",
                 "Принятая рекомендация — ответ клиента, а не доказательство выполненного действия; для оценки эффекта нужен эксперимент",
             ],
-            "speech_text": f"За день завершено поездок: {len(trips)}. Выручка — {round(revenue)} рублей. "
-            + (
-                f"Расчётный доход после заданных расходов — {round(net)} рублей."
-                if not missing_pickup
-                else "Для части поездок неизвестны расходы на подачу, поэтому итоговый доход после расходов пока не рассчитан."
-            ),
+            "speech_text": f"Вы сделали {len(trips)} {russian_count(len(trips), ('заказ', 'заказа', 'заказов'))}, заработали {round(revenue)} рублей",
         }
         return result
 
@@ -572,7 +579,7 @@ class DriverAssistant:
                     driver,
                     at,
                     {"status": "unavailable", "candidates": []},
-                    "Модель понимания запросов недоступна. Пока выберите функцию кнопкой.",
+                    "Выберите функцию кнопкой",
                 )
             if routing["status"] != "matched":
                 prompt = (
@@ -580,7 +587,7 @@ class DriverAssistant:
                     + " или ".join(c["label"] for c in routing["candidates"][:2])
                     + "?"
                     if routing["status"] == "ambiguous"
-                    else "Я помогаю выбрать район, время работы, заказ и цену, перерыв или показать итоги дня. Уточните запрос."
+                    else "Уточните запрос"
                 )
                 return self.clarification(driver, at, routing, prompt)
             action = routing["action"]
@@ -608,7 +615,7 @@ class DriverAssistant:
                         "action": action,
                         "required_fields": ["order_id"],
                     },
-                    "Выберите заказ в ленте, для которого нужно рассчитать цену.",
+                    "Выберите заказ",
                 )
             result = self.order_quote(driver, query.order_id, at)
         elif action == "daily_report":
@@ -643,7 +650,7 @@ class DriverAssistant:
                             "action": action,
                             "required_fields": ["dropoff_zone", "dropoff_ts"],
                         },
-                        "Для совета после высадки нужен выбранный заказ с районом и временем завершения поездки.",
+                        "Выберите заказ для совета после высадки",
                     )
             result = self.zone_ranking(
                 driver,
@@ -731,8 +738,8 @@ class DriverAssistant:
                         payload = {
                             **offers[0],
                             "type": "profitable_order",
-                            "costs_confirmed": profile.costs_confirmed,
-                            "speech_text": f"Доступен заказ {offers[0]['order_id']}, расчётный доход после заданных расходов — {round(offers[0]['estimated_net'])} рублей.",
+                            "income_basis": "gross_revenue",
+                            "speech_text": f"Район {offers[0]['from_zone']}, {round(offers[0]['offered_price'])} рублей",
                         }
                         with self.store.connect() as db:
                             db.execute(

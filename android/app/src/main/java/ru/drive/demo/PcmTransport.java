@@ -13,11 +13,13 @@ final class PcmTransport {
     static final int MAX_CHUNK_BYTES = 64000;
     static final int MAX_BUFFER_BYTES = 320000; // At most ten seconds, including the request in flight.
     static final long MAX_AGE_MS = 10000;
-    private static final long DELAY_HINT_MS = 1500;
+    static final long DELAY_HINT_MS = 1500;
 
     interface Clock { long now(); }
     interface Sender<T> { T send(int sequence, byte[] pcm, int timeoutMs) throws Exception; }
     interface RetryPolicy { boolean retryable(Exception error); }
+    // delayed describes PCM age or retry, not its cause: session setup, server work,
+    // and transport can all hold the same FIFO. The caller has response timing.
     interface Observer { void sending(boolean delayed, boolean retrying); }
 
     static final class Batch {

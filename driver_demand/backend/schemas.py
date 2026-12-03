@@ -12,8 +12,9 @@ class StrictModel(BaseModel):
 
 
 class DriverProfile(StrictModel):
-    commission_fraction: float = Field(default=0.15, ge=0, lt=1)
-    cost_per_km: float = Field(default=8, ge=0, le=1000)
+    # Read old persisted profiles, but do not expose or apply obsolete expenses.
+    commission_fraction: float = Field(default=0, ge=0, lt=1, exclude=True)
+    cost_per_km: float = Field(default=0, ge=0, le=1000, exclude=True)
     minimum_net_per_hour: float = Field(default=350, ge=0, le=100000)
     max_pickup_km: float = Field(default=5, gt=0, le=100)
     average_speed_kmh: float = Field(default=25, gt=0, le=100)
@@ -26,7 +27,7 @@ class DriverProfile(StrictModel):
     preferred_zones: list[str] = Field(default_factory=list, max_length=100)
     home_zone: str | None = None
     notifications_enabled: bool = True
-    costs_confirmed: bool = False
+    costs_confirmed: bool = Field(default=False, exclude=True)
 
     @field_validator("preferred_zones", mode="before")
     @classmethod

@@ -338,12 +338,10 @@ class PriceAdvisor:
                 "Модель ставок использует завершённую выгрузку; для этого времени нужна более ранняя модель"
             )
         p = driver_profile
-        trip_km = order["trip_distance_m"] / 1000
         duration = pickup_minutes + order["trip_duration_s"] / 60
-        cost = (trip_km + pickup_km) * p.cost_per_km
-        floor = (cost + p.minimum_net_per_hour * duration / 60) / (
-            1 - p.commission_fraction
-        )
+        # The persisted threshold keeps its legacy name, but now targets revenue.
+        # Commission and operating costs are outside this prototype's calculation.
+        floor = p.minimum_net_per_hour * duration / 60
         anchor = max(float(order["passenger_price"]), 1)
         low, high = self.artifact["ratio_limits"]
         low = max(0.25, low)
@@ -385,14 +383,17 @@ class PriceAdvisor:
         if history["mode"] == "personalized_calibration":
             score += correction[0] + correction[1] * np.log((prices + 1) / (anchor + 1))
         probability = 1 / (1 + np.exp(-np.clip(score, -30, 30)))
-        net = prices * (1 - p.commission_fraction) - cost
-        expected = probability * self.artifact["completion_given_acceptance"] * net
+        revenue = prices
+        expected = probability * self.artifact["completion_given_acceptance"] * revenue
         eligible = prices >= floor
         choices = [
             {
                 "price": float(price),
                 "acceptance_probability": round(float(probability[i]), 4),
-                "net_if_completed": round(float(net[i]), 2),
+                "revenue_if_completed": round(float(revenue[i]), 2),
+                "expected_revenue_per_attempt": round(float(expected[i]), 2),
+                # Compatibility aliases for older Android clients.
+                "net_if_completed": round(float(revenue[i]), 2),
                 "expected_net_per_attempt": round(float(expected[i]), 2),
                 "meets_income_floor": bool(eligible[i]),
             }
@@ -405,12 +406,12 @@ class PriceAdvisor:
         )
         return {
             "retrospective_demo": self.replay_retrospective,
+            "income_basis": "gross_revenue",
             "recommended_price": float(prices[best]) if best is not None else None,
             "minimum_economic_price": round(float(floor), 2),
             "recommended": choices[best] if best is not None else None,
             "alternatives": choices,
             "passenger_context": history,
-            "costs_confirmed": p.costs_confirmed,
             "estimated_duration_minutes": round(duration, 2),
             "status": (
                 "estimated"

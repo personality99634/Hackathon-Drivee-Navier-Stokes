@@ -139,7 +139,7 @@ def test_unavailable_geometry_has_safe_error_and_can_retry(replay, monkeypatch):
     assert replay["client"].get("/demo/map").status_code == 200
 
 
-def test_legacy_demo_resolves_its_own_archive_with_null_run_id(demo):
+def test_legacy_demo_resolves_its_own_archive_with_session_run_id(demo):
     source, _, _, _, client = demo
     before = sha(source.path)
     headers = connect(client)
@@ -147,5 +147,6 @@ def test_legacy_demo_resolves_its_own_archive_with_null_run_id(demo):
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["distance_sha256"] == load_layout(source.path)["distance_sha256"]
-    assert data["driver_zone"] == "1" and data["run_id"] is None
+    session = client.get("/demo/session", headers=headers).json()
+    assert data["driver_zone"] == "1" and data["run_id"] == session["run_id"] == "legacy"
     assert sha(source.path) == before

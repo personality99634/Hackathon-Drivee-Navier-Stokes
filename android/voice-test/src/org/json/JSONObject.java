@@ -9,5 +9,6 @@ public final class JSONObject {
     public int optInt(String name, int fallback) { Object value = values.get(name); return value == null ? fallback : ((Number)value).intValue(); }
     public double optDouble(String name, double fallback) { Object value = values.get(name); return value == null ? fallback : ((Number)value).doubleValue(); }
     public boolean optBoolean(String name) { return Boolean.TRUE.equals(values.get(name)); }
+    public JSONObject optJSONObject(String name) { Object value = values.get(name); return value instanceof JSONObject ? (JSONObject)value : null; }
     public boolean isNull(String name) { return values.get(name) == null; }
 }

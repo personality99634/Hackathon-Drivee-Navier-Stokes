@@ -18,7 +18,7 @@ from fastapi import HTTPException
 from ..data import DataError, timestamp
 
 
-OFFER_SECONDS = 20.0
+OFFER_SECONDS = 30.0
 
 
 class SmartOffers:
@@ -296,7 +296,7 @@ class SmartOffers:
         )
         if valid:
             # Validation runs for every voice fragment. Profitability uses the
-            # passenger price and costs; the displayed AI bid is already in
+            # passenger revenue and duration; the displayed AI bid is already in
             # the offer and is not needed to recheck eligibility.
             valid = self._card(
                 driver, row, active["to_zone"], include_quote=False
@@ -353,18 +353,43 @@ class SmartOffers:
             or not rt.store.profile(driver).notifications_enabled
         ):
             return result
-        remaining = (rt._due(current) - rt._at()).total_seconds()
+        at = rt._at()
+        remaining = (rt._due(current) - at).total_seconds()
         if not 60 <= remaining <= 180:
             return result
-        card = self._select_card(driver, current, rt._at())
+        card = self._select_card(driver, current, at)
         if card is None:
             return result
-        total_minutes = remaining / 60 + card["pickup_minutes"]
+        # Preserve exact eligibility numbers privately; rounded UI values can
+        # cross a driver's hourly or pickup threshold during voice validation.
+        estimate = self._estimate(driver, current["to_zone"], at=at)
+        voice_economics = {
+            "hourly": card["offered_price"] / max(
+                (estimate["minutes"] + card["trip_minutes"]) / 60, 1 / 60
+            ),
+            "pickup_km": estimate["km"],
+        }
         price_text = f'{card["offered_price"]:g}'.replace(".", ",")
+        # Keep the exact CSV value in the card; speech needs only 100 m precision.
+        distance = round(card["trip_distance_km"], 1)
+        short_distance = 0 < card["trip_distance_km"] < 0.1
+        if short_distance:
+            distance = max(1, round(card["trip_distance_km"] * 1000))
+        distance_text = f"{distance:g}".replace(".", ",")
+        whole = int(distance)
+        unit = (
+            "километра" if distance != whole
+            else "километров" if 11 <= whole % 100 <= 14
+            else "километр" if whole % 10 == 1
+            else "километра" if 2 <= whole % 10 <= 4
+            else "километров"
+        )
+        if short_distance:
+            unit = unit.replace("километр", "метр")
+        destination = f'{card["to_zone"]}-го' if str(card["to_zone"]).isdigit() else f'района {card["to_zone"]}'
         speech = (
-            f'Район {card["from_zone"]}, {price_text} рублей, '
-            f'до подачи {"примерно" if card["pickup_estimate_count"] else "не менее"} '
-            f"{max(1, math.ceil(total_minutes))} минут."
+            f'От района {card["from_zone"]} до {destination}, {price_text} рублей, '
+            f"{distance_text} {unit}"
         )
         offer = {
             "id": secrets.token_urlsafe(18),
@@ -372,6 +397,7 @@ class SmartOffers:
             "current_order_id": current["order_id"],
             "order_id": card["order_id"],
             "order": card,
+            "voice_economics": voice_economics,
             "speech_text": speech,
             "deadline": time.monotonic() + OFFER_SECONDS,
         }

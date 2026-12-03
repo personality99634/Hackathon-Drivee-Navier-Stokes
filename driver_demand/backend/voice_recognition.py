@@ -255,17 +255,29 @@ class QualityRecognizer:
                 self._cancel()
         if self.pending is not None:
             future, revision, created = self.pending
-            if self.clock() - created > 4.0:
-                self._cancel()
-                raise TimeoutError("Speech inference exceeded its time budget")
             if future.done():
                 result = future.result()
+                # A timely result can be collected late because of networking
+                # or a busy HTTP worker. Budget the actual job, not the next
+                # packet's arrival; resumed speech above still revokes it.
+                completed = result.get("completed_at")
+                elapsed = (result["inference_ms"] + result["queue_ms"]) / 1000
+                if completed is not None:
+                    # The worker may start before _submit returns to this
+                    # thread; never lose its actual queue+compute duration.
+                    elapsed = max(elapsed, completed - created)
+                if elapsed > 4.0:
+                    self._cancel()
+                    raise TimeoutError("Speech inference exceeded its time budget")
                 self.pending = None
                 if revision == self.revision:
                     self.metrics.update(inference_ms=result["inference_ms"], queue_ms=result["queue_ms"],
                                         last_reason="recognized" if result["text"] else "no_speech")
                     self.final = {"text": result["text"]}
                     self._clear_segment()
+            elif self.clock() - created > 4.0:
+                self._cancel()
+                raise TimeoutError("Speech inference exceeded its time budget")
         return self.final is not None
 
     def PartialResult(self):
@@ -354,7 +366,9 @@ class QualityRecognizerFactory:
                 if started - queued > 2.5:
                     raise TimeoutError("Speech recognition queue is full")
                 text = transcriber.transcribe(DECODE_PADDING + pcm + DECODE_PADDING)
-                future.set_result({"text": text, "inference_ms": (time.monotonic() - started) * 1000,
+                completed = time.monotonic()
+                future.set_result({"text": text, "inference_ms": (completed - started) * 1000,
+                                   "completed_at": completed,
                                    "queue_ms": (started - queued) * 1000})
             except Exception as exc:
                 future.set_exception(exc)

@@ -187,7 +187,7 @@ def test_pairing_auth_session_and_persistence(demo):
     session = client.get("/demo/session", headers=headers).json()
     assert session["driver_id"] == "23357" and session["zone"] == "1"
     assert session["shift_active_minutes"] == 50
-    assert session["simulation"] is True and session["costs_confirmed"] is False
+    assert session["simulation"] is True and session["income_basis"] == "gross_revenue"
     before = client.get("/demo/income", headers=headers).json()
     assert before["completed_rides"] == 3 and len(before["trips"]) == 3
     again = connect(client)

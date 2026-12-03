@@ -32,6 +32,7 @@ public final class SmokeInstrumentation extends Instrumentation {
     private final JSONArray checks = new JSONArray();
     private final JSONArray screenshots = new JSONArray();
     private long started;
+    private long narrationFinishedAt;
     private int screenshotIndex;
     private LatencyGateProxy latencyProxy;
 
@@ -68,7 +69,7 @@ public final class SmokeInstrumentation extends Instrumentation {
             clickId("connect_button");
             await(() -> findId("orders_tab") != null && findId("server_input") == null && !textOfId("demo_status").contains("Нет соединения")
                     && findText("Доступные заказы", false) != null, 45000, "Connection failed");
-            pass("paired_real_server"); screenshot("orders");
+            pass("paired_real_server"); assertNoConfiguredExpenses(); screenshot("orders");
             if (latencyProxy != null) {
                 testAcceptanceLatency(latencyProxy, upstream, pairing, driver);
                 success = true;
@@ -85,7 +86,7 @@ public final class SmokeInstrumentation extends Instrumentation {
 
             clickId("income_tab"); await(() -> rideCount() >= 0, 10000, "Income summary not visible");
             int originalRides = rideCount(); assertNavigationCentered(); pass("income_navigation_glyphs_centered");
-            pass("income_screen"); screenshot("income"); clickId("orders_tab");
+            pass("income_screen"); assertNoConfiguredExpenses(); screenshot("income"); clickId("orders_tab");
 
             clickId("menu_button"); await(() -> findId("drawer") != null, 10000, "Driver drawer did not open");
             screenshot("driver_profile_drawer"); clickText("Стать пассажиром", true); pause(500);
@@ -100,10 +101,12 @@ public final class SmokeInstrumentation extends Instrumentation {
             clickText("Где ждать поблизости", true);
             awaitResult("Где ждать заказ"); assertTrue(findText("Район ", true) != null, "No zone recommendation");
             pass("quick_waiting_zone"); screenshot("assistant_nearby_zone");
-            if ("true".equals(arguments.getString("audio", "false"))) testAudio();
-            back();
+            assertNoConfiguredExpenses(); assertResultAutoCloses(5000);
+            testDismissedResultTimer();
+            if ("true".equals(arguments.getString("audio", "false"))) testResultReplayAndStop();
 
             quick("Когда выйти и закончить", "План смены", "shift_plan");
+            quick("Куда после высадки", "После высадки", "after_dropoff");
             clickId("voice_activation_indicator"); clickText("Выгодные заказы", true); awaitResult("Выгодные заказы");
             assertOfferActions(); pass("profitable_order_action_layout"); screenshot("profitable_order_actions");
             aiPriceFor(availableAIProposal()); pass("profitable_order_ai_price_is_readable");
@@ -118,7 +121,9 @@ public final class SmokeInstrumentation extends Instrumentation {
             AccessibilityNodeInfo firstOrder = find(automation.getRootInActiveWindow(), "android:id/text1", null, false);
             assertTrue(firstOrder != null, "No available order for spoken bid function"); click(firstOrder);
             awaitResult("Рекомендуемая ставка");
-            assertTrue(findText("Экономический минимум", false) != null, "Missing economic bid threshold");
+            assertTrue(findText("Минимальная ставка", false) != null, "Missing bid threshold");
+            assertNoConfiguredExpenses();
+            if ("true".equals(arguments.getString("audio", "false"))) testAudio();
             pass("neural_bid_quote"); screenshot("assistant_bid"); back();
 
             clickId("voice_activation_indicator"); clickText("Выгодные заказы", true); awaitResult("Выгодные заказы");
@@ -147,10 +152,10 @@ public final class SmokeInstrumentation extends Instrumentation {
             clickId("income_tab"); await(() -> rideCount() == originalRides + 1, 45000, "Income ride count did not increment");
             pass("complete_trip_and_income_increment"); screenshot("income_after_completed_trip");
             clickText("Итог дня с помощником", true); awaitResult("Итог дня");
-            pass("daily_report"); screenshot("assistant_daily_report"); back();
+            pass("daily_report"); screenshot("assistant_daily_report"); assertNoConfiguredExpenses(); assertResultAutoCloses(8000);
 
             clickId("voice_activation_indicator"); clickText("Пора ли сделать перерыв", true); awaitResult("Ритм работы");
-            pass("break_recommendation"); screenshot("assistant_break"); back();
+            pass("break_recommendation"); screenshot("assistant_break"); assertResultAutoCloses(5000);
             clickId("priority_tab"); assertTrue(findText("Этот раздел показан", true) != null, "Priority placeholder missing");
             clickId("payment_tab"); assertTrue(findText("Этот раздел показан", true) != null, "Payment placeholder missing");
             pass("remaining_tabs_are_placeholders"); clickId("orders_tab"); screenshot("orders_final");
@@ -178,7 +183,89 @@ public final class SmokeInstrumentation extends Instrumentation {
     }
 
     private void quick(String action, String title, String name) throws Exception {
-        clickId("voice_activation_indicator"); clickText(action, true); awaitResult(title); pass(name); screenshot("assistant_" + name); back();
+        clickId("voice_activation_indicator"); clickText(action, true); awaitResult(title); pass(name); screenshot("assistant_" + name);
+        assertNoConfiguredExpenses(); assertResultAutoCloses(5000);
+    }
+
+    private void assertResultAutoCloses(long expectedMillis) throws Exception {
+        awaitNarrationEnd();
+        long beforeDeadline = narrationFinishedAt + expectedMillis - 1000;
+        while (SystemClock.elapsedRealtime() < beforeDeadline) {
+            assertTrue(findId("assistant_result") != null, "Recommendation closed before its post-narration interval");
+            pause(100);
+        }
+        await(() -> findId("assistant_result") == null, 3000, "Recommendation did not close automatically");
+        long elapsed = SystemClock.elapsedRealtime() - narrationFinishedAt;
+        assertTrue(elapsed >= expectedMillis - 1000 && elapsed <= expectedMillis + 2000,
+                "Unexpected post-narration result interval: " + elapsed);
+        pass("result_autoclose_" + expectedMillis + "ms_after_audio_settled");
+    }
+
+    /** Observe public playback controls; no private fields, synthetic callbacks or clock changes. */
+    private void awaitNarrationEnd() throws Exception {
+        if (narrationFinishedAt != 0) return;
+        for (int i = 0; findId("audio_play") == null && i < 10; i++) { scrollForward(); pause(100); }
+        long until = SystemClock.elapsedRealtime() + 45000;
+        while (SystemClock.elapsedRealtime() < until) {
+            assertTrue(findId("assistant_result") != null, "Recommendation closed while audio was loading or playing");
+            AccessibilityNodeInfo audio = findId("audio_play");
+            assertTrue(audio != null, "Result playback control is not visible");
+            String label = audio.getText() == null ? "" : audio.getText().toString();
+            if (audio.isEnabled() && (label.equals("▶  Прослушать ответ") || label.equals("▶  Повторить озвучивание"))) {
+                narrationFinishedAt = SystemClock.elapsedRealtime();
+                checks.put(new JSONObject().put("name", "result_audio_settled").put("status", "observed")
+                        .put("button_text", label).put("elapsed_ms", narrationFinishedAt - started));
+                return;
+            }
+            pause(50);
+        }
+        throw new IllegalStateException("Result audio did not finish or report an error within 45 seconds");
+    }
+
+    private void testDismissedResultTimer() throws Exception {
+        clickId("voice_activation_indicator"); clickText("Где ждать поблизости", true); awaitResult("Где ждать заказ");
+        awaitNarrationEnd(); long originalAudioEnd = narrationFinishedAt;
+        back(); clickId("voice_activation_indicator");
+        while (SystemClock.elapsedRealtime() < originalAudioEnd + 5500) {
+            assertTrue(findId("voice_panel_status") != null, "Old result timer closed a replacement assistant window");
+            pause(100);
+        }
+        pass("dismissed_result_timer_cannot_close_replacement_window"); back();
+    }
+
+    private void testResultReplayAndStop() throws Exception {
+        clickId("voice_activation_indicator"); clickText("Где ждать поблизости", true); awaitResult("Где ждать заказ");
+        awaitNarrationEnd();
+        assertTrue(textOfId("audio_play").equals("▶  Прослушать ответ"), "Optional audio test requires working server TTS");
+        long replayAt = narrationFinishedAt + 3000;
+        while (SystemClock.elapsedRealtime() < replayAt) {
+            assertTrue(findId("assistant_result") != null, "Result closed before replay could start"); pause(50);
+        }
+        narrationFinishedAt = 0;
+        click(findId("audio_play"));
+        long until = SystemClock.elapsedRealtime() + 45000;
+        boolean playing = false;
+        while (SystemClock.elapsedRealtime() < until) {
+            assertTrue(findId("assistant_result") != null, "Previous timer closed the result during replay");
+            if (textOfId("audio_play").equals("■  Остановить")) { playing = true; break; }
+            assertTrue(!textOfId("audio_play").equals("▶  Повторить озвучивание"), "Replay TTS failed");
+            pause(50);
+        }
+        assertTrue(playing, "Replay did not enter its visible playing state");
+        click(findId("audio_play"));
+        awaitNarrationEnd();
+        assertResultAutoCloses(5000);
+        pass("replay_cancels_old_timer_and_manual_stop_starts_a_new_interval");
+    }
+
+    private void assertNoConfiguredExpenses() {
+        assertNoConfiguredExpenses(automation.getRootInActiveWindow());
+    }
+    private void assertNoConfiguredExpenses(AccessibilityNodeInfo node) {
+        if (node == null) return;
+        String text = node.getText() == null ? "" : node.getText().toString().toLowerCase(java.util.Locale.ROOT);
+        assertTrue(!text.contains("расход") && !text.contains("комисси"), "Obsolete configured expense text is visible: " + text);
+        for (int i = 0; i < node.getChildCount(); i++) assertNoConfiguredExpenses(node.getChild(i));
     }
 
     /** This mode needs only one real available order, and performs no model/assistant requests. */
@@ -519,6 +606,7 @@ public final class SmokeInstrumentation extends Instrumentation {
     }
     private void awaitResult(String title) throws Exception {
         await(() -> findId("assistant_result") != null && findText(title, false) != null, 45000, "Assistant result missing: " + title);
+        narrationFinishedAt = 0;
         pause(350);
     }
     private int rideCount() {

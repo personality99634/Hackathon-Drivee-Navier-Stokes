@@ -278,12 +278,6 @@ class Store:
             if event.status == "completed":
                 if event.driver_id is None or event.final_price is None:
                     raise DataError("Для завершения нужны driver_id и final_price")
-                profile_row = db.execute(
-                    "SELECT profile FROM drivers WHERE driver_id=?", (event.driver_id,)
-                ).fetchone()
-                profile = (
-                    DriverProfile(**json.loads(profile_row[0])) if profile_row else None
-                )
                 pickup = db.execute(
                     "SELECT pickup_m,accept_ts FROM bids WHERE order_id=? AND driver_id=? ORDER BY bid_ts DESC LIMIT 1",
                     (order_id, event.driver_id),
@@ -294,15 +288,6 @@ class Store:
                     else event.pickup_km
                 )
                 started = pickup[1] if pickup and pickup[1] else row["created_ts"]
-                net = (
-                    (
-                        event.final_price * (1 - profile.commission_fraction)
-                        - (row["trip_distance_m"] / 1000 + pickup_km)
-                        * profile.cost_per_km
-                    )
-                    if profile and pickup_km is not None
-                    else None
-                )
                 db.execute(
                     "INSERT INTO trips VALUES(?,?,?,?,?,?,?,?,0)",
                     (
@@ -313,7 +298,8 @@ class Store:
                         event.final_price,
                         row["trip_distance_m"] / 1000,
                         pickup_km,
-                        net,
+                        # Legacy column: keep the actual fare without deductions.
+                        event.final_price,
                     ),
                 )
             db.execute(

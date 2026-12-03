@@ -6,9 +6,11 @@ orders/trips/zone_slots remain unchanged, so replay never doubles city demand.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
+import math
 import secrets
+import sqlite3
 import time
 from threading import RLock
 
@@ -106,6 +108,8 @@ class ReplayRuntime:
                   zone TEXT NOT NULL,status TEXT NOT NULL,order_id TEXT,PRIMARY KEY(run_id,driver_id,at));
                 CREATE TABLE IF NOT EXISTS demo_replay_recommendations(id TEXT PRIMARY KEY,run_id TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS demo_replay_notices(id INTEGER PRIMARY KEY,run_id TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS demo_replay_driver_queue_time
+                  ON demo_replay_queue(run_id,driver_id,started_ts);
             """
             )
         self.read_store = ReplayReadStore(self.store, self)
@@ -409,13 +413,9 @@ class ReplayRuntime:
                             ),
                         )
                         if row["status"] == "completed":
-                            profile = self.store.profile(driver)
                             km = row["trip_distance_m"] / 1000
                             pickup = row.get("replay_pickup_km") or 0
-                            net = (
-                                amount * (1 - profile.commission_fraction)
-                                - (km + pickup) * profile.cost_per_km
-                            )
+                            net = amount
                             db.execute(
                                 "INSERT INTO demo_projection_trips VALUES(?,?,?,?,?,?,?,?,0)",
                                 (
@@ -498,7 +498,7 @@ class ReplayRuntime:
                 shift_active_minutes=self.read_store.activity(driver, at)[
                     "active_minutes"
                 ],
-                costs_confirmed=profile.costs_confirmed,
+                income_basis="gross_revenue",
                 scenario="csv_timeline",
                 simulation=True,
                 notifications_enabled=profile.notifications_enabled,
@@ -547,13 +547,8 @@ class ReplayRuntime:
         km, minutes = usable_pickup((km, minutes))
         price = row.get("offered_price", row["passenger_price"])
         busy = minutes + row["trip_duration_s"] / 60 if km is not None else None
-        net = (
-            price * (1 - profile.commission_fraction)
-            - (km + row["trip_distance_m"] / 1000) * profile.cost_per_km
-            if km is not None
-            else None
-        )
-        hourly = net / max(busy / 60, 1 / 60) if net is not None else None
+        net = price
+        hourly = net / max(busy / 60, 1 / 60) if busy is not None else None
         quote = (
             self.assistant.pricing.quote(row, profile, km, minutes, at)
             if include_quote and row["status"] == "open" and km is not None
@@ -595,12 +590,17 @@ class ReplayRuntime:
                 round(ai - row["passenger_price"], 2) if ai is not None else None
             ),
             profitable=bool(
-                net is not None
+                hourly is not None
                 and net > 0
                 and hourly >= profile.minimum_net_per_hour
                 and km <= profile.max_pickup_km
             ),
             estimated_net=round(net, 2) if net is not None else None,
+            estimated_revenue=round(price, 2),
+            estimated_revenue_per_busy_hour=(
+                round(hourly, 2) if hourly is not None else None
+            ),
+            income_basis="gross_revenue",
             estimated_net_per_busy_hour=(
                 round(hourly, 2) if hourly is not None else None
             ),
@@ -681,11 +681,132 @@ class ReplayRuntime:
             return self.smart_offers.poll(driver)
 
     def validate_smart_offer(self, driver, offer_id):
-        with self.lock:
-            self._sync()
-            self._require_period_open()
-            offer = self.smart_offers.validate(driver, offer_id)
-            return {"remaining_seconds": self.smart_offers.ttl(offer)}
+        """Validate voice capture against one committed, read-only snapshot.
+
+        Audio must not wait behind feed pricing or rebuild the city projection.
+        The action endpoint still advances the clock and fully revalidates the
+        offer under the runtime lock before applying an acceptance or a bid.
+        """
+        unavailable = "Смарт-уведомление истекло или заказ уже недоступен"
+        offer = self.smart_offers.pending.get(driver)
+        if not isinstance(offer, dict):
+            raise HTTPException(409, unavailable)
+        identity_keys = ("id", "run_id", "current_order_id", "order_id", "deadline")
+        identity = tuple(offer.get(key) for key in identity_keys)
+        saved_id, run_id, current_id, candidate_id, deadline = identity
+
+        def still_current():
+            return (
+                self.smart_offers.pending.get(driver) is offer
+                and tuple(offer.get(key) for key in identity_keys) == identity
+                and saved_id == offer_id
+                and run_id == self.run_id
+                and isinstance(deadline, (float, int))
+                and math.isfinite(deadline)
+                and time.monotonic() < deadline
+            )
+
+        if not still_current() or not all((saved_id, run_id, current_id, candidate_id)):
+            raise HTTPException(409, unavailable)
+        try:
+            # These are the economics shown with this prompt. New pickup history
+            # is evaluated only when the response is actually submitted.
+            card = offer["order"]
+            economics = offer["voice_economics"]
+            hourly = float(economics["hourly"])
+            pickup_km = float(economics["pickup_km"])
+            price = float(card["offered_price"])
+            if (
+                card["order_id"] != candidate_id
+                or card["income_basis"] != "gross_revenue"
+                or not all(math.isfinite(value) for value in (hourly, pickup_km, price))
+                or hourly <= 0 or pickup_km < 0 or price <= 0
+            ):
+                raise HTTPException(409, unavailable)
+            with closing(sqlite3.connect(
+                self.engine.path.as_uri() + "?mode=ro", uri=True, timeout=0.25,
+                isolation_level=None,
+            )) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA query_only=ON")
+                db.execute(
+                    "ATTACH DATABASE ? AS archive",
+                    (self.engine.source_path.as_uri() + "?mode=ro",),
+                )
+                db.execute("BEGIN")
+                context = db.execute(
+                    """SELECT r.run_id,r.at,p.start_at,m.value AS bounds
+                    FROM demo_replay_control c JOIN demo_replay_runs r ON r.run_id=c.run_id
+                    JOIN demo_replay_run_periods p ON p.run_id=r.run_id
+                    JOIN demo_replay_meta m ON m.key='bounds' WHERE c.id=1"""
+                ).fetchone()
+                if context is None or context["run_id"] != run_id:
+                    raise HTTPException(409, unavailable)
+                at = timestamp(context["at"])
+                bounds = json.loads(context["bounds"])
+                period_start = timestamp(context["start_at"]).normalize()
+                period_end = period_start + pd.Timedelta(days=1, nanoseconds=-1)
+                if (
+                    at < max(period_start, timestamp(bounds["start"]))
+                    or at >= min(period_end, timestamp(bounds["end"]))
+                ):
+                    raise HTTPException(409, unavailable)
+                shown = db.execute(
+                    """SELECT 1 FROM demo_smart_offers WHERE id=? AND run_id=?
+                    AND driver_id=? AND current_order_id=? AND order_id=? AND status='shown'""",
+                    (saved_id, run_id, driver, current_id, candidate_id),
+                ).fetchone()
+                profile_row = db.execute(
+                    "SELECT profile FROM drivers WHERE driver_id=?", (driver,)
+                ).fetchone()
+                if shown is None or profile_row is None:
+                    raise HTTPException(409, unavailable)
+                profile = DriverProfile(**json.loads(profile_row["profile"]))
+                if (
+                    not profile.notifications_enabled
+                    or hourly < profile.minimum_net_per_hour
+                    or pickup_km > profile.max_pickup_km
+                ):
+                    raise HTTPException(409, unavailable)
+                at_text = str(at)
+                current = self.engine._order(db, current_id, run_id, at_text)
+                candidate = self.engine._order(db, candidate_id, run_id, at_text)
+                if (
+                    current is None or candidate is None
+                    or not current.get("replay_claim")
+                    or current["status"] != "accepted"
+                    or current["assigned_driver_id"] != driver
+                    or self._due(current) <= at
+                    or candidate["status"] != "open"
+                    or candidate["from_zone"] != current["to_zone"]
+                    or candidate["passenger_price"] != price
+                ):
+                    raise HTTPException(409, unavailable)
+                queue_query = """SELECT 1 FROM demo_replay_queue q
+                    JOIN demo_replay_claims c ON c.run_id=q.run_id AND c.order_id=q.order_id
+                    JOIN archive.orders o ON o.order_id=q.order_id
+                    WHERE q.run_id=:run AND q.driver_id=:driver AND {pending}
+                    AND c.claimed_ts<=:at AND (c.done_ts IS NULL OR c.done_ts>:at)
+                    AND o.status!='cancelled'"""
+                queued = db.execute(
+                    queue_query.format(pending="q.started_ts IS NULL")
+                    + " UNION ALL "
+                    + queue_query.format(pending="q.started_ts>:at") + " LIMIT 1",
+                    {"run": run_id, "driver": driver, "at": at_text},
+                ).fetchone()
+                if queued is not None:
+                    raise HTTPException(409, unavailable)
+        except sqlite3.Error as exc:
+            raise HTTPException(503, "Проверка смарт-уведомления временно недоступна") from exc
+        except (KeyError, TypeError, ValueError, DataError) as exc:
+            raise HTTPException(409, unavailable) from exc
+        if (
+            not still_current()
+            or offer.get("voice_economics") is not economics
+            or (economics.get("hourly"), economics.get("pickup_km")) != (hourly, pickup_km)
+        ):
+            raise HTTPException(409, unavailable)
+        return {"remaining_seconds": max(0.0, deadline - time.monotonic())}
 
     def respond_smart_offer(self, driver, offer_id, request):
         with self.lock:
@@ -812,7 +933,6 @@ class ReplayRuntime:
         with self.lock:
             self._sync()
             at = self._at()
-            profile = self.store.profile(driver)
             # Include a trip completed exactly at a paused clock's boundary.
             report = self.assistant.daily_report(
                 driver, str(at.date()), at + pd.Timedelta(microseconds=1)
@@ -831,8 +951,8 @@ class ReplayRuntime:
                         from_label="Район " + order["from_zone"],
                         to_label="Район " + order["to_zone"],
                         fare=row["fare"],
-                        commission=round(row["fare"] * profile.commission_fraction, 2),
-                        estimated_net=row["net_at_completion"],
+                        estimated_net=row["fare"],
+                        gross_revenue=row["fare"],
                         service="Заказ из CSV",
                         payment="Не указан",
                         simulation=True,
@@ -841,7 +961,8 @@ class ReplayRuntime:
             return dict(
                 date=str(at.date()),
                 gross_revenue=report["gross_revenue"],
-                estimated_net=report["estimated_net_after_configured_costs"],
+                estimated_net=report["gross_revenue"],
+                income_basis="gross_revenue",
                 completed_rides=report["completed_rides"],
                 trips=trips,
                 report=report,

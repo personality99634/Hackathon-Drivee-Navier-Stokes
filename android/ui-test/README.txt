@@ -42,7 +42,23 @@ connection settings and finish that isolated test trip before rerunning.
 Building this test APK does not execute this regression: an emulator or device
 and the isolated real API are required.
 
-UI regression checks for APK 1.20:
+UI regression checks:
+  - Waiting-zone, shift-plan, after-dropoff and break results close 5 seconds
+    after their narration ends; the daily report closes after 8 seconds.
+    Recommendation loading, TTS loading and playback are excluded. Smoke
+    watches the real audio button change from loading/Stop to Play or Retry,
+    requires the result to remain open during audio, then checks the 5/8-second
+    interval with tolerance for accessibility polling. TTS failure or manual
+    Stop starts that same interval. Smoke also verifies that manually
+    closing a result cannot let its old timer close a replacement assistant
+    window. Orders, bid quotes and clarification windows have no auto-close.
+    Replay cancels the previous timer; its completion, failure or Stop starts
+    a fresh full interval. Closing the window cancels playback and discards
+    late audio responses. The smart offer's independent 30-second deadline
+    still runs from display and includes narration; it is not changed here.
+  - Order, income and assistant result views show revenue without configured
+    expense or commission rows. Smoke checks visible recommendation text;
+    inspect expanded calculation notes and income rows on the device as well.
   - All assistant banners share the opaque orb and state-specific appearance:
     idle graphite/microphone, listening navy/cyan waveform, acknowledged
     dark teal/three dots with horizontal orb eyes. Check the feed indicator,
@@ -101,8 +117,16 @@ The checks assert rendered views and user actions. They do not parse source text
 or set application state to simulate a successful wake phrase.
 
 Optional playback-control check: add -e audio true.
-The test checks voice controls and the absence of the old question EditText;
-it does not inject microphone audio or claim to test real wake phrase capture.
+This also replays a waiting-zone result three seconds into its post-narration
+interval, observes Stop, presses it, and requires a fresh 5-second interval.
+The old timer must not close replay or its newly started interval. This mode
+requires successful real server TTS; no media callbacks or app state are faked.
+The normal smoke run accepts either completed TTS or its visible Retry state
+as the start of the post-audio interval. It does not force a TTS error, delayed
+download or long recording; verify those cases on a device with a controlled
+connection as well. The test checks voice controls and the absence of the old
+question EditText; it does not inject microphone audio or claim to test real
+wake phrase capture.
 Additional manual smart-offer checks (not covered by the smoke automation):
   - On separate real CSV orders, check each immediate acceptance path: passenger
     price in the details sheet, +30, +50, AI, and the assistant popup's passenger
@@ -151,13 +175,17 @@ Additional manual smart-offer checks (not covered by the smoke automation):
   - Confirm +30/+50 use the passenger price and blue AI uses the server quote.
     Check the displayed state during TTS, microphone connection, listening,
     submission and network failure. With voice enabled and permission granted,
-    confirm microphone capture is ready before smart TTS starts. Speak Accept,
-    a price, and Skip separately while the offer is still being spoken. Each
-    recognized reply must interrupt playback and submit once without a wake
-    phrase; responses after playback must work as well. The deadline stays at
-    the original 20 seconds, including ASR connection and TTS download time.
+    confirm the panel says the order is being announced. Speak Accept, a price,
+    and Skip separately during narration: none may execute or be replayed as a
+    command afterwards. Tapping the voice banner must not bypass narration.
+    After playback, wait for the listening state and repeat the response;
+    it must submit once without a wake phrase. TTS failure must also open reply
+    capture. The deadline remains 30 seconds from display, capped by remaining
+    server TTL; ASR connection and TTS download/playback consume this same time.
   - Verify the AudioRecord input stays open across wake -> smart reply -> wake.
-    During ASR startup, early PCM uses a bounded in-memory queue, not a file;
+    During narration, capture stays warm but recognition is paused and its PCM
+    is discarded. During subsequent ASR startup, early PCM uses a bounded
+    in-memory queue, not a file;
     test a prompt answer while the ASR connection is still being established.
     Retry/expiry must not submit stale audio to the next offer or driver.
     Hardware acoustic echo cancellation and noise suppression are enabled
@@ -173,9 +201,11 @@ Additional manual smart-offer checks (not covered by the smoke automation):
     the microphone; returning to the foreground must not revive an old offer.
   - Check a missing map/retry, long description, narrow screen, keyboard,
     backgrounding and simulation reset. Map loading must not reset the timer.
-These simultaneous-speech and microphone-lifetime checks still require a real
-device. Synthetic SAPI -> Vosk tests verify recognition and conservative command
-parsing; they do not prove phone echo cancellation or acoustic barge-in.
+These narration gating and microphone-lifetime checks still require a real
+device. Local recognition and parser tests do not prove phone audio routing,
+echo suppression or playback-to-listening transitions. Check that narration
+and normal model processing do not show a connection-delay warning; a real
+blocked upload or disconnected server must still expose its failure state.
 
 Grant RECORD_AUDIO before this unattended UI test to avoid the permission dialog:
   .tools\android-sdk\platform-tools\adb.exe shell pm grant ru.drive.demo android.permission.RECORD_AUDIO

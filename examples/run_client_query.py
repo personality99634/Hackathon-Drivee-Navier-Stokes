@@ -28,6 +28,41 @@ def save_json(path, value):
     )
 
 
+def revenue_calculations(engine, driver, origin, at, result):
+    """Reproduce the returned zone ranking without loading another model."""
+    forecast = engine.city.forecast(at, 96)
+    profile = engine.store.profile(driver)
+    rates = engine.market_rates(forecast, profile, at, driver)
+    calculations = []
+    for row in result["alternatives"]:
+        _, minutes = engine.distance(origin, row["zone"], profile)
+        index = max(
+            0,
+            math.ceil(
+                (at + pd.Timedelta(minutes=minutes) - forecast["slots"][0]) / SLOT
+            ),
+        )
+        z = forecast["zones"].index(row["zone"])
+        rate = float(rates[index : index + 4, z].mean())
+        score = rate * (60 - minutes) / 60
+        assert round(score, 2) == row["estimated_revenue_next_hour"]
+        calculations.append(
+            {
+                **row,
+                "income_basis": "gross_revenue",
+                "working_minutes_after_move": round(60 - minutes, 3),
+                "estimated_revenue_per_hour_unrounded": rate,
+                "score_unrounded": score,
+                "forecast_window_start": str(forecast["slots"][index]),
+                "forecast_window_end_exclusive": str(
+                    forecast["slots"][min(index + 3, len(forecast["slots"]) - 1)]
+                    + SLOT
+                ),
+            }
+        )
+    return calculations
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--driver-id", default="23357")
@@ -67,6 +102,7 @@ def main():
         "source_database_modified": False,
         "position_is_assumed": True,
         "initial_zone": zone,
+        "income_basis": "gross_revenue",
         "audio_verified": False,
     }
     save_json(output / "run.json", metadata)
@@ -153,7 +189,7 @@ def main():
                 lambda r: {
                     "zone": r[2],
                     "completed_rides_today": r[3]["rides"],
-                    "costs_confirmed": r[0].costs_confirmed,
+                    "income_basis": "gross_revenue",
                 },
             )
             watch(
@@ -171,8 +207,8 @@ def main():
             watch(
                 engine,
                 "market_rates",
-                "Расчёт доходности районов с учётом водителя",
-                lambda r: {"shape": list(r.shape)},
+                "Расчёт выручки по районам с учётом водителя",
+                lambda r: {"shape": list(r.shape), "income_basis": "gross_revenue"},
             )
             watch(
                 store,
@@ -206,45 +242,18 @@ def main():
                     "candidate_scope": "known numbered zones within travel limit",
                     "top_k": len(result["alternatives"]),
                     "recommended_zone": result["recommended_zone"],
-                    "criterion": "net_per_working_hour * (60 - travel_minutes) / 60 - travel_km * cost_per_km",
+                    "criterion": "revenue_per_working_hour * (60 - travel_minutes) / 60",
+                    "income_basis": "gross_revenue",
                 },
                 "warning": "These are timings of one local example, not a throughput benchmark",
             }
             save_json(output / "processing_trace.json", trace)
-            forecast = engine.city.forecast(at, 96)
             personal_profile = store.profile(driver)
-            rates = engine.market_rates(forecast, personal_profile, at, driver)
-            calculations = []
-            for row in result["alternatives"]:
-                km, minutes = engine.distance(zone, row["zone"], personal_profile)
-                index = max(
-                    0,
-                    math.ceil(
-                        (at + pd.Timedelta(minutes=minutes) - forecast["slots"][0])
-                        / SLOT
-                    ),
-                )
-                z = forecast["zones"].index(row["zone"])
-                rate = float(rates[index : index + 4, z].mean())
-                score = rate * (60 - minutes) / 60 - km * personal_profile.cost_per_km
-                assert round(score, 2) == row["estimated_net_next_hour"]
-                calculations.append(
-                    {
-                        **row,
-                        "working_minutes_after_move": round(60 - minutes, 3),
-                        "move_cost": round(km * personal_profile.cost_per_km, 3),
-                        "estimated_hourly_rate_unrounded": rate,
-                        "score_unrounded": score,
-                        "forecast_window_start": str(forecast["slots"][index]),
-                        "forecast_window_end_exclusive": str(
-                            forecast["slots"][index + 3] + SLOT
-                        ),
-                    }
-                )
+            calculations = revenue_calculations(engine, driver, zone, at, result)
             save_json(
                 output / "calculation.json",
                 {
-                    "costs_confirmed": personal_profile.costs_confirmed,
+                    "income_basis": "gross_revenue",
                     "formula": trace["selection"]["criterion"],
                     "alternatives": calculations,
                 },
@@ -281,7 +290,7 @@ def main():
     )
     best = result["alternatives"][0]
     table = "\n".join(
-        f"  Район {r['zone']}: переезд {r['travel_minutes']} мин, {r['travel_km']} км; расчётный доход за следующий час {r['estimated_net_next_hour']} руб."
+        f"  Район {r['zone']}: переезд {r['travel_minutes']} мин, {r['travel_km']} км; расчётная выручка за следующий час {r['estimated_revenue_next_hour']} руб."
         for r in result["alternatives"]
     )
     warnings = "\n".join("  - " + w for w in result["warnings"])
@@ -292,8 +301,8 @@ def main():
 Начальный район: {zone}, условное положение, выбранное для примера.
 Записи водителя в исходной базе: {json.dumps(original,ensure_ascii=False)}.
 При отсутствии личных поездок сервер использует общую статистику обслуживания.
-Расходы условные: комиссия {personal_profile.commission_fraction*100:g}%, {personal_profile.cost_per_km:g} руб./км,
-порог дохода {personal_profile.minimum_net_per_hour:g} руб./ч. costs_confirmed=false.
+Порог выручки водителя: {personal_profile.minimum_net_per_hour:g} руб./ч.
+Основа всех денежных расчётов: выручка (income_basis=gross_revenue).
 
 КУДА ИДЁТ ЗАПРОС
 Клиент обращается к серверу: POST http://127.0.0.1:8000/me/assistant.
@@ -311,9 +320,9 @@ driver_id={driver}; передавать чужой ID в теле запрос�
 4. Общая нейросеть спроса получает только закрытые интервалы до {at}.
    Возвращается прогноз 96 интервалов по 58 зонам. Модель принятия ставки в этом
    запросе не используется. Новое обучение при запросе не запускается.
-5. Сервер оценивает доходность: спрос, историческая конкуренция, средняя поездка,
-   заданные расходы и личная история, если она есть. Отбирает близкие районы.
-6. Из ожидаемого дохода следующего часа вычитаются время и стоимость переезда.
+5. Сервер оценивает выручку: спрос, историческая конкуренция, средняя цена и время
+   поездки, личная история, если она есть. Отбирает близкие районы.
+6. Ожидаемая выручка следующего часа учитывает оставшееся после переезда время.
    Четвертьчасовые прогнозы берутся начиная с границы после прибытия.
    Итоговый показатель — приближение, а не точная симуляция поездок.
 7. Сохраняется рекомендация {result['recommendation_id']}, возвращается JSON.
@@ -329,7 +338,7 @@ driver_id={driver}; передавать чужой ID в теле запрос�
 
 Текст для клиента с пояснением:
 {"Можно остаться в текущем районе." if result['recommended_zone']==zone else f"Можно переехать в район {best['zone']}: примерно {best['travel_minutes']} минут."}
-Расчётный доход за следующий час: около {best['estimated_net_next_hour']} руб.
+Расчётная выручка за следующий час: около {best['estimated_revenue_next_hour']} руб.
 Число expected_city_orders_next_hour в JSON относится ко всем заказам района,
 а не к количеству поездок, которое выполнит этот водитель.
 
@@ -337,7 +346,7 @@ driver_id={driver}; передавать чужой ID в теле запрос�
 {warnings}
 Расстояния оценены между центрами районов, внутри района подача условно нулевая.
 Точные координаты, дорожные маршруты и пробки не учитываются.
-Все суммы — оценки по условным расходам, а не гарантированный заработок.
+Прогноз выручки — оценка по городским данным, а не гарантированный заработок.
 
 КАК ВЫПОЛНЕН ПРИМЕР
 Реальные обученные веса и копия реального архива. Состояние нового клиента
@@ -363,7 +372,8 @@ run.json — происхождение данных, допущения и ре
             {
                 "output": str(output),
                 "recommended_zone": result["recommended_zone"],
-                "estimated_net_next_hour": best["estimated_net_next_hour"],
+                "estimated_revenue_next_hour": best["estimated_revenue_next_hour"],
+                "income_basis": "gross_revenue",
                 "audio_verified": metadata["audio_verified"],
             },
             ensure_ascii=False,
