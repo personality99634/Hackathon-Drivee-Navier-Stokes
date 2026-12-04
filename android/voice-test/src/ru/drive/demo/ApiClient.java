@@ -19,7 +19,10 @@ final class ApiClient {
     }
     static final class Backend {
         volatile boolean blockStart, holdUpload, holdRetry, processing;
-        volatile boolean recordedAllowed = true, holdAudio, holdSpeechAck;
+        volatile boolean recordedAllowed = true, holdAudio, holdSpeechAck, holdFinishAck;
+        volatile int finishAckFailures;
+        volatile double finishReplyDeadline = Double.NaN;
+        final ConcurrentHashMap<String, JSONObject> finishReceipts = new ConcurrentHashMap<>();
         final ConcurrentLinkedQueue<String> recordedPaths = new ConcurrentLinkedQueue<>();
         final ConcurrentLinkedQueue<JSONObject> recordedBodies = new ConcurrentLinkedQueue<>();
         volatile int setupTimeout, uploadFailures;
@@ -51,6 +54,15 @@ final class ApiClient {
     JSONObject post(String path, JSONObject body) throws Exception {
         backend.recordedPaths.add(path); backend.recordedBodies.add(body);
         if (path.endsWith("speech-start")) while (backend.holdSpeechAck) Thread.sleep(5);
+        if (path.endsWith("speech-finish")) {
+            JSONObject receipt = backend.finishReceipts.computeIfAbsent(body.optString("utterance_id"), id ->
+                    new JSONObject().put("ok", true).put("server_epoch_ms", serverNow())
+                            .put("reply_deadline_epoch_ms", Double.isNaN(backend.finishReplyDeadline)
+                                    ? serverNow()+8000 : backend.finishReplyDeadline));
+            while (backend.holdFinishAck) Thread.sleep(5);
+            if (backend.finishAckFailures-- > 0) throw new SocketTimeoutException("Finish receipt lost");
+            return receipt;
+        }
         return new JSONObject().put("allowed", backend.recordedAllowed);
     }
     void close() { closed = true; }

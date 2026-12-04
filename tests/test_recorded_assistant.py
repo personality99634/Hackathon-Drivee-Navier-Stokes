@@ -57,24 +57,33 @@ def log_rows(svc):
         return list(csv.DictReader(stream))
 
 
+def begin_trip(svc):
+    """Explicit trip setup; shared service fixtures remain on the silent feed."""
+    return svc.perform('accept', '001', run_id=svc.runtime.run_id, event_id='primary-trip')
+
+
 def test_queue_is_not_speech_and_future_never_scored(service):
     svc, timer, model = service
+    begin_trip(svc)
+    timer.seconds = 4
     svc.tick()
-    assert {row[0]['order_id'] for row in model.observed} == {'001'}
+    assert {row[0]['order_id'] for row in model.observed} == {'001', '3'}
     assert log_rows(svc) == []
     queued = svc.poll()['utterances']
     assert len(queued) == 1
     assert len(queued[0]['text'].split()) <= 12
-    timer.seconds = 11
+    timer.seconds = 34
     assert svc.poll()['utterances'] == []
     assert log_rows(svc) == []
 
 
 def test_actual_playback_logged_once_and_never_announce_twice(service):
     svc, timer, model = service
+    begin_trip(svc)
+    timer.seconds = 4
     svc.tick()
     identity = svc.poll()['utterances'][0]['utterance_id']
-    timer.seconds = .1
+    timer.seconds = 4.1
     instant = svc.wall_ms()
     assert svc.speech_ready(identity)['allowed']
     svc.speech_start(identity, instant)
@@ -117,6 +126,7 @@ def test_stale_ordinal_never_selects_replacement(service):
 
 def test_smart_ttl_not_extended_by_speech(service):
     svc, timer, _ = service
+    begin_trip(svc)
     timer.seconds = 10
     svc.tick()
     notice = svc.poll()['utterances'][0]
@@ -223,11 +233,14 @@ def test_false_negative_never_mutates(service):
 
 def test_spoken_late_is_logged_even_if_invalid(service):
     svc, timer, _ = service
+    begin_trip(svc)
+    timer.seconds = 4
     svc.tick()
     identity = svc.poll()['utterances'][0]['utterance_id']
-    timer.seconds = 11
+    timer.seconds = 34.1
     assert not svc.speech_ready(identity)['allowed']
     svc.speech_start(identity, svc.wall_ms())
+    svc.speech_finish(identity)
     assert len(log_rows(svc)) == 1
 
 
@@ -283,6 +296,8 @@ def test_complete_refers_to_accepted_order_after_feed_disappears(service):
 
 def test_decoded_reply_cannot_escape_original_notification_ttl(service):
     svc, timer, _ = service
+    begin_trip(svc)
+    initial_actions = svc.runtime.actions()
     timer.seconds = 10
     svc.tick()
     identity = svc.poll()['utterances'][0]['utterance_id']
@@ -290,7 +305,7 @@ def test_decoded_reply_cannot_escape_original_notification_ttl(service):
     timer.seconds = 34.1
     svc.capture('late-reply', 'бери', 'бери', svc.wall_ms(), reply_utterance_id=identity)
     # The same order still exists in the later feed, but its original notice expired.
-    response = svc.command({'speech_event_id': 'late-reply',
-                            'context': {'run_id': svc.runtime.run_id, 'selected_order_id': '3'}})
-    assert svc.runtime.actions() == []
-    assert 'Уточните' in response['text']
+    with pytest.raises(RecordedShiftError, match='закрыто|заменено'):
+        svc.command({'speech_event_id': 'late-reply',
+                     'context': {'run_id': svc.runtime.run_id, 'selected_order_id': '3'}})
+    assert svc.runtime.actions() == initial_actions

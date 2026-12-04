@@ -100,7 +100,7 @@ def test_creation_exactly_at_60_seconds_is_inclusive_but_half_second_later_is_no
 
 
 @pytest.mark.parametrize(
-    "reason", ["disabled", "unprofitable", "skipped", "claimed", "late"]
+    "reason", ["disabled", "skipped", "claimed", "late"]
 )
 def test_skip_finishes_when_notification_is_ineligible_without_new_dedup_rows(
     replay, reason
@@ -108,13 +108,6 @@ def test_skip_finishes_when_notification_is_ineligible_without_new_dedup_rows(
     rt = begin(replay, remaining=59 if reason == "late" else 240)
     if reason == "disabled":
         post(replay, "/demo/notifications", {"enabled": False})
-    elif reason == "unprofitable":
-        rt.store.update_profile(
-            "23357",
-            rt.store.profile("23357").model_copy(
-                update={"minimum_net_per_hour": 100000}
-            ),
-        )
     elif reason == "skipped":
         rt = begin(replay)
         respond(replay, poll(replay)["offer"], {"action": "skip"})
@@ -163,7 +156,7 @@ def test_skip_rejects_other_driver_stale_order_and_out_of_bounds_without_mutatio
     assert rt.store.rows("SELECT COUNT(*) n FROM demo_smart_offers")[0]["n"] == 0
 
 
-def test_search_accounts_for_pickup_history_change_without_future_leak_or_dedup(
+def test_search_does_not_wait_for_profitable_pickup_history_or_create_dedup_rows(
     tmp_path,
 ):
     source = Store(tmp_path / "source.sqlite3")
@@ -218,10 +211,13 @@ def test_search_accounts_for_pickup_history_change_without_future_leak_or_dedup(
         _due=ReplayRuntime._due,
         _state=lambda _: {"zone": "1"},
         active_order=lambda _: current,
+        assistant=SimpleNamespace(distances={}),
     )
     rt._card = lambda *args, **kwargs: ReplayRuntime._card(rt, *args, **kwargs)
     offers = SmartOffers(rt)
-    assert offers.next_offer_at("23357", current) == timestamp(DAY + "12:08:30")
+    # Proximity is already valid at 180 seconds; profitability need not improve
+    # after another archived pickup completes at 12:08:30.
+    assert offers.next_offer_at("23357", current) == timestamp(DAY + "12:07:00")
     assert rt._at() == timestamp(DAY + "12:00:00")
     assert offers.pending == {}
     assert store.rows("SELECT COUNT(*) n FROM demo_smart_offers")[0]["n"] == 0

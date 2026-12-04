@@ -151,8 +151,12 @@ public final class MainActivity extends Activity {
         voice = new VoiceController(this, handler, new VoiceController.Listener() {
             @Override public void onState(String state, String heard, boolean wakeDetected) {
                 if (recordedSessionFinished()) return;
+                if (smartDialog != null && !canShowSmartOffer(smartOffer)) { closeSmartOffer(); return; }
+                boolean passiveRecordedReply = isRecorded() && smartDialog != null
+                        && RecordedReplyBinding.passiveListening(voice.isReplyFor(recordedPopupReplyContext()), state, heard, smartHeardText);
                 if (isRecorded() && recordedSpeech != null && !recordedSpeech.busy())
-                    recordedSpeech.setAllowed(!recordedCommandPending && !state.equals("listening") && !state.equals("processing") && !state.equals("checking_wake"));
+                    recordedSpeech.setAllowed(!recordedCommandPending && (passiveRecordedReply
+                            || !state.equals("listening") && !state.equals("processing") && !state.equals("checking_wake")));
                 // Recognition is paused for narration and recommendation requests.
                 // A late transport callback must not replace their actual status.
                 if (smartDialog != null && isSmartNarrating()) { showSmartNarrating(); return; }
@@ -181,7 +185,7 @@ public final class MainActivity extends Activity {
                 if (smartDialog != null) {
                     if (!heard.isEmpty()) smartHeardText = heard;
                     if (state.equals("waiting_wake") || state.equals("timeout") || state.equals("clarify") || state.equals("no_speech")) smartHeardText = "";
-                    if (isRecorded() && voiceUiContext == null && (state.equals("listening") || state.equals("processing") || state.equals("checking_wake")))
+                    if (isRecorded() && !passiveRecordedReply && voiceUiContext == null && (state.equals("listening") || state.equals("processing") || state.equals("checking_wake")))
                         voiceUiContext = captureVoiceUiContext();
                     tryStartSmartSpeech();
                     if (!smartSubmitting && smartPriceDialog == null) {
@@ -232,6 +236,7 @@ public final class MainActivity extends Activity {
             }
             @Override public void onCommand(String command) { onCommand(command, new JSONObject()); }
             @Override public void onCommand(String command, JSONObject response) {
+                if (smartDialog != null && !canShowSmartOffer(smartOffer)) { closeSmartOffer(); return; }
                 if (isRecorded()) { submitRecordedCommand(command, "voice", response.optString("speech_event_id"), null); return; }
                 if (smartDialog != null) {
                     if (!isSmartNarrating() && smartPriceDialog == null) submitSmartReply(obj("text", command));
@@ -258,6 +263,16 @@ public final class MainActivity extends Activity {
             @Override public void onError(Exception error) {
                 if (smartDialog != null && isSmartNarrating()) { showSmartNarrating(); return; }
                 if (smartDialog == null && (voiceBusy || audioPending || player != null)) return;
+                if (isRecorded() && smartDialog == null && error instanceof PcmTransport.ExpiredException) {
+                    // A feed's short answer window ended normally. Retire its
+                    // selection immediately, without a network-error retry pause.
+                    recordedReplyId = ""; recordedReplyDeadline = 0; voiceUiContext = null;
+                    listeningForQuestion = false; heardText = "";
+                    voiceFailures = 0; voiceRetryNotBefore = 0;
+                    voiceState = "Скажите «Эй, драйви»"; updateVoiceViews();
+                    recordedSpeech.setAllowed(!recordedCommandPending && orderDialog == null && smartPriceDialog == null);
+                    ensureVoiceStarted(false); return;
+                }
                 int status = error instanceof ApiClient.ApiException ? ((ApiClient.ApiException)error).status : 0;
                 if (isRecorded() && status == 409) {
                     // Recorded offers can disappear between the last poll and ASR setup.
@@ -309,15 +324,25 @@ public final class MainActivity extends Activity {
             }
             @Override public void finished(RecordedPlaybackQueue.Item item) {
                 if (!isRecorded() || api == null || !visible || recordedSessionFinished()) return;
+                if ("feed".equals(item.source)) return;
+                if ("notification".equals(item.source) && (smartDialog == null || !canShowSmartOffer(smartOffer))) return;
                 boolean matchesPopup = RecordedReplyBinding.matches(item.id, smartOffer != null,
                         smartOffer == null ? "" : smartOffer.optString("utterance_id"));
                 if (item.opensReply && nextTripOrder() == null && item.replyDeadline > api.serverNow() && matchesPopup) {
-                    recordedReplyId = item.id; recordedReplyDeadline = item.replyDeadline;
+                    // Audio acknowledgements keep their utterance identity. The
+                    // visible CSV notice has its own reply context, even when silent.
+                    recordedReplyId = smartOffer == null ? item.id : recordedPopupReplyContext();
+                    recordedReplyDeadline = smartOffer == null ? item.replyDeadline
+                            : Math.min(item.replyDeadline, recordedPopupReplyDeadline());
                 }
                 ensureVoiceStarted(false);
             }
             @Override public void failed(String message) { if (visible && isRecorded()) toast(message); }
         });
+        // Ordinary feed recommendations stay silent. A live nearby notification
+        // owns its own popup/audio context; explicit requested answers also play.
+        recordedSpeech.setFeedAllowed(false);
+        recordedSpeech.setNotificationsAllowed(false);
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         root = new FrameLayout(this);
@@ -490,11 +515,49 @@ public final class MainActivity extends Activity {
 
     private void synchronizeQueuedSmart() {
         boolean reserved = nextTripOrder() != null;
-        if (isRecorded()) recordedSpeech.setOffersAllowed(!reserved);
+        boolean popupAllowed = canShowSmartOffer(smartOffer);
+        if (isRecorded()) {
+            recordedSpeech.setOffersAllowed(!reserved);
+            recordedSpeech.setNotificationUtterance(popupAllowed && smartDialog != null
+                    ? ConnectionIdentity.clean(smartOffer.optString("utterance_id")) : "");
+            recordedSpeech.setNotificationsAllowed(popupAllowed && smartDialog != null);
+        }
+        if (!popupAllowed && smartDialog != null) closeSmartOffer();
         if (reserved) {
+            if (!recordedReplyId.isEmpty()) voice.pauseRecognition();
             recordedReplyId = ""; recordedReplyDeadline = 0;
             if (smartDialog != null) closeSmartOffer();
         }
+    }
+
+    private boolean canShowSmartOffer(JSONObject offer) {
+        JSONObject order = offer == null ? null : offer.optJSONObject("order");
+        if (order == null || ConnectionIdentity.clean(order.optString("order_id")).isEmpty()
+                || ConnectionIdentity.clean(offer.optString("id")).isEmpty()
+                || !session.optString("run_id").equals(offer.optString("run_id"))) return false;
+        double ttl = offer.optDouble("ttl_seconds", 0);
+        if (!Double.isFinite(ttl) || ttl <= 0) return false;
+        if (isRecorded() && (api == null || !Double.isFinite(api.serverNow()) || !Double.isFinite(offer.optDouble("expires_epoch_ms", Double.NaN))
+                || offer.optDouble("expires_epoch_ms", 0) <= api.serverNow())) return false;
+        JSONObject active = currentTripOrder();
+        boolean unobstructed = drawer == null && currentSheet == null && orderDetailsDialog == null && orderDialog == null
+                && (connectionDialog == null || !connectionDialog.isShowing());
+        boolean tripVisible = unobstructed && activeTripView != null && screen == activeTripView && activeTripView.getParent() == root;
+        boolean feedVisible = unobstructed && tab == 0 && renderedTab == 0 && screen != null
+                && screen != activeTripView && screen.getParent() == root;
+        String kind = offer.optString("context_kind");
+        String origin = "trip".equals(kind) ? active == null ? "" : active.optString("to_zone") : session.optString("zone");
+        // The current modal may show its own in-flight response. Pending work
+        // suppresses new offers, without dismissing this retryable request.
+        boolean currentSubmitting = smartDialog != null && smartOffer == offer && (smartSubmitting || recordedCommandPending);
+        return visible && connected && notificationsEnabled() && !recordedSessionFinished()
+                && !orderSubmitting && !tripSkipping && !zoneUpdating && !notificationsUpdating
+                && ((!voiceUiPending && !recordedCommandPending) || currentSubmitting)
+                && SmartOfferPolicy.canShow(tripScreenState, tripVisible, feedVisible,
+                    session.optString("status"), session.optString("active_order_id"),
+                    active == null ? "" : active.optString("status"),
+                    active == null ? "" : active.optString("order_id"), nextTripOrder() != null,
+                    kind, offer.optString("current_order_id"), offer.optString("origin_zone"), origin);
     }
 
     /** Active-trip state must not wait behind full feed or income refreshes. */
@@ -647,12 +710,13 @@ public final class MainActivity extends Activity {
                     synchronizeQueuedSmart();
                     saveTripCache(); updateActiveTrip(); updateOrderDetails();
                     JSONObject offer = response.optJSONObject("offer");
-                    if (!notificationsEnabled() || offer == null || nextTripOrder() != null) {
+                    if (!canShowSmartOffer(offer)) {
                         if (smartDialog != null) closeSmartOffer();
                         return;
                     }
                     if (!offer.optString("run_id").equals(session.optString("run_id"))) return;
                     if (smartOffer != null && smartOffer.optString("id").equals(offer.optString("id"))) {
+                        smartOffer = offer;
                         smartDeadline = Math.min(smartDeadline, SystemClock.elapsedRealtime() + (long)(offer.optDouble("ttl_seconds") * 1000));
                     } else if (!offer.optString("id").equals(preferences.getString("last_smart_offer", ""))) {
                         showSmartOffer(offer);
@@ -720,7 +784,8 @@ public final class MainActivity extends Activity {
             finishRecordedSession(playbackState);
             if (recordedSessionFinished() || recordedCommandPending) return;
             synchronizeQueuedSmart();
-            JSONObject offer = nextTripOrder() == null ? result.optJSONObject("smart_offer") : null;
+            JSONObject offer = result.optJSONObject("smart_offer");
+            if (!canShowSmartOffer(offer)) offer = null;
             if (offer == null) {
                 if (smartDialog != null && !recordedCommandPending) closeSmartOffer();
             } else if (smartOffer != null && smartOffer.optString("id").equals(offer.optString("id"))) {
@@ -731,6 +796,7 @@ public final class MainActivity extends Activity {
                     && voiceUiContext == null && !offer.optString("id").equals(preferences.getString("last_smart_offer", ""))) {
                 showSmartOffer(offer);
             }
+            synchronizeQueuedSmart();
             recordedSpeech.setAllowed(!recordedCommandPending && voiceUiContext == null && orderDialog == null && smartPriceDialog == null);
             recordedSpeech.update(client, result);
             if (playbackState == null || !"running".equals(playbackState.optString("status"))) {
@@ -760,7 +826,7 @@ public final class MainActivity extends Activity {
         final UiVoiceContext captured = voiceUiContext == null ? captureVoiceUiContext() : voiceUiContext;
         boolean recordedReply = "voice".equals(source) && RecordedReplyBinding.canReply(recordedReplyId,
                 recordedReplyDeadline, client.serverNow(), smartOffer != null,
-                smartOffer == null ? "" : smartOffer.optString("utterance_id"));
+                recordedPopupReplyContext());
         if ("voice".equals(source) && !recordedReply && (!captured.matchesRecorded() || !captured.guard.consume())) {
             voiceUiContext = null;
             toast("Экран или поездка изменились. Повторите команду.");
@@ -789,7 +855,9 @@ public final class MainActivity extends Activity {
             if (smartOrder != null) put(context, "selected_order_id", smartOrder.optString("order_id"));
         }
         if (recordedReply) {
-            put(context, "reply_utterance_id", recordedReplyId);
+            boolean notificationContext = smartOffer != null && recordedReplyId.equals(
+                    ConnectionIdentity.clean(smartOffer.optString("reply_context_id")));
+            put(context, notificationContext ? "reply_context_id" : "reply_utterance_id", recordedReplyId);
             put(context, "selected_order_id", JSONObject.NULL);
         }
         JSONObject request = obj("text", text, "source", source, "context", context);
@@ -868,6 +936,7 @@ public final class MainActivity extends Activity {
     private final Runnable smartTick = new Runnable() {
         @Override public void run() {
             if (smartDialog == null) return;
+            if (!canShowSmartOffer(smartOffer)) { closeSmartOffer(); return; }
             long remaining = Math.max(0, smartDeadline - SystemClock.elapsedRealtime());
             if (remaining == 0) { closeSmartOffer(); return; }
             if (smartTimer != null) {
@@ -879,13 +948,13 @@ public final class MainActivity extends Activity {
     };
 
     private void showSmartOffer(JSONObject offer) {
-        if (nextTripOrder() != null || recordedSessionFinished()) return;
+        if (!canShowSmartOffer(offer)) return;
         JSONObject order = offer.optJSONObject("order");
         if (order == null || offer.optDouble("ttl_seconds") <= 0) return;
         closeSmartOffer();
         if (orderDialog != null) orderDialog.dismiss();
         closeOrderDetails();
-        dismissSheet(); holdVoice("Озвучиваю заказ • ответьте после озвучки");
+        dismissSheet(); holdVoice(isRecorded() ? "Готовим голосовой ответ" : "Озвучиваю заказ • ответьте после озвучки");
         smartOffer = offer; smartSubmitting = false; smartHeardText = "";
         if (isRecorded()) { recordedReplyId = ""; recordedReplyDeadline = 0; voiceUiContext = null; }
         preferences.edit().putString("last_smart_offer", offer.optString("id")).apply();
@@ -925,7 +994,8 @@ public final class MainActivity extends Activity {
             voice.pauseRecognition(); startSmartListening();
         });
         smartActions.addView(smartVoicePanel, new LinearLayout.LayoutParams(-1, -2));
-        setSmartVoiceState("Озвучиваю заказ", "После озвучки можно ответить голосом", false);
+        setSmartVoiceState(isRecorded() ? "Готовим голосовой канал" : "Озвучиваю заказ",
+                isRecorded() ? "Можно выбрать действие кнопкой" : "После озвучки можно ответить голосом", false);
 
         LinearLayout bids = row();
         LinearLayout.LayoutParams bidsParams = new LinearLayout.LayoutParams(-1, -2); bidsParams.topMargin = dp(8);
@@ -970,6 +1040,8 @@ public final class MainActivity extends Activity {
         wrapper.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
         handler.post(smartTick);
         if (isRecorded()) {
+            recordedSpeech.setNotificationUtterance(ConnectionIdentity.clean(offer.optString("utterance_id")));
+            recordedSpeech.setNotificationsAllowed(true);
             smartDeadline = SystemClock.elapsedRealtime() + (long)Math.max(0,
                     Math.min(SMART_OFFER_MILLIS, offer.optDouble("expires_epoch_ms", api.serverNow()) - api.serverNow()));
             voiceBusy = recordedSpeech.busy();
@@ -1101,16 +1173,32 @@ public final class MainActivity extends Activity {
             setSmartVoiceState("Микрофон недоступен", "Освободите микрофон. Пока доступны кнопки.", false);
         else if (voice.isReplyFor(isRecorded() ? recordedReplyId : smartOffer.optString("id")) && voice.isMicrophoneReady())
             setSmartVoiceState("Слушаю вас", smartHeardText.isEmpty() ? "Произнесите запрос" : "Вы говорите: «" + smartHeardText + "»", true);
+        else if (isRecorded() && !ConnectionIdentity.clean(smartOffer.optString("reply_context_id")).isEmpty()
+                && recordedPopupReplyDeadline() > api.serverNow())
+            setSmartVoiceState("Готовим голосовой канал", "Скажите «Бери», «Ставь 200» или «Пропустить»", false);
         else if (isRecorded()) setSmartVoiceState("Эй, драйви", "Скажите «Эй, драйви» или нажмите кнопку", false);
     }
 
+    private String recordedPopupReplyContext() {
+        if (!canShowSmartOffer(smartOffer) || !session.optString("run_id").equals(smartOffer.optString("run_id"))) return "";
+        return RecordedReplyBinding.contextId(smartOffer.optString("reply_context_id"), smartOffer.optString("utterance_id"));
+    }
+
+    private double recordedPopupReplyDeadline() {
+        if (smartDialog == null || !canShowSmartOffer(smartOffer) || api == null) return 0;
+        return RecordedReplyBinding.popupDeadline(session.optString("run_id"), smartOffer.optString("run_id"),
+                smartOffer.optDouble("expires_epoch_ms", Double.NaN), api.serverNow(),
+                smartDeadline - SystemClock.elapsedRealtime());
+    }
+
     private boolean isCurrentSmartOffer(String id) {
-        return smartDialog != null && smartOffer != null && smartOffer.optString("id").equals(id)
+        return canShowSmartOffer(smartOffer) && smartDialog != null && smartOffer.optString("id").equals(id)
                 && SystemClock.elapsedRealtime() < smartDeadline;
     }
 
     private void startSmartListening() {
         if (smartDialog == null || smartOffer == null || smartSubmitting || smartPriceDialog != null || !visible) return;
+        if (!canShowSmartOffer(smartOffer)) { closeSmartOffer(); return; }
         if (isRecorded()) { ensureVoiceStarted(false); return; }
         if (isSmartNarrating()) { showSmartNarrating(); return; }
         if (!voiceEnabled || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -1136,7 +1224,9 @@ public final class MainActivity extends Activity {
         smartSubmitting = true; stateRevision++;
         closeSmartPriceDialog(); stopSpeechPlayback(); voice.pauseRecognition();
         String id = smartOffer.optString("id"), runId = smartOffer.optString("run_id"); ApiClient client = api;
-        TripTrace trace = tripTrace("smart_reply", session.optString("active_order_id"));
+        final JSONObject offeredOrder = smartOffer.optJSONObject("order");
+        String activeId = ConnectionIdentity.clean(session.optString("active_order_id"));
+        TripTrace trace = tripTrace("smart_reply", activeId.isEmpty() ? offeredOrder.optString("order_id") : activeId);
         setSmartControlsEnabled(smartActions, false);
         if (smartVoicePanel != null) smartVoicePanel.setState("Запрос принят", smartReplyCaption(reply), SmartVoiceView.State.ACCEPTED);
         actionWork(trace, () -> client.traced(trace).post("/demo/smart-offer/" + id + "/respond", reply), result -> {
@@ -1151,6 +1241,25 @@ public final class MainActivity extends Activity {
                 return;
             }
             if (smartOffer != null && smartOffer.optString("id").equals(id)) closeSmartOffer();
+            if ("accepted".equals(result.optString("status"))) {
+                // Feed smart acceptance opens the same locked trip screen as a
+                // normal card. A trip-context reply still uses the queued path.
+                pendingTripTrace = trace; tripScreenState.beginMutation();
+                if (!applyTripSnapshot(result.optJSONObject("trip_snapshot"), runId)) {
+                    JSONObject accepted = result.optJSONObject("order");
+                    if (accepted == null) accepted = offeredOrder;
+                    try { pendingTripOrder = new JSONObject(accepted.toString()); }
+                    catch (Exception ignored) { pendingTripOrder = accepted; }
+                    String acceptedId = result.optString("order_id", offeredOrder.optString("order_id"));
+                    put(pendingTripOrder, "order_id", acceptedId); put(pendingTripOrder, "status", "accepted");
+                    put(pendingTripOrder, "offered_price", result.optDouble("accepted_price", offeredOrder.optDouble("offered_price")));
+                    put(session, "status", "on_trip"); put(session, "active_order_id", acceptedId);
+                    queuedOrder = null; saveTripCache(); render(); refreshTrip();
+                }
+                resumeVoice(); toast("Заказ принят в демонстрации");
+                markTripFrame(trace, "response_shown");
+                return;
+            }
             if (result.optJSONObject("queued_order") != null) queuedOrder = result.optJSONObject("queued_order");
             synchronizeQueuedSmart();
             saveTripCache(); updateActiveTrip();
@@ -1193,12 +1302,20 @@ public final class MainActivity extends Activity {
 
     private void closeSmartOffer() {
         handler.removeCallbacks(smartTick);
+        boolean hadContext = smartOffer != null || smartDialog != null;
         Dialog previous = smartDialog; smartDialog = null; smartOffer = null; smartSubmitting = false;
         closeSmartPriceDialog();
         smartVoicePanel = null; smartTimer = null; smartActions = null; smartMap = null; smartMapStatus = null;
-        if (previous != null) {
+        if (hadContext) {
             if (isRecorded()) { recordedReplyId = ""; recordedReplyDeadline = 0; }
-            voice.pauseRecognition(); stopSpeechPlayback(); previous.dismiss(); resumeVoice();
+            voiceUiContext = null;
+            voice.pauseRecognition(); stopSpeechPlayback();
+            if (isRecorded()) {
+                recordedSpeech.setNotificationUtterance("");
+                recordedSpeech.setNotificationsAllowed(false);
+            }
+            if (previous != null) previous.dismiss();
+            resumeVoice();
         }
     }
 
@@ -1216,6 +1333,7 @@ public final class MainActivity extends Activity {
     }
 
     private void render() {
+        synchronizeQueuedSmart();
         if (tripScreenState.isLocked()) { renderActiveTrip(); return; }
         activeTripView = null;
         int previousScroll = renderedTab == tab && contentScroll != null ? contentScroll.getScrollY() : 0;
@@ -1341,6 +1459,7 @@ public final class MainActivity extends Activity {
             root.addView(screen, new FrameLayout.LayoutParams(-1, -1));
         }
         updateActiveTrip(); updateVoiceViews();
+        synchronizeQueuedSmart();
     }
 
     private void updateActiveTrip() {
@@ -1463,13 +1582,12 @@ public final class MainActivity extends Activity {
         TextView pickupAddress = text(order.optString("from_label", "Район " + order.optString("from_zone")), 17, TEXT, true);
         pickupAddress.setContentDescription("Точка А: " + pickupAddress.getText()); pickupAddress.setLineSpacing(dp(2), 1);
         routeHeader.addView(pickupAddress, new LinearLayout.LayoutParams(stackedHeader ? -1 : 0, -2, stackedHeader ? 0 : 1));
-        if (accepted || order.optBoolean("profitable")) {
-            TextView badge = text(accepted ? "В поездке" : "Выгодный", 11, CARD, true);
-            badge.setPadding(dp(8), dp(5), dp(8), dp(5)); badge.setBackground(background(accepted ? BUSY_SWITCH : FREE_SWITCH, 6, 0));
+        LinearLayout badges = orderBadges(order);
+        if (badges.getChildCount() > 0) {
             LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(-2, -2);
             badgeParams.gravity = stackedHeader ? Gravity.END : Gravity.TOP;
             badgeParams.leftMargin = stackedHeader ? 0 : dp(6); badgeParams.topMargin = stackedHeader ? dp(6) : 0;
-            routeHeader.addView(badge, badgeParams);
+            routeHeader.addView(badges, badgeParams);
         }
         details.addView(routeHeader, new LinearLayout.LayoutParams(-1, -2));
         TextView dropoffAddress = text(order.optString("to_label", "Район " + order.optString("to_zone")), 16, TEXT, false);
@@ -1500,6 +1618,23 @@ public final class MainActivity extends Activity {
         Icon more = new Icon("more", ORDER_DOTS);
         LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(dp(16), dp(30)); moreParams.gravity = Gravity.CENTER_VERTICAL;
         card.addView(more, moreParams);
+    }
+
+    private LinearLayout orderBadges(JSONObject order) {
+        LinearLayout badges = column(); badges.setGravity(Gravity.END);
+        String[] labels = SmartOfferPolicy.badges(order.optString("status"),
+                SmartOfferPolicy.profitable(order.opt("profitable")), order.optBoolean("is_smart_notification"));
+        for (String label : labels) {
+            boolean smart = "Смарт".equals(label);
+            int color = smart ? ORDER_AI : "В поездке".equals(label) ? BUSY_SWITCH : FREE_SWITCH;
+            TextView badge = text(label, 11, CARD, true);
+            badge.setPadding(dp(8), dp(5), dp(8), dp(5)); badge.setBackground(background(color, 6, 0));
+            badge.setContentDescription(smart ? "Заказ из смарт-уведомления" : label);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
+            if (badges.getChildCount() > 0) params.topMargin = dp(4);
+            badges.addView(badge, params);
+        }
+        return badges;
     }
 
     /** Displayed age comes from the shared simulation clock, never from the phone clock. */
@@ -1727,10 +1862,9 @@ public final class MainActivity extends Activity {
         if (smart) amount.setId(R.id.smart_passenger_price);
         amount.setText(fare); amount.setContentDescription((accepted ? "Принятая цена " : "Цена пассажира ") + price);
         priceRow.addView(amount, new LinearLayout.LayoutParams(0, -2, 1));
-        if (!smart && (accepted || order.optBoolean("profitable"))) {
-            TextView badge = text("queued".equals(order.optString("status")) ? "Следующий" : accepted ? "В поездке" : "Выгодный", 11, CARD, true);
-            badge.setPadding(dp(8), dp(5), dp(8), dp(5)); badge.setBackground(background(accepted ? BUSY_SWITCH : FREE_SWITCH, 6, 0));
-            LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(-2, -2); badgeParams.leftMargin = dp(6); priceRow.addView(badge, badgeParams);
+        LinearLayout badges = orderBadges(order);
+        if (badges.getChildCount() > 0) {
+            LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(-2, -2); badgeParams.leftMargin = dp(6); priceRow.addView(badges, badgeParams);
         }
         String comment = order.isNull("description") ? "" : order.optString("description");
         if (comment.trim().isEmpty()) comment = order.isNull("comment") ? "" : order.optString("comment");
@@ -1739,6 +1873,20 @@ public final class MainActivity extends Activity {
             note.setPadding(0, dp(12), 0, 0); note.setLineSpacing(dp(2), 1);
             summary.addView(note, new LinearLayout.LayoutParams(-1, -2));
         }
+        appendProfitabilitySummary(summary, order);
+    }
+
+    private void appendProfitabilitySummary(LinearLayout summary, JSONObject order) {
+        JSONObject prediction = order.optJSONObject("profitability");
+        if (prediction == null) return;
+        ProfitabilityPresentation presentation = ProfitabilityPresentation.from(
+                !prediction.has("profitability_known") || prediction.optBoolean("profitability_known"),
+                prediction.optDouble("probability", Double.NaN),
+                prediction.optDouble("estimated_gross_per_hour", Double.NaN));
+        TextView estimate = text(presentation.text, 12, MUTED, false);
+        estimate.setPadding(0, dp(8), 0, 0); estimate.setLineSpacing(dp(2), 1);
+        estimate.setContentDescription(presentation.accessibility);
+        summary.addView(estimate, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private void detailRoute(LinearLayout parent, String letter, String address, int color, boolean bold) {
@@ -2269,6 +2417,7 @@ public final class MainActivity extends Activity {
 
     private void ensureVoiceStarted(boolean allowInitialPermission) {
         if (recordedSessionFinished()) { voice.stop(); return; }
+        if (smartDialog != null && !canShowSmartOffer(smartOffer)) { closeSmartOffer(); return; }
         if (smartDialog != null && !isRecorded()) return;
         if (!visible || !connected || api == null || !voiceEnabled || voiceBusy || audioPending || player != null || orderDialog != null) return;
         if (isRecorded() && (recordedCommandPending || recordedSpeech.busy() || smartPriceDialog != null)) return;
@@ -2286,9 +2435,16 @@ public final class MainActivity extends Activity {
             if (allowInitialPermission && !permissionPrompted && !preferences.getBoolean("microphone_requested", false)) requestMicrophone();
             return;
         }
+        if (isRecorded() && smartDialog != null && smartOffer != null
+                && !ConnectionIdentity.clean(smartOffer.optString("reply_context_id")).isEmpty()) {
+            // Only the explicit server-authorized notification context may open
+            // a silent reply channel. Old servers still wait for finished audio.
+            recordedReplyDeadline = recordedPopupReplyDeadline();
+            recordedReplyId = recordedReplyDeadline > api.serverNow() ? recordedPopupReplyContext() : "";
+        }
         if (isRecorded() && !recordedReplyId.isEmpty() && recordedReplyDeadline > api.serverNow()) {
             if (!RecordedReplyBinding.matches(recordedReplyId, smartOffer != null,
-                    smartOffer == null ? "" : smartOffer.optString("utterance_id"))) {
+                    recordedPopupReplyContext())) {
                 recordedReplyId = ""; recordedReplyDeadline = 0;
                 voice.start(api); showSmartListeningReady(); return;
             }

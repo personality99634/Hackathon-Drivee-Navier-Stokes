@@ -27,7 +27,7 @@ def main() -> None:
         if not path.is_file():
             raise SystemExit(f"Missing {path}")
     BUILD.mkdir(parents=True, exist_ok=True)
-    sources = [SOURCE, *sorted((HERE / "src").rglob("*.java"))]
+    sources = [SOURCE, SOURCE.parent / "SmartOfferPolicy.java", *sorted((HERE / "src").rglob("*.java"))]
     subprocess.run(
         [str(javac), "-encoding", "UTF-8", "--release", "8", "-d", str(BUILD),
          *(str(path) for path in sources)],
@@ -35,6 +35,10 @@ def main() -> None:
     )
     subprocess.run(
         [str(java), "-ea", "-cp", str(BUILD), "ru.drive.demo.TripScreenStateTest"],
+        cwd=ROOT, check=True,
+    )
+    subprocess.run(
+        [str(java), "-ea", "-cp", str(BUILD), "ru.drive.demo.SmartOfferPolicyTest"],
         cwd=ROOT, check=True,
     )
 

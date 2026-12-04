@@ -70,26 +70,26 @@ def _target(command, context):
                    if not selector.get("profitable") or item.profitable]
         index = selector.get("index")
         if not isinstance(index, int) or isinstance(index, bool) or not 1 <= index <= len(visible):
-            raise Unavailable("Такого номера в показанном списке нет. Уточните заказ.")
+            raise Unavailable("Такого номера нет. Уточните заказ.")
         return visible[index - 1].order_id
     if kind == "next":
         if context.queued_order_id:
             return context.queued_order_id
-        raise Unavailable("Следующего принятого заказа пока нет.")
+        raise Unavailable("Следующего заказа нет.")
     if kind == "current":
         if context.screen in {"details", "assistant"} and context.selected_order_id:
             return context.selected_order_id
         if context.screen == "trip" and context.current_order_id:
             return context.current_order_id
-        raise Unavailable("Уточните номер заказа в ленте или откройте его карточку.")
+        raise Unavailable("Назовите номер заказа.")
     if kind == "id":
         order_id = str(selector.get("order_id") or "")
         known = {item.order_id for item in context.orders}
         known.update((context.selected_order_id, context.current_order_id, context.queued_order_id))
         if order_id and order_id in known:
             return order_id
-        raise Unavailable("Этого заказа нет на открытом экране. Уточните заказ.")
-    raise Unavailable("Уточните, с каким заказом выполнить действие.")
+        raise Unavailable("Заказа на экране нет. Уточните номер.")
+    raise Unavailable("Уточните заказ.")
 
 
 class UiCommandPlanner:
@@ -173,7 +173,7 @@ class UiCommandPlanner:
                 result = _clarify(str(exc))
             except sqlite3.Error:
                 LOG.warning("Voice UI context temporarily unavailable", exc_info=True)
-                result = _clarify("Не удалось проверить экран. Повторите команду.",
+                result = _clarify("Экран недоступен. Повторите команду.",
                                   reason="temporarily_unavailable")
         result = {"order_id": None, "price": None, "price_mode": None,
                   "tab": None, "direction": None, "enabled": None,
@@ -191,14 +191,14 @@ class UiCommandPlanner:
     def _validate(self, driver, context, command):
         runtime = self.runtime
         if not hasattr(runtime, "engine"):
-            raise Unavailable("Управление голосом доступно в городской симуляции.")
+            raise Unavailable("Выберите городскую симуляцию для голосового управления.")
         if context.run_id != runtime.run_id:
-            raise Unavailable("Период симуляции изменился. Обновите экран и повторите команду.")
+            raise Unavailable("Период изменился. Обновите экран.")
         action = command.get("action")
         allowed = {"accept_order", "bid_order", "complete_trip", "skip_trip", "open_order",
                    "close", "navigate", "scroll", "notifications", "current_zone", "trip_info", "help"}
         if command.get("status") != "matched" or action not in allowed:
-            raise Unavailable("Не удалось определить действие. Повторите одну команду.")
+            raise Unavailable("Не понял действие. Повторите команду.")
         result = {"status": "matched", "action": action, "speech_text": ""}
         with closing(sqlite3.connect(runtime.engine.path.as_uri() + "?mode=ro", uri=True,
                                     timeout=0.25, isolation_level=None)) as db:
@@ -211,13 +211,13 @@ class UiCommandPlanner:
                 JOIN demo_replay_run_periods p ON p.run_id=r.run_id
                 JOIN demo_replay_meta m ON m.key='bounds' WHERE c.id=1""").fetchone()
             if clock is None or clock["run_id"] != context.run_id:
-                raise Unavailable("Период симуляции изменился. Обновите экран и повторите команду.")
+                raise Unavailable("Период изменился. Обновите экран.")
             at = clock["at"]
             state = db.execute("""SELECT zone,status,order_id FROM demo_replay_client_states
                 WHERE run_id=? AND driver_id=? AND at<=? ORDER BY at DESC LIMIT 1""",
                 (context.run_id, driver, at)).fetchone()
             if state is None:
-                raise Unavailable("Обновите подключение водителя и повторите команду.")
+                raise Unavailable("Переподключитесь и повторите команду.")
             # Query only this driver's live claims; never scan/project the city.
             active_ids = db.execute("""SELECT c.order_id FROM demo_replay_claims c
                 LEFT JOIN demo_replay_queue q ON q.run_id=c.run_id AND q.order_id=c.order_id
@@ -228,20 +228,20 @@ class UiCommandPlanner:
                 ORDER BY c.claimed_ts DESC LIMIT 2""",
                 (context.run_id, driver, at, at, at)).fetchall()
             if len(active_ids) > 1:
-                raise Unavailable("Состояние поездки изменилось. Обновите экран.")
+                raise Unavailable("Поездка изменилась. Обновите экран.")
             active_id = active_ids[0]["order_id"] if active_ids else None
             current = None
             if active_id:
                 current = runtime.engine._order(db, active_id, context.run_id, at)
                 if current is None or current["status"] != "accepted" or runtime._due(current) <= timestamp(at):
-                    raise Unavailable("Состояние поездки изменилось. Обновите экран.")
+                    raise Unavailable("Поездка изменилась. Обновите экран.")
             if action in {"accept_order", "bid_order", "complete_trip", "skip_trip"}:
                 bounds = json.loads(clock["bounds"])
                 period_end = timestamp(clock["start_at"]).normalize() + pd.Timedelta(days=1, nanoseconds=-1)
                 if timestamp(at) >= min(period_end, timestamp(bounds["end"])):
-                    raise Unavailable("Выбранные сутки завершены. Выберите новый период на сервере.")
+                    raise Unavailable("Сутки завершены. Выберите новый период.")
                 if context.current_order_id != active_id:
-                    raise Unavailable("Текущая поездка изменилась. Обновите экран и повторите команду.")
+                    raise Unavailable("Поездка изменилась. Обновите экран.")
             if action in {"accept_order", "bid_order", "open_order"}:
                 order_id = _target(command, context)
                 order = current if order_id == active_id else runtime.engine._order(db, order_id, context.run_id, at)
@@ -249,9 +249,9 @@ class UiCommandPlanner:
                             and order.get("assigned_driver_id") == driver
                             and order["status"] in {"accepted", "queued"})
                 if order is None or not (order["status"] == "open" or action == "open_order" and own_trip):
-                    raise Unavailable("Этот заказ уже недоступен. Обновите ленту и повторите команду.")
+                    raise Unavailable("Заказ недоступен. Обновите ленту.")
                 if action != "open_order" and (active_id or state["status"] != "available"):
-                    raise Unavailable("Сначала завершите текущую поездку или выйдите на линию.")
+                    raise Unavailable("Завершите поездку." if active_id else "Выйдите на линию.")
                 result["order_id"] = order_id
                 if action == "bid_order":
                     mode = command.get("price_mode")
@@ -269,27 +269,27 @@ class UiCommandPlanner:
                     raise Unavailable("Активной поездки на экране нет.")
                 result["order_id"] = active_id
             elif action == "current_zone":
-                result.update(zone=state["zone"], speech_text=f"Сейчас район {state['zone']}.")
+                result.update(zone=state["zone"], speech_text=f"Район {state['zone']}.")
             elif action == "trip_info":
                 if current is None:
-                    result["speech_text"] = "Сейчас активной поездки нет."
+                    result["speech_text"] = "Активной поездки нет."
                 else:
-                    price = current["offered_price"]
+                    price = f"{current['offered_price']:.2f}".rstrip("0").rstrip(".").replace(".", ",")
                     remaining = max(0, math.ceil((runtime._due(current) - timestamp(at)).total_seconds() / 60))
                     result.update(order_id=active_id, remaining_minutes=remaining, speech_text=(
-                        f"Из района {current['from_zone']} в район {current['to_zone']}, "
-                        f"{price:g} рублей. До завершения {remaining} мин."))
+                        f"Район {current['from_zone']} в {current['to_zone']}, "
+                        f"{price} рублей. Осталось {remaining} минут."))
             elif action == "navigate":
                 tab = command.get("tab")
                 if tab not in {"orders", "income", "priority", "payment", "zone"}:
-                    raise Unavailable("Уточните, какой раздел открыть.")
+                    raise Unavailable("Назовите раздел.")
                 if active_id:
-                    raise Unavailable("Вернуться к разделам можно после завершения поездки.")
+                    raise Unavailable("Сначала завершите поездку.")
                 result["tab"] = tab
             elif action == "scroll":
                 direction = command.get("direction")
                 if direction not in {"up", "down"} or context.screen not in {"orders", "income"}:
-                    raise Unavailable("Прокрутка доступна в ленте заказов и доходах.")
+                    raise Unavailable("Для прокрутки откройте заказы или доходы.")
                 result["direction"] = direction
             elif action == "notifications":
                 if not isinstance(command.get("enabled"), bool):
@@ -297,14 +297,15 @@ class UiCommandPlanner:
                 result["enabled"] = command["enabled"]
             elif action == "close":
                 if context.screen == "trip":
-                    raise Unavailable("Выйти из поездки можно после её завершения.")
+                    raise Unavailable("Сначала завершите поездку.")
                 if context.screen not in {"details", "assistant", "zone"}:
-                    raise Unavailable("Открытого окна для закрытия нет.")
+                    raise Unavailable("Открытого окна нет.")
             elif action == "help":
-                result["speech_text"] = ("Могу принять заказ, предложить цену, открыть карточку, "
-                                         "завершить поездку или назвать текущий район.")
+                result["speech_text"] = "Прими заказ. Предложи цену. Заверши поездку."
+                result["message"] = ("Могу принять заказ, предложить цену, открыть карточку, "
+                                     "завершить поездку или назвать текущий район.")
         if runtime.run_id != context.run_id:
-            raise Unavailable("Период симуляции изменился. Повторите команду.")
+            raise Unavailable("Период изменился. Повторите команду.")
         return result
 
 

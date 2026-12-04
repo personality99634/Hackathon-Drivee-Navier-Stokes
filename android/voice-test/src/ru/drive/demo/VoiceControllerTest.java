@@ -49,6 +49,7 @@ public final class VoiceControllerTest {
         captureDeathAndStartFailureReleaseResources();
         permissionAndUnsupportedEffects();
         replyExpiryKeepsDeadline();
+        feedReplyExpiresAtEightSecondsWithoutRebindingOldEvent();
         initiallySilencedCaptureWaitsAndRecovers();
         silencingRevokesInFlightAudioAndResponses();
         queuedCommandCannotCrossSilencing();
@@ -71,7 +72,7 @@ public final class VoiceControllerTest {
         feedbackHeartbeatAndRejectedFinal();
         provisionalWakeNeverPretendsToBeConfirmed();
         backgroundPendingDoesNotActivateTheInterface();
-        System.out.println("PASS VoiceController: 31 scenarios; 200 ms PCM, native buffer, AEC/NS diagnostics, delayed single sender, warm transitions, offer isolation, announcement pause, processing state, absolute 30 second deadlines, policy silence/recovery, API 26, setup/server/transport delay attribution, guarded HTTP watchdogs, cached retry timing, lost creation cleanup, exact-identity cleanup retry, stable feedback, rejected final, provisional/confirmed wake and background pending isolation");
+        System.out.println("PASS VoiceController: 32 scenarios; 200 ms PCM, native buffer, AEC/NS diagnostics, delayed single sender, warm transitions, offer isolation, announcement pause, processing state, absolute feed/smart deadlines, policy silence/recovery, API 26, setup/server/transport delay attribution, guarded HTTP watchdogs, cached retry timing, lost creation cleanup, exact-identity cleanup retry, stable feedback, rejected final, provisional/confirmed wake and background pending isolation");
     }
 
     private static void cancelledCreationResponseStillRetiresExactChannel() throws Exception {
@@ -281,6 +282,32 @@ public final class VoiceControllerTest {
             f.voice.startReply(f.client, "expiring"); f.await(() -> !f.errors.isEmpty());
             check(f.errors.get(0) instanceof PcmTransport.ExpiredException && f.commands.isEmpty(), "Expired reply accepted");
             check(f.voice.isMicrophoneReady(), "Expiry closed warm microphone");
+        }
+    }
+    private static void feedReplyExpiresAtEightSecondsWithoutRebindingOldEvent() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.backend.holdUpload = true; f.backend.command = "бери";
+            long deadline = SystemClock.elapsedRealtime()+8000;
+            f.voice.startReply(f.client, "feed-a", deadline);
+            f.await(() -> !f.backend.chunks.isEmpty());
+            String oldSession = f.backend.activeSessions.iterator().next();
+            SystemClock.advance(8001);
+            // Repeated UI polling must not grant eight new seconds to the old order.
+            f.voice.startReply(f.client, "feed-a", SystemClock.elapsedRealtime()+8000);
+            f.await(() -> !f.errors.isEmpty());
+            check(f.errors.get(0) instanceof PcmTransport.ExpiredException && !f.voice.isRunning(),
+                    "Feed reply ignored its eight-second deadline");
+            f.backend.holdUpload = false;
+            f.await(() -> !f.backend.activeSessions.contains(oldSession));
+            check(f.commands.isEmpty() && f.voice.isMicrophoneReady(),
+                    "Expired in-flight reply executed or unnecessarily released microphone hardware");
+            f.backend.command = "";
+            f.voice.startReply(f.client, "feed-b", SystemClock.elapsedRealtime()+8000);
+            f.await(() -> f.backend.chunks.stream().anyMatch(chunk -> "feed-b".equals(chunk.offer)));
+            f.backend.command = "бери";
+            f.await(() -> f.commands.size()==1);
+            check(f.commandEvents.size()==1 && f.commandEvents.get(0).equals("event-feed-b"),
+                    "Old ASR event was rebound to the next feed order");
         }
     }
     private static void initiallySilencedCaptureWaitsAndRecovers() throws Exception {

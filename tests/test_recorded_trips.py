@@ -147,71 +147,121 @@ def test_issued_feed_order_survives_new_snapshot_without_changing_original_index
     assert button(svc, 'Открой третий заказ', 'feed-expired', **context)['status'] == 'clarify'
 
 
-def test_csv_smart_appears_before_tts_even_if_unprofitable_and_takes_priority_over_feed_reply(service):
+def test_trip_nearby_negative_smart_keeps_popup_and_voice_context_without_profitable_claim(service, folder):
     svc, timer, model = service
+    hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.glob('*.csv')}
     svc.tick()
-    feed = svc.poll()['utterances'][0]
-    svc.speech_start(feed['utterance_id'], svc.wall_ms())
-    svc.speech_finish(feed['utterance_id'])
+    assert svc.poll()['utterances'] == [] and svc.smart_offer() is None
+    svc.perform('accept', '001', event_id='take-current', run_id=svc.runtime.run_id)
     model.predict = lambda order, context, at: {'probability': .1, 'profitable': False,
                                                'recommended_bid': order['recommended_price']}
     timer.seconds = 4
-    offer = svc.smart_offer()
-    assert offer['order']['profitable'] is False and offer['utterance_id'] is None
-    assert offer['order']['order_id'] == '3' and offer['remaining_seconds'] == 30
-    svc.tick()  # A previous feed reply window must not silence an arriving CSV notice.
-    narrated = svc.smart_offer()
-    assert narrated['id'] == offer['id'] and narrated['utterance_id']
-    assert svc.utterances[narrated['utterance_id']]['source'] == 'notification'
-    assert log_rows(svc)[0]['order_id'] == '001'  # Only actual playback is logged.
+    original = svc.runtime.snapshot()
+    synthesized = list(svc.synthesizer.texts)
+    assert [notice['order_id'] for notice in original['notifications']] == ['3']
+    context_id = 'notification:'+svc.runtime.run_id+':'+original['notifications'][0]['id']
+    # Nearby recorded delivery is eligible even when its estimate is negative.
+    # Polling retains one audio item and never fabricates actual playback.
+    for _ in range(3):
+        svc.tick()
+        offer = svc.smart_offer()
+        assert offer['reply_context_id'] == context_id and offer['order']['profitable'] is False
+        queued = svc.poll()['utterances']
+        assert len(queued) == 1 and queued[0]['action'] == 'announce'
+        assert not queued[0]['text'].startswith('Выгодный заказ')
+    assert svc.reply_context('007', context_id)['remaining_seconds'] == 30
+    assert len(svc.synthesizer.texts) == len(synthesized) + 1
+    assert log_rows(svc) == []
+    assert [(row['action'], row['order_id']) for row in svc.runtime.actions()] == [('accept', '001')]
+
+    assert svc.trips.snapshot()['active_order']['order_id'] == '001'
+    assert svc.trips.snapshot()['queued_order'] is None
+    assert svc.runtime.snapshot() == original
+    assert hashes == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.glob('*.csv')}
 
 
-def test_old_feed_short_reply_cannot_accept_new_smart_order_or_old_order(service):
+def test_retired_feed_short_reply_cannot_accept_new_smart_order_or_old_order(service):
     svc, timer, _ = service
-    svc.tick()
-    feed = svc.poll()['utterances'][0]
+    # An already delivered legacy feed announcement can still send late ACKs,
+    # but must never become an actionable reply context under the silent policy.
+    feed = svc._enqueue('Район 1, 250 рублей.', svc.runtime.snapshot(),
+                        order='001', action='recommend', source='feed')
     svc.speech_start(feed['utterance_id'], svc.wall_ms())
     svc.speech_finish(feed['utterance_id'])
+    svc.perform('accept', '001', event_id='take-current', run_id=svc.runtime.run_id)
     timer.seconds = 5
     offer = svc.smart_offer()
     svc.capture('stale-short', 'Бери', 'Бери', svc.wall_ms(), reply_utterance_id=feed['utterance_id'])
     with pytest.raises(RecordedShiftError):
         svc.command({'speech_event_id': 'stale-short', 'context': {
             'run_id': svc.runtime.run_id, 'notification_id': offer['notification_id']}})
-    assert svc.runtime.actions() == [] and svc.trips.snapshot()['active_order'] is None
+    assert [(row['action'], row['order_id']) for row in svc.runtime.actions()] == [('accept', '001')]
+    assert svc.trips.snapshot()['active_order']['order_id'] == '001'
 
 
-def test_each_csv_notice_remains_available_despite_feed_already_spoken_and_multiple_waves(folder, tmp_path):
+def test_each_csv_notice_remains_available_despite_requested_advice_already_spoken_and_multiple_waves(folder, tmp_path):
+    distances = rows(folder, 'zone_distances')
+    distances.append(['3', '1', 4])  # Every wave is near the accepted order 2's destination.
+    write(folder, 'zone_distances', distances)
     write(folder, 'smart_notifications', [
         ['shift-01', '007', '001', at(4), '1', 275, 110, 1],
         ['shift-01', '007', '3', at(4), '1', 425, 350, 1],
         ['shift-01', '007', '001', at(6), '1', 280, 100, 2],
     ])
+    hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.glob('*.csv')}
     rt, timer = runtime(folder)
     svc = RecordedAssistant(rt, Model(), Speech(tmp_path/'notices.wav'), tmp_path/'log',
                             router=UiCommandRouter(), wall_ms=lambda: timer.wall().timestamp()*1000)
     svc.start()
-    svc.tick()
-    speech = svc.poll()['utterances'][0]
+    # Explicit requested advice may have covered an order before the trip.
+    # Unlike automatic feed speech, source=reply remains supported.
+    speech = svc._enqueue('Район 1, ставка 300 рублей.', rt.snapshot(),
+                          order='001', action='recommend', bid=300)
     svc.speech_start(speech['utterance_id'], svc.wall_ms())
     svc.speech_finish(speech['utterance_id'])
+    timer.seconds = 5
+    svc.perform('accept', '2', event_id='take-current', run_id=rt.run_id)
     timer.seconds = 6
     original = rt.snapshot()
     observed = []
+    contexts = []
     for index in range(3):
         offer = svc.smart_offer()
         observed.append((offer['notification_id'], offer['order']['order_id'], offer['order']['offered_price']))
+        contexts.append(offer['reply_context_id'])
+        assert svc.reply_context('007', offer['reply_context_id'])['remaining_seconds'] == offer['remaining_seconds']
         svc.tick()
         voice = svc.smart_offer()['utterance_id']
-        assert voice and svc.utterances[voice]['notification_id'] == offer['notification_id']
-        button(svc, 'Пропустить', f'skip-wave-{index}', notification_id=offer['notification_id'])
+        if offer['order']['order_id'] == '001':
+            assert voice is None  # Earlier requested advice already covered this order.
+            assert not any(v['source'] == 'notification' and v['order_id'] == '001' for v in svc.utterances.values())
+        else:
+            assert voice and svc.utterances[voice]['notification_id'] == offer['notification_id']
+            # Repeated polling must retain one planned announcement. Only its
+            # actual playback makes this second distinct order spoken.
+            svc.tick()
+            assert svc.smart_offer()['utterance_id'] == voice
+            svc.speech_start(voice, svc.wall_ms())
+            svc.speech_finish(voice)
+            svc.tick()
+            assert sum(v['source'] == 'notification' and v['order_id'] == '3' for v in svc.utterances.values()) == 1
+        context = {'notification_id': offer['notification_id'], 'reply_context_id': offer['reply_context_id']}
+        result = button(svc, 'Пропустить', f'skip-wave-{index}', **context)
+        assert result['status'] == 'skipped' and result['order_id'] == offer['order']['order_id']
+        assert button(svc, 'Пропустить', f'skip-wave-{index}', **context) == result
+        assert len(rt.actions()) == index + 2
         # Clear only the command response playback for the next serial narration.
         for value in svc.utterances.values():
             if value['source'] == 'reply':
                 value['cancelled'] = True
     assert [row[1:] for row in observed] == [('001', 275), ('3', 425), ('001', 280)]
     assert len({row[0] for row in observed}) == 3 and svc.smart_offer() is None
+    assert len(set(contexts)) == 3
+    assert [(row['action'], row['order_id']) for row in rt.actions()] == [
+        ('accept', '2'), ('skip', '001'), ('skip', '3'), ('skip', '001')]
+    assert [(row['speaker'], row['order_id']) for row in log_rows(svc)] == [('assistant', '001'), ('assistant', '3')]
     assert rt.snapshot() == original
+    assert hashes == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.glob('*.csv')}
 
 
 @pytest.mark.parametrize('action,transport', [('accept', 'smart'), ('bid', 'smart'), ('accept', 'direct'),
@@ -287,7 +337,6 @@ def test_accept_snapshot_survives_feed_and_complete_promotes_smart_queue_without
     assert first['trip_snapshot']['order']['estimated_completion']
     assert svc.runtime.snapshot() == before
     timer.seconds = 10
-    svc.speech_finish(first['utterance_id'])
     svc.utterances[first['utterance_id']]['cancelled'] = True
     svc.tick()
     offer = svc.poll()['smart_offer']
@@ -389,6 +438,7 @@ def test_accept_complete_idempotency_stale_run_and_wrong_trip_are_guarded(servic
 
 def test_smart_ttl_and_dismissal_leave_all_recorded_notifications_unchanged(service):
     svc, timer, _ = service
+    svc.perform('accept', '001', event_id='take-current', run_id=svc.runtime.run_id)
     timer.seconds = 10
     svc.tick()
     offer = svc.poll()['smart_offer']
@@ -399,11 +449,12 @@ def test_smart_ttl_and_dismissal_leave_all_recorded_notifications_unchanged(serv
     timer.seconds = 34.001
     late = button(svc, 'Бери', 'late', notification_id=offer['notification_id'], selected_order_id='3')
     assert late['status'] == 'clarify'
-    assert svc.trip_snapshot()['order'] is None
+    assert svc.trip_snapshot()['order']['order_id'] == '001'
 
 
 def test_smart_modal_is_independent_of_serial_audio_and_remains_until_csv_expiry(service):
     svc, timer, _ = service
+    svc.perform('accept', '001', event_id='take-current', run_id=svc.runtime.run_id)
     timer.seconds = 10
     svc.tick()
     notice = svc.poll()['smart_offer']
@@ -436,6 +487,7 @@ def test_notification_only_advice_bid_logs_exact_order_and_amount_on_actual_play
     assert svc.runtime.actions() == []
     assert log_rows(svc) == []
     svc.speech_start(response['utterance_id'], svc.wall_ms())
+    svc.speech_finish(response['utterance_id'])
     row = log_rows(svc)[0]
     assert row['order_id'] == '3' and row['bid'] == '500'
 
@@ -490,7 +542,11 @@ def test_api_trip_overlay_income_auth_and_read_only_csv(folder, tmp_path):
         assert client.get('/demo/trip-state', headers=headers).json()['order']['order_id'] == '001'
         assert client.get('/demo/orders', headers=headers).json()['orders'] == before['orders']
         timer.seconds = 11
-        assert client.get('/demo/orders', headers=headers).json()['orders'] == []
+        display = client.get('/demo/orders', headers=headers).json()
+        assert display['sort'] == 'profitable_first'
+        assert [row['order_id'] for row in display['orders']] == ['3']
+        assert display['orders'][0]['is_smart_notification'] is True
+        assert rt.snapshot()['feed']['orders'] == []  # Presentation never rewrites the recorded snapshot.
         assert client.get('/demo/trip-state', headers=headers).json()['order']['order_id'] == '001'
         notices = client.get('/demo/recorded/notifications', headers=headers).json()['notifications']
         assert len(notices) == 1

@@ -59,6 +59,31 @@ public final class RecordedPlaybackTest {
         check(queue.setOffersAllowed(false), "Started auto offer must stop when the next trip is reserved");
         queue.setOffersAllowed(true); queue.update("reserved", "running", Collections.singletonList(b));
         check(queue.claim(1102) == null, "Interrupted already-started auto speech replayed after promotion");
+        RecordedPlaybackQueue.Item feed = new RecordedPlaybackQueue.Item("feed", "11", "Совет", 3000, 3000, true, true, "feed");
+        RecordedPlaybackQueue.Item notice = new RecordedPlaybackQueue.Item("notice", "12", "Смарт", 3000, 3000, true, true, "notification");
+        RecordedPlaybackQueue.Item explicit = new RecordedPlaybackQueue.Item("explicit", "13", "Ваш ответ", 3000, 0, true, false, "reply");
+        queue.setFeedAllowed(false); queue.setNotificationsAllowed(false);
+        queue.update("feed-screen", "running", Arrays.asList(feed, notice, explicit));
+        check(queue.claim(1500)==explicit, "Feed or hidden smart narration blocked an explicit answer");
+        check(!queue.setNotificationsAllowed(false) && !queue.setFeedAllowed(false) && queue.active()==explicit,
+                "Visual feed policy cancelled an explicit voice answer");
+        queue.finish(explicit);
+        check(queue.claim(1501)==null && !queue.allows(feed) && !queue.allows(notice), "Hidden auto narration retained reply authority");
+        queue.setNotificationsAllowed(true);
+        queue.update("feed-screen", "running", Arrays.asList(feed, notice));
+        check(queue.claim(1502)==notice && queue.started("feed-screen", notice, 1503), "Trip popup did not permit its own notification");
+        check(queue.setNotificationsAllowed(false) && !queue.allows(notice), "Trip exit did not stop active notification");
+        queue.setNotificationsAllowed(true);
+        queue.update("feed-screen", "running", Arrays.asList(feed, notice));
+        check(queue.claim(1504)==null, "Trip entry replayed an already spoken notification or enabled automatic feed audio");
+        RecordedPlaybackQueue.Item otherNotice = new RecordedPlaybackQueue.Item("other-notice", "14", "Другой смарт", 3000, 3000, true, true, "notification");
+        queue.setNotificationUtterance("notice");
+        queue.update("nearby-only", "running", Arrays.asList(otherNotice, notice, explicit));
+        check(queue.claim(1600)==notice && !queue.allows(otherNotice), "Visible nearby popup authorized another notification's WAV");
+        check(queue.setNotificationUtterance("") && !queue.allows(notice), "Context withdrawal did not revoke queued notification");
+        queue.update("nearby-only", "running", Arrays.asList(otherNotice, notice, explicit));
+        check(queue.claim(1601)==explicit, "Withdrawn smart blocked an explicit command reply");
+        check(!queue.setNotificationUtterance("other-notice") && queue.active()==explicit, "Changing smart target cancelled an explicit answer");
         System.out.println("PASS RecordedPlayback: clock calibration/capture mapping, serial order, expiry, deduplication, lifecycle, run isolation and queued-trip offer suppression");
     }
 }

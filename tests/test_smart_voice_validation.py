@@ -49,6 +49,7 @@ def runtime(tmp_path):
     assistant = SimpleNamespace(
         city=SimpleNamespace(zones=["1", "2"], forecast=forbidden),
         pricing=SimpleNamespace(quote=forbidden),
+        distances={("1", "2"): 3.25, ("2", "1"): 3.5},
     )
     rt = ReplayRuntime(
         SimpleNamespace(state=SimpleNamespace(store=store, assistant=assistant)),
@@ -62,6 +63,7 @@ def runtime(tmp_path):
     offer = {
         "id": "voice-test", "run_id": rt.run_id,
         "current_order_id": "100", "order_id": "101",
+        "origin_zone": "2",
         "deadline": time.monotonic() + 30,
         "speech_text": "test",
         "voice_economics": {"hourly": 2500.0, "pickup_km": 1.25},
@@ -72,6 +74,7 @@ def runtime(tmp_path):
             "pickup_km": 1.25, "pickup_minutes": 2.0,
             "pickup_estimate_source": "test", "pickup_estimate_description": "test",
             "pickup_estimate_count": 1,
+            "profitable": True,
         },
     }
     rt.smart_offers.pending["7"] = offer
@@ -129,7 +132,7 @@ def test_voice_check_uses_one_bounded_readonly_connection_and_closes_it(runtime,
 
 
 @pytest.mark.parametrize("change", [
-    "run", "memory_run", "disabled", "hourly_goal", "pickup_limit", "claimed",
+    "run", "memory_run", "disabled", "origin", "claimed",
     "completed", "due", "queued", "future_queue", "missing_profile",
     "missing_period", "missing_bounds", "closed_audit", "day_end", "expired",
     "missing_economics",
@@ -140,13 +143,10 @@ def test_live_changes_reject_voice_before_an_action(runtime, change):
         rt.engine.seek(at("12:09:00"))
     elif change == "memory_run":
         rt.run_id = "different-run"
-    elif change in {"disabled", "hourly_goal", "pickup_limit"}:
-        field, value = {
-            "disabled": ("notifications_enabled", False),
-            "hourly_goal": ("minimum_net_per_hour", 2500.001),
-            "pickup_limit": ("max_pickup_km", 1.249),
-        }[change]
-        rt.store.update_profile("7", rt.store.profile("7").model_copy(update={field: value}))
+    elif change == "disabled":
+        rt.store.update_profile("7", rt.store.profile("7").model_copy(update={"notifications_enabled": False}))
+    elif change == "origin":
+        rt.smart_offers.pending["7"]["origin_zone"] = "1"
     elif change == "claimed":
         rt.engine.claim("101", "8")
     elif change == "completed":
@@ -205,14 +205,14 @@ def test_pending_identity_and_deadline_are_rechecked_after_database_reads(runtim
     assert error.value.status_code == 409
 
 
-@pytest.mark.parametrize("hourly,pickup,goal,maximum,valid", [
-    (349.996, 1.25, 349.998, 5, False),
-    (350.004, 1.25, 350.002, 5, True),
-    (2500, 1.254, 350, 1.252, False),
-    (2500, 1.246, 350, 1.248, True),
+@pytest.mark.parametrize("hourly,pickup,goal,maximum", [
+    (349.996, 1.25, 349.998, 5),
+    (350.004, 1.25, 350.002, 5),
+    (2500, 1.254, 350, 1.252),
+    (2500, 1.246, 350, 1.248),
 ])
-def test_exact_offer_economics_respect_fractional_profile_thresholds(
-    runtime, hourly, pickup, goal, maximum, valid
+def test_nearby_eligibility_is_independent_of_profile_profitability_thresholds(
+    runtime, hourly, pickup, goal, maximum
 ):
     offer = runtime.smart_offers.pending["7"]
     offer["voice_economics"] = {"hourly": hourly, "pickup_km": pickup}
@@ -221,12 +221,7 @@ def test_exact_offer_economics_respect_fractional_profile_thresholds(
     runtime.store.update_profile("7", DriverProfile(
         minimum_net_per_hour=goal, max_pickup_km=maximum
     ))
-    if valid:
-        assert check(runtime)["remaining_seconds"] > 0
-    else:
-        with pytest.raises(HTTPException) as error:
-            check(runtime)
-        assert error.value.status_code == 409
+    assert check(runtime)["remaining_seconds"] > 0
 
 
 def test_poll_saves_exact_economics_privately_at_the_same_clock_instant(runtime, monkeypatch):

@@ -276,14 +276,14 @@ def test_shift_speech_uses_actual_clock_and_break_plan(backend, monkeypatch):
     assert result["suggested_start"] == "2026-01-01 06:00:00"
     assert result["suggested_finish"] == "2026-01-01 14:00:00"
     assert len(result["breaks"]) == 1
-    assert result["speech_text"] == "С 6 утра до 2 дня с одним перерывом"
+    assert result["speech_text"] == "С 06:00 до 14:00. Один перерыв."
     assert result["estimated_revenue"] == 7500
 
 
 @pytest.mark.parametrize("minutes,decision,speech", [
-    (300, "take_break", "Да, вы работаете уже 5 часов"),
-    (60, "continue", "Нет, сейчас можно продолжать"),
-    (600, "finish_shift", "Пора закончить смену: вы работаете уже 10 часов"),
+    (300, "take_break", "Да. Отработано 5 часов."),
+    (60, "continue", "Нет. Продолжайте работу."),
+    (600, "finish_shift", "Заканчивайте: отработано 10 часов."),
 ])
 def test_break_speech_matches_actual_activity(backend, monkeypatch, minutes, decision, speech):
     store, assistant, _, _ = backend
@@ -317,6 +317,7 @@ def test_break_due_even_in_profitable_area_and_after_dropoff(backend):
     result = assistant.break_advice("11", AT)
     assert result["decision"] == "take_break"
     assert result["timing"] == "after_dropoff"
+    assert result["speech_text"] == "Перерыв после высадки."
     assert assistant.profitable_orders("11", AT)["orders"] == []
 
 
@@ -479,7 +480,7 @@ def test_completed_ride_is_idempotent_and_owner_checked(backend):
     assert result["gross_revenue"] == 600
     assert result["completed_rides"] == 1
     assert result["income_basis"] == "gross_revenue"
-    assert result["speech_text"] == "Вы сделали 1 заказ, заработали 600 рублей"
+    assert result["speech_text"] == "1 заказ, 600 рублей."
     assert result["actual_causal_uplift"] is None
 
 
@@ -500,7 +501,7 @@ def test_revenue_is_known_without_pickup_and_ignores_old_net_snapshot(backend):
         db.execute("UPDATE trips SET net_at_completion=1 WHERE order_id='100'")
     result = assistant.daily_report("11", "2026-01-01", AT)
     assert result["gross_revenue"] == 600
-    assert result["speech_text"] == "Вы сделали 1 заказ, заработали 600 рублей"
+    assert result["speech_text"] == "1 заказ, 600 рублей."
     assert "estimated_net_after_configured_costs" not in result
     assert "trips_with_unknown_pickup_cost" not in result
 

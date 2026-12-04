@@ -123,11 +123,11 @@ class RecordedRecommendations:
     def answer(self, text, state, context=None):
         context = context or {}
         if not state.get('simulated_at'):
-            return {'action': 'clarify', 'available': False, 'speech_text': 'Сначала запустите запись смены.'}
+            return {'action': 'clarify', 'available': False, 'speech_text': 'Запустите прогон.'}
         action, routing = self._action(text, context)
         if action not in ACTIONS:
             return {'action': 'clarify', 'available': False, 'routing': routing or {},
-                    'speech_text': 'Уточните: район, план смены, заказы, ставка, перерыв или итог дня.'}
+                    'speech_text': 'Уточните запрос.'}
         result = {'action': action, 'available': True, 'income_basis': 'gross_revenue',
                   'as_of': state['simulated_at'], 'counterfactual': True,
                   'limitations': ['Советы используют только уже известные данные. Запись CSV не меняется.']}
@@ -151,7 +151,7 @@ class RecordedRecommendations:
             if options and options[0]['estimated_revenue_next_hour'] > 0:
                 best = options[0]
                 result.update(recommended_zone=best['zone'], alternatives=options[:4],
-                              speech_text=f"Район {best['zone']}, примерно {best['estimated_revenue_next_hour']} рублей в час.",
+                              speech_text=f"Район {best['zone']}, около {best['estimated_revenue_next_hour']} рублей в час.",
                               estimate_basis='historical_zone_hour_rates', known_through=self.prior['known_through'])
                 result['limitations'].append('Историческая оценка района и часа: текущей сводки всего города в записи нет. Время переезда оценено по расстояниям CSV.')
                 if action == 'after_dropoff':
@@ -162,9 +162,9 @@ class RecordedRecommendations:
                 if visible:
                     zone = visible[0]['from_zone']
                     result.update(recommended_zone=zone, alternatives=[],
-                                  speech_text=f'Район {zone}. Сейчас там есть выгодный заказ.', estimate_basis='visible_orders')
+                                  speech_text=f'Район {zone}, есть выгодный заказ.', estimate_basis='visible_orders')
                 else:
-                    result.update(available=False, speech_text='Пока недостаточно данных для выбора района.')
+                    result.update(available=False, speech_text='Данных по районам пока мало.')
             return result
         if action == 'shift_plan':
             now = datetime.fromisoformat(state['simulated_at'])
@@ -185,14 +185,16 @@ class RecordedRecommendations:
                     gross = sum(rates) - .5 * rates[4]
                     options.append((gross, -offset, zone, begin))
             if not options:
-                result.update(available=False, speech_text='Для плана смены пока мало исторических данных.')
+                result.update(available=False, speech_text='Данных для плана пока мало.')
             else:
                 gross, _, zone, begin = max(options, key=lambda row: (row[0], row[1]))
                 finish = begin + timedelta(hours=8)
                 pause = begin + timedelta(hours=4)
+                day = 'Завтра с' if begin.date() > now.date() else 'С'
+                end_day = ' следующего дня' if finish.date() != begin.date() else ''
                 result.update(suggested_start=stamp(begin), suggested_finish=stamp(finish), starting_zone=zone,
                               estimated_revenue=round(gross), breaks=[{'start': stamp(pause), 'end': stamp(pause+timedelta(minutes=30))}],
-                              speech_text=f'С {begin.hour} до {finish.hour} часов, с одним перерывом.',
+                              speech_text=f'{day} {begin:%H:%M} до {finish:%H:%M}{end_day}. Один перерыв.',
                               known_through=self.prior['known_through'])
                 result['limitations'].append('Сравнены восьмичасовые смены в ближайшие сутки по прошлым часовым ставкам районов, с перерывом 30 минут. Запись продолжается без паузы.')
             return result
@@ -202,8 +204,8 @@ class RecordedRecommendations:
             due = minutes >= 240 or tired
             count = round(minutes / 60) if minutes >= 60 else round(minutes)
             period = 'часов' if minutes >= 60 else 'минут'
-            speech = ('Да, сделайте перерыв после поездки.' if active else 'Да, сделайте перерыв.') if tired else (
-                f'Да, запись смены идёт уже {count} {period}.' if due else f'Пока прошло {count} {period} записи.')
+            speech = ('Да, отдохните после поездки.' if active else 'Да, отдохните.') if tired else (
+                f'Да, в записи уже {count} {period}.' if due else f'В записи пока {count} {period}.')
             result.update(should_break=due, break_minutes=30 if due else 0, speech_text=speech,
                           activity={'active_minutes': minutes, 'continuous_active_minutes': minutes,
                                     'basis': 'observed_recording_elapsed', 'full_shift_unknown': True})
@@ -216,7 +218,7 @@ class RecordedRecommendations:
             total = sum(number(o.get('accepted_price', o.get('offered_price', o.get('passenger_price')))) for o in completed)
             result.update(completed_rides=len(completed), gross_revenue=round(total, 2),
                           modeled_extra_opportunity_vs_staying=None, report_basis='explicit_demo_completions', date=day,
-                          speech_text=f'В демонстрации завершено {len(completed)} заказов, выручка {round(total)} рублей.')
+                          speech_text=f'Заказов: {len(completed)}, выручка {round(total)} рублей.')
             result['limitations'].append('Учитываются только явно завершённые вами демонстрационные поездки. Фактических исходов и итоговых цен в final_shift нет.')
             return result
         if action == 'orders':
@@ -227,12 +229,12 @@ class RecordedRecommendations:
                 prediction = order.get('profitability') or {}
                 rows.append({**order, 'estimated_revenue': order.get('offered_price', order.get('passenger_price')),
                              'estimated_revenue_per_busy_hour': prediction.get('estimated_gross_per_hour')})
-            result.update(orders=rows, speech_text=f'Выгодных заказов: {len(rows)}.' if rows else 'Сейчас выгодных заказов не видно.')
+            result.update(orders=rows, speech_text=f'Выгодных заказов: {len(rows)}.' if rows else 'Выгодных заказов пока нет.')
             return result
         selected = str(context.get('selected_order_id') or context.get('order_id') or '')
         order = next((o for o in orders if str(o['order_id']) == selected), None)
         if order is None:
-            result.update(available=False, speech_text='Выберите заказ для расчёта ставки.')
+            result.update(available=False, speech_text='Выберите заказ.')
             return result
         price = number(order.get('ai_recommended_price'), number(order.get('recommended_price'), number(order.get('passenger_price'))))
         result.update(order_id=selected, recommended_price=price, minimum_economic_price=None,

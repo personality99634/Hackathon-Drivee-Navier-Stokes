@@ -66,7 +66,9 @@ def test_ordinal_voice_synonyms_keep_frozen_order_across_new_csv_snapshot(folder
         timer.seconds = 6
         feed = client.get('/demo/orders', headers=auth).json()
         shown = [{'order_id': row['order_id'], 'profitable': row['profitable']} for row in feed['orders']]
-        assert [row['order_id'] for row in shown] == ['001', '2']
+        # The live notification is appended as a card; it must not change the
+        # frozen second position when the underlying CSV feed later reorders.
+        assert [row['order_id'] for row in shown] == ['001', '2', '3']
         timer.seconds = 7
         state = rt.snapshot()
         assert [row['order_id'] for row in state['feed']['orders']] == ['2', '001']

@@ -18,6 +18,7 @@ from fastapi import HTTPException
 import pandas as pd
 
 from ..data import DataError, identifier, timestamp
+from ..nearby import nearby_zones
 from .city_replay import CityReplay
 from .demo_api import DEMO_SCHEMA
 from .order_feed import pickup_order_key, usable_pickup
@@ -671,6 +672,7 @@ class ReplayRuntime:
     def smart_offer(self, driver):
         with self.lock:
             self._sync()
+            self._ensure_driver_state(driver)
             if self._period_finished():
                 self.smart_offers.dismiss(driver, "period_finished")
                 return {
@@ -691,9 +693,9 @@ class ReplayRuntime:
         offer = self.smart_offers.pending.get(driver)
         if not isinstance(offer, dict):
             raise HTTPException(409, unavailable)
-        identity_keys = ("id", "run_id", "current_order_id", "order_id", "deadline")
+        identity_keys = ("id", "run_id", "current_order_id", "order_id", "deadline", "origin_zone")
         identity = tuple(offer.get(key) for key in identity_keys)
-        saved_id, run_id, current_id, candidate_id, deadline = identity
+        saved_id, run_id, current_id, candidate_id, deadline, origin = identity
 
         def still_current():
             return (
@@ -706,7 +708,8 @@ class ReplayRuntime:
                 and time.monotonic() < deadline
             )
 
-        if not still_current() or not all((saved_id, run_id, current_id, candidate_id)):
+        if (not still_current() or not all((saved_id, run_id, candidate_id, origin))
+                or not isinstance(current_id, str)):
             raise HTTPException(409, unavailable)
         try:
             # These are the economics shown with this prompt. New pickup history
@@ -720,7 +723,7 @@ class ReplayRuntime:
                 card["order_id"] != candidate_id
                 or card["income_basis"] != "gross_revenue"
                 or not all(math.isfinite(value) for value in (hourly, pickup_km, price))
-                or hourly <= 0 or pickup_km < 0 or price <= 0
+                or hourly < 0 or pickup_km < 0 or price < 0
             ):
                 raise HTTPException(409, unavailable)
             with closing(sqlite3.connect(
@@ -762,26 +765,40 @@ class ReplayRuntime:
                 if shown is None or profile_row is None:
                     raise HTTPException(409, unavailable)
                 profile = DriverProfile(**json.loads(profile_row["profile"]))
-                if (
-                    not profile.notifications_enabled
-                    or hourly < profile.minimum_net_per_hour
-                    or pickup_km > profile.max_pickup_km
-                ):
+                if not profile.notifications_enabled:
                     raise HTTPException(409, unavailable)
                 at_text = str(at)
-                current = self.engine._order(db, current_id, run_id, at_text)
+                current = self.engine._order(db, current_id, run_id, at_text) if current_id else None
                 candidate = self.engine._order(db, candidate_id, run_id, at_text)
                 if (
-                    current is None or candidate is None
-                    or not current.get("replay_claim")
-                    or current["status"] != "accepted"
-                    or current["assigned_driver_id"] != driver
-                    or self._due(current) <= at
-                    or candidate["status"] != "open"
-                    or candidate["from_zone"] != current["to_zone"]
+                    candidate is None or candidate["status"] != "open"
+                    or candidate["from_zone"] not in nearby_zones(origin, self.assistant.distances)
                     or candidate["passenger_price"] != price
                 ):
                     raise HTTPException(409, unavailable)
+                if current_id:
+                    if (current is None or not current.get("replay_claim")
+                            or current["status"] != "accepted"
+                            or current["assigned_driver_id"] != driver
+                            or current["to_zone"] != origin or self._due(current) <= at):
+                        raise HTTPException(409, unavailable)
+                else:
+                    state = db.execute(
+                        """SELECT zone,status FROM demo_replay_client_states
+                        WHERE run_id=? AND driver_id=? AND at<=? ORDER BY at DESC LIMIT 1""",
+                        (run_id, driver, at_text),
+                    ).fetchone()
+                    if state is None or state["status"] != "available" or state["zone"] != origin:
+                        raise HTTPException(409, unavailable)
+                    claims = db.execute(
+                        """SELECT order_id FROM demo_replay_claims WHERE run_id=? AND driver_id=?
+                        AND claimed_ts<=? AND (done_ts IS NULL OR done_ts>?)""",
+                        (run_id, driver, at_text, at_text),
+                    ).fetchall()
+                    for claim in claims:
+                        active = self.engine._order(db, claim["order_id"], run_id, at_text)
+                        if active is not None and active["status"] in {"accepted", "queued"}:
+                            raise HTTPException(409, unavailable)
                 queue_query = """SELECT 1 FROM demo_replay_queue q
                     JOIN demo_replay_claims c ON c.run_id=q.run_id AND c.order_id=q.order_id
                     JOIN archive.orders o ON o.order_id=q.order_id

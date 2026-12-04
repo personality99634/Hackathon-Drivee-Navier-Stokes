@@ -63,14 +63,16 @@ def select_model(root, start):
 
 def create_recorded_app(folder, *, shift_id=None, pairing_code='drivee', admin_key=None,
                         models=None, output=None, model=None, synthesizer=None,
-                        recognizer_factory=None, runtime=None, warmup=True):
+                        recognizer_factory=None, runtime=None, warmup=True, feed_order='profitable_first'):
+    if feed_order not in {'profitable_first', 'recorded_exact'}:
+        raise ValueError('Unknown feed_order')
     output = recorded_output(folder, output or ROOT/'runs/recorded-shifts')
     recording = RecordedShift.from_folder(folder, shift_id=shift_id) if runtime is None else None
     runtime = runtime or RecordedShiftRuntime(recording)
     meta = runtime.metadata
     model = model or select_model(models or ROOT/'artifacts/profitability-v1', meta['start_at'])
     synthesizer = synthesizer or RecordedSpeechSynthesizer(output/'audio-cache')
-    assistant = RecordedAssistant(runtime, model, synthesizer, output)
+    assistant = RecordedAssistant(runtime, model, synthesizer, output, feed_order=feed_order)
     factory = recognizer_factory or create_recognizer_factory()
     def reply_context(driver, identity):
         try:
@@ -100,6 +102,10 @@ def create_recorded_app(folder, *, shift_id=None, pairing_code='drivee', admin_k
             return
         while not stop.wait(.1):
             try:
+                if runtime.snapshot()['status'] == 'finished':
+                    capture.finish_run()
+                else:
+                    capture.tick()
                 assistant.tick()
                 assistant.error = None
             except Exception as exc:
@@ -112,7 +118,7 @@ def create_recorded_app(folder, *, shift_id=None, pairing_code='drivee', admin_k
         yield
         stop.set()
         thread.join(timeout=2)
-        sessions.shutdown()
+        capture.shutdown()
         synthesizer.close()
 
     app = FastAPI(title='Drivee — запись смены 1×', lifespan=lifespan)
@@ -195,19 +201,24 @@ def create_recorded_app(folder, *, shift_id=None, pairing_code='drivee', admin_k
     def orders(current=Depends(driver)):
         with assistant.lock:
             state = runtime.snapshot()
-            assistant.prime(state['feed']['orders'], state)
-            cards = [assistant.card(o, state) for o in state['feed']['orders']]
+            displayed = assistant.feed_orders(state)
+            assistant.prime(displayed, state)
+            cards = [assistant.card(o, state) for o in displayed]
+            if feed_order == 'profitable_first':
+                # Stable presentation only: replay events and source CSV stay intact.
+                cards.sort(key=lambda card: not card['profitable'])
             return clock({'orders': cards,
                           'snapshot_id': assistant.issue_feed_view(state, cards), 'run_id': state['run_id'],
-                          'simulated_at': state['simulated_at'], 'sort': 'recorded_exact',
-                          'available_count': len(state['feed']['orders']), 'simulation': True})
+                          'simulated_at': state['simulated_at'], 'sort': feed_order,
+                          'available_count': len(cards), 'simulation': True,
+                          'presentation': 'feed_and_active_notifications' if feed_order == 'profitable_first' else 'recorded_feed'})
 
     @app.get('/demo/recorded/notifications')
     def recorded_notifications(current=Depends(driver)):
         with assistant.lock:
             state = runtime.snapshot()
-            return clock({'notifications': [dict(n, order=dict(assistant.card(n['order'], state),
-                          offered_price=n['price'], recorded_notification_id=n['id'])) for n in state['notifications']],
+            return clock({'notifications': [dict(n, order=assistant.card(assistant._notice_order(n), state))
+                          for n in state['notifications']],
                           'run_id': state['run_id'], 'simulated_at': state['simulated_at']})
 
     @app.get('/demo/smart-offer')
@@ -282,7 +293,8 @@ def create_recorded_app(folder, *, shift_id=None, pairing_code='drivee', admin_k
             if offer_id.startswith(state['run_id']+':'):
                 notice_id = offer_id[len(state['run_id'])+1:]
             notice = next((n for n in state['notifications'] if n['id'] == notice_id), None)
-            if not notice or notice_id in assistant.dismissed_notices:
+            active_notice = assistant._active_notice(state)
+            if not notice or not active_notice or active_notice['id'] != notice_id:
                 raise RecordedShiftError('Смарт-уведомление больше не доступно.')
             action = body.get('action')
             text = body.get('text') or {'accept': 'Бери', 'skip': 'Пропустить',
@@ -328,7 +340,8 @@ def create_recorded_app(folder, *, shift_id=None, pairing_code='drivee', admin_k
 
     @app.post('/demo/recorded/speech-finish')
     def speech_finish(body: dict, current=Depends(driver)):
-        return clock(assistant.speech_finish(str(body.get('utterance_id', ''))))
+        return clock(assistant.speech_finish(str(body.get('utterance_id', '')),
+            completed=body.get('completed'), playback_position_ms=body.get('playback_position_ms')))
 
     @app.post('/demo/recorded/command')
     def command(body: dict, current=Depends(driver)):
@@ -418,6 +431,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--folder', required=True)
     parser.add_argument('--shift-id')
+    parser.add_argument('--feed-order', choices=['profitable_first', 'recorded_exact'], default='profitable_first')
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--port', type=int, default=8002)
     parser.add_argument('--pairing-code', default='drivee')
@@ -442,7 +456,8 @@ def main(argv=None):
         key_path.write_text(secrets.token_urlsafe(36), encoding='utf-8')
     import uvicorn
     app = create_recorded_app(args.folder, shift_id=args.shift_id, pairing_code=args.pairing_code,
-                             admin_key=key_path.read_text(encoding='utf-8').strip(), models=args.models, output=args.output)
+                             admin_key=key_path.read_text(encoding='utf-8').strip(), models=args.models, output=args.output,
+                             feed_order=args.feed_order)
     server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, access_log=False))
     app.state.request_shutdown = lambda: setattr(server, 'should_exit', True)
     try:

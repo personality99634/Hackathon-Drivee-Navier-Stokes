@@ -236,14 +236,33 @@ def test_current_zone_comes_from_authenticated_driver_state(api):
         assert expected in result["speech_text"]
 
 
-def test_trip_information_does_not_disclose_other_driver_trip(api):
+@pytest.mark.parametrize("price,spoken_price", [(200.25, "200,25"), (99999.99, "99999,99")])
+def test_trip_information_does_not_disclose_other_driver_trip(api, monkeypatch, price, spoken_price):
     api.router.command = {"status": "matched", "action": "trip_info"}
+    original_order = api.runtime.engine._order
+
+    def exact_quote(*args, **kwargs):
+        order = original_order(*args, **kwargs)
+        return {**order, "offered_price": price} if order and order["order_id"] == "100" else order
+
+    monkeypatch.setattr(api.runtime.engine, "_order", exact_quote)
     result = plan(api, current_order_id="100")
     assert result["status"] == "matched" and result["order_id"] is None
     assert "нет" in result["speech_text"]
     own = plan(api, driver="7", current_order_id="100", screen="trip")
     assert own["order_id"] == "100" and "рублей" in own["speech_text"]
     assert own["remaining_minutes"] == 2
+    assert f"{spoken_price} рублей" in own["speech_text"]
+    assert len(own["speech_text"].split()) <= 12
+
+
+def test_help_keeps_full_display_text_and_short_spoken_examples(api):
+    api.router.command = {"status": "matched", "action": "help"}
+    result = plan(api)
+    assert result["status"] == "matched"
+    assert result["speech_text"] == "Прими заказ. Предложи цену. Заверши поездку."
+    assert len(result["speech_text"].split()) == 6
+    assert "открыть карточку" in result["message"] and "назвать текущий район" in result["message"]
 
 
 def test_queued_order_can_only_be_opened_by_its_driver(api):

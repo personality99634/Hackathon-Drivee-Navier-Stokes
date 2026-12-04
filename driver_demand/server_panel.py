@@ -518,8 +518,9 @@ class ServerPanel:
         messages = {"idle": "Сервер подготовлен. Кнопка «Начать прогон» запускает время записи.",
                     "running": "Запись CSV воспроизводится в реальном времени 1×.",
                     "finished": "Запись завершена. Для нового прогона выключите и снова подготовьте сервер."}
-        self.notice.configure(text=error or state.get("error") or state.get("message") or
-            (messages.get(simulation.get("status", "idle")) if state.get("ready") else "Подготовка архива и моделей…"),
+        message = error or state.get("error") or state.get("message") or (
+            messages.get(simulation.get("status", "idle"), "") if state.get("ready") else "Подготовка архива и моделей…")
+        self.notice.configure(text=self.recorded_panel.run_title(state) + "\n" + message,
             foreground=RED if error or state.get("error") else MUTED)
         self.updated.configure(text="Запись CSV · " +
             ("обновление…" if busy else "Получено: " + datetime.now().strftime("%H:%M:%S")))

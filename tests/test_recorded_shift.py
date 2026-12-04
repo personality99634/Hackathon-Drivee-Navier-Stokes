@@ -575,7 +575,7 @@ def speech_log(folder, tmp_path):
 
 
 def append(log, **changes):
-    item = {"csv_ts": at(2.345), "speaker": "assistant", "order_id": "001", "action": "offer",
+    item = {"csv_ts": at(2.345), "speaker": "assistant", "order_id": "001", "action": "info",
             "bid": 200, "text": "Предлагаю 200 рублей, хорошо?", "real_ts": REAL + timedelta(seconds=2.345),
             "utterance_id": "audio-1", **changes}
     return log.append(**item)
@@ -653,7 +653,7 @@ def test_logger_concurrent_ack_retries_flush_exactly_one_row(folder, tmp_path):
     _, clock, log = speech_log(folder, tmp_path)
     clock.seconds = 5
     with ThreadPoolExecutor(max_workers=8) as pool:
-        values = list(pool.map(lambda _: append(log, speaker="driver"), range(20)))
+        values = list(pool.map(lambda _: append(log, speaker="driver", action="command"), range(20)))
     assert sum(values) == 1
     with log.path.open(encoding="utf-8", newline="") as stream:
         assert len(list(csv.reader(stream))) == 2

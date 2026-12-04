@@ -196,6 +196,9 @@ class VoiceSession:
     wake_audio_at: float = 0.0
     wake_in_current_utterance: bool = False
     wake_confirmed: bool = False
+    # Transcript correlation only: the final ID of a standalone, confirmed
+    # address. Never used to authorize or parse an order action.
+    wake_context_id: str | None = None
     closed: bool = False
     released: bool = False
     disposal_started: bool = False
@@ -241,6 +244,7 @@ class VoiceSessions:
             if session.closed or now - session.last_activity > self.idle_ttl:
                 del self.sessions[session_id]
                 session.closed = True
+                session.wake_context_id = None
                 self._remember_closed(session_id, session.driver)
                 self.retiring[session_id] = session
                 expired.append(session)
@@ -254,6 +258,7 @@ class VoiceSessions:
 
     @staticmethod
     def _release(session):
+        session.wake_context_id = None
         if not session.released:
             session.released = True
             close_recognizer(session.recognizer)
@@ -303,6 +308,8 @@ class VoiceSessions:
             "wake_detected": False,
             "wake_confirmed": session.wake_confirmed,
             "wake_provisional": session.state == "listening" and not session.wake_confirmed,
+            "wake_context_id": session.wake_context_id if not session.smart_offer_id and not session.closed else None,
+            "speech_activation_id": None,
             "command": None,
             "utterance_id": None,
             "next_sequence": session.next_sequence,
@@ -427,6 +434,7 @@ class VoiceSessions:
             if session is not None:
                 self.sessions.pop(session_id)
                 session.closed = True
+                session.wake_context_id = None
                 self.retiring[session_id] = session
             return session
 
@@ -445,6 +453,7 @@ class VoiceSessions:
             for session in sessions:
                 self.sessions.pop(session.session_id)
                 session.closed = True
+                session.wake_context_id = None
                 self.retiring[session.session_id] = session
                 self._remember_closed(session.session_id, driver)
             for key, item in self.pending.items():
@@ -454,8 +463,17 @@ class VoiceSessions:
         self._dispose(sessions, finalizer=finalizer)
         return {"status": "closed"}
 
-    def shutdown(self):
-        """Retire sessions before closing the shared optional inference pool."""
+    def shutdown(self, *, finalizer_timeout=0):
+        """Retire sessions, optionally drain close tails, then close inference.
+
+        Recorded logging may need the shared decoder to finish an already
+        captured phrase. Waiting is opt-in and capped at three real seconds;
+        the normal city caller retains its non-waiting shutdown behavior.
+        """
+        timeout = float(finalizer_timeout)
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("finalizer_timeout must be finite and nonnegative")
+        timeout = min(timeout, 3.0)
         with self.lock:
             if self.closed:
                 return
@@ -464,16 +482,28 @@ class VoiceSessions:
             self.sessions.clear()
             for session in sessions:
                 session.closed = True
+                session.wake_context_id = None
                 self.retiring[session.session_id] = session
             for pending in self.pending.values():
                 pending['cancelled'] = True
         self._dispose(sessions)
+        deadline = time.monotonic() + timeout
+        while timeout:
+            with self.lock:
+                drained = not self.retiring
+            remaining = deadline - time.monotonic()
+            if drained or remaining <= 0:
+                break
+            # Never keep the manager lock while a finalizer needs it to retire,
+            # and never use the injectable simulation clock for this bound.
+            time.sleep(min(.01, remaining))
         close_recognizer(self.recognizer_factory)
 
     def _reset_gate(self, session):
         session.state = "waiting_wake"
         session.wake_in_current_utterance = False
         session.wake_confirmed = False
+        session.wake_context_id = None
         session.wake_at = session.wake_audio_at = 0.0
 
     def _check_smart_deadline(self, session, driver, *, validate=True):
@@ -628,6 +658,10 @@ class VoiceSessions:
             wake_detected = False
             command = None
             utterance_id = None
+            # Use one identity for this final, whether it is an address, an
+            # executable command, or speech outside an active command window.
+            speech_final_id = uuid.uuid4().hex if final and raw_heard else None
+            speech_activation_id = None
             smart_reply = None
             if session.smart_offer_id is not None:
                 if final and heard and not oversized_final:
@@ -646,7 +680,7 @@ class VoiceSessions:
                         reason = "clarify"
                     else:
                         command = reply_text
-                        utterance_id = uuid.uuid4().hex
+                        utterance_id = speech_final_id
                         session.state = "reply_complete"
             elif wake_match is not None and addressed_wake is None:
                 # Do not turn 'он сказал: эй драйви, прими первый заказ' into an
@@ -679,15 +713,21 @@ class VoiceSessions:
             if final and session.state == "listening":
                 if wake_match is not None:
                     command = raw_heard[wake_match[1] :].strip(" ,.!?:;") or None
+                    # A fresh address starts its own transcript context. A
+                    # whole address+request is already one final and must not
+                    # borrow an earlier standalone activation.
+                    session.wake_context_id = None if command else speech_final_id
                 elif not session.wake_in_current_utterance:
                     command = raw_heard.strip() or None
+                    if command and session.wake_confirmed:
+                        speech_activation_id = session.wake_context_id
                 else:
                     self._reset_gate(session)
                 # A partial wake result can be revised by the recognizer. Do
                 # not treat it as a command or leave an unconfirmed gate open.
                 session.wake_in_current_utterance = False
                 if command:
-                    utterance_id = uuid.uuid4().hex
+                    utterance_id = speech_final_id
                     self._reset_gate(session)
 
             session.next_sequence += 1
@@ -697,13 +737,14 @@ class VoiceSessions:
                 wake_detected=wake_detected,
                 command=command,
                 utterance_id=utterance_id,
+                speech_activation_id=speech_activation_id,
             )
             if smart_reply is not None:
                 response["smart_reply"] = smart_reply
             if final and raw_heard:
                 # Optional metadata for recorded evaluation. Normal city mode
                 # still does not persist transcripts or audio.
-                response["speech_final_id"] = utterance_id or uuid.uuid4().hex
+                response["speech_final_id"] = speech_final_id
                 response["recognized_text"] = raw_heard
                 if isinstance(result.get("speech_end_audio_s"), (int, float)):
                     response["speech_end_audio_s"] = result["speech_end_audio_s"]

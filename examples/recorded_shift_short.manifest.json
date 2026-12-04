@@ -1,0 +1,36 @@
+{
+  "kind": "development_example_not_final_shift",
+  "data_directory": "recorded_shift_short",
+  "source": "Recorded case shift 48455, driver 533, 2025-12-21; original window 01:26:45-01:29:45 Asia/Yakutsk, retaining the final notification TTL.",
+  "selection": "Original window selected by event density, not by prices, outcomes or model predictions.",
+  "density_reduction": "Keep every second chronological notification (even ordinal), and every second other order by first observation then numeric ID. Use the same ID mask in every feed snapshot and preserve paired pickup values.",
+  "prices_or_outcomes_or_model_used_for_selection": false,
+  "statistics": {
+    "order_count": 64,
+    "feed_snapshots": 43,
+    "notifications": 10,
+    "feed_min": 4,
+    "feed_max": 12,
+    "feed_mean": 8.418604651162791,
+    "median_notification_gap_seconds": 20.0,
+    "max_simultaneous_notifications": 3,
+    "metadata": {
+      "shift_id": "48455",
+      "driver_id": "533",
+      "source_start": "2025-12-21 01:26:45.000",
+      "start_at": "2025-12-21 01:26:45.000",
+      "timezone": "Asia/Yakutsk",
+      "duration_seconds": 204.0,
+      "end_at": "2025-12-21 01:30:09.000",
+      "last_event_at": "2025-12-21 01:29:40.000",
+      "notification_ttl_seconds": 30.0,
+      "speed": 1
+    }
+  },
+  "sha256": {
+    "feed_snapshots.csv": "84af87a81fc1571073f70a351bb46418f1cae117958281ffba5d7a59ab261739",
+    "smart_notifications.csv": "bcc344a66bf4fb0552c0b66f1ca4302d7b885fc83a286eb2cfb0f29ea744baf5",
+    "orders.csv": "f9c5060be2fa6c4ede5f91efadaa4e85dc4e1d4e5e063dce53637343e1311a41",
+    "zone_distances.csv": "e33069d982f15c28af20d6018b0fbfb033e4e36fa80e2658517ee20e25822063"
+  }
+}

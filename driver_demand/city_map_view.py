@@ -11,6 +11,7 @@ from tkinter import font as tkfont
 from xml.etree import ElementTree as ET
 
 from .city_map import map_routes, zone_key
+from .nearby import nearest_neighbors
 
 BG = "#111824"
 SURFACE = "#1b2636"
@@ -607,10 +608,7 @@ class CityMapView(ttk.Frame):
     def neighbors(self, zone):
         if not self.layout:
             return []
-        return sorted(
-            ((z, km) for z, km in self.layout["distances"][zone].items() if z != zone),
-            key=lambda pair: (pair[1], zone_key(pair[0])),
-        )[:4]
+        return nearest_neighbors(zone, {(zone, z): km for z, km in self.layout["distances"][zone].items()})
 
     def select_zone(self, zone, center=False):
         if zone not in self.points:

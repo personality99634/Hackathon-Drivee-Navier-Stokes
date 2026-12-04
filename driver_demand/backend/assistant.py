@@ -67,12 +67,12 @@ class DriverAssistant:
         state = self.store.state(driver, at)
         if not state and not profile.home_zone:
             raise DataError(
-                "Передайте состояние водителя с районом или задайте home_zone в профиле"
+                "Укажите район водителя."
             )
         zone = state["zone"] if state else profile.home_zone
         if zone not in self.city.zones or zone == "other":
             raise DataError(
-                "Нужен отдельный район, известный модели; other недостаточно для маршрутизации"
+                "Выберите район из списка."
             )
         facts = self.store.rows(
             "SELECT COUNT(*) AS rides,COALESCE(SUM(fare),0) AS revenue FROM trips WHERE driver_id=? AND done_ts>=? AND done_ts<=?",
@@ -202,7 +202,7 @@ class DriverAssistant:
             )
         )
         if not rows:
-            raise DataError("Нет районов с известным расстоянием в пределах часа")
+            raise DataError("Нет доступных районов в пределах часа.")
         staying = next((r for r in rows if r["zone"] == origin), None)
         result = {
             "action": "waiting_zone" if available_from is None else "after_dropoff",
@@ -269,7 +269,7 @@ class DriverAssistant:
                 net = float(rates[offset : offset + length, z][mask].sum() / 4)
                 plans.append((net, offset, z))
         if not plans:
-            raise DataError("Не удалось разместить смену в ближайшие 24 часа")
+            raise DataError("Нет подходящей смены на ближайшие сутки.")
         plans.sort(reverse=True)
         net, offset, z = plans[0]
         start = forecast["slots"][offset]
@@ -287,8 +287,8 @@ class DriverAssistant:
                 {"start": str(start + i * SLOT), "end": str(start + j * SLOT)}
             )
             i = j
-        break_text = "без перерывов" if not breaks else "с одним перерывом" if len(breaks) == 1 else f"с {len(breaks)} перерывами"
-        finish_text = spoken_clock(end) + (" следующего дня" if end.date() != start.date() else "")
+        break_text = "Без перерывов" if not breaks else "Один перерыв" if len(breaks) == 1 else f"Перерывов: {len(breaks)}"
+        finish_text = end.strftime("%H:%M") + (" следующего дня" if end.date() != start.date() else "")
         result = {
             "action": "shift_plan",
             "as_of": str(at),
@@ -308,7 +308,7 @@ class DriverAssistant:
                 "Сценарий работы в одном районе; последовательность будущих поездок и перемещений пока неизвестна",
                 "План на следующие 24 часа; его следует пересчитывать по мере поступления заказов",
             ],
-            "speech_text": f"С {spoken_clock(start)} до {finish_text} {break_text}",
+            "speech_text": f"С {start:%H:%M} до {finish_text}. {break_text}.",
         }
         result["recommendation_id"] = self.store.log_recommendation(
             driver, at, end, "shift_plan", result
@@ -371,15 +371,15 @@ class DriverAssistant:
             )
         )
         if decision == "finish_shift":
-            speech = "Пора закончить смену: цель по выручке достигнута" if goal_met else f"Пора закончить смену: вы работаете уже {spoken_work_time(activity['active_minutes'])}"
+            speech = "Заканчивайте смену: цель достигнута." if goal_met else f"Заканчивайте: отработано {spoken_work_time(activity['active_minutes'])}."
         elif decision == "take_break":
-            speech = f"Да, вы работаете уже {spoken_work_time(activity['continuous_active_minutes'])}"
+            speech = f"Да. Отработано {spoken_work_time(activity['continuous_active_minutes'])}."
         elif decision == "consider_break":
-            speech = "Да, сейчас в районе низкая выручка"
+            speech = "Да. Здесь низкая выручка."
         else:
-            speech = "Нет, сейчас можно продолжать"
+            speech = "Нет. Продолжайте работу."
         if timing == "after_dropoff":
-            speech += ". После завершения поездки"
+            speech = "Заканчивайте смену после высадки." if decision == "finish_shift" else "Перерыв после высадки."
         result = {
             "action": "break",
             "decision": decision,
@@ -406,14 +406,14 @@ class DriverAssistant:
         profile, state, origin, _ = self.context(driver, at)
         if state and state["status"] == "on_trip":
             raise DataError(
-                "Водитель в поездке. Для планирования после неё используйте after_dropoff"
+                "Вы в поездке. Спросите про высадку."
             )
         rows = self.store.rows(
             "SELECT * FROM orders WHERE order_id=? AND historical=0 AND status='open' AND created_ts<=? AND expires_ts>?",
             (str(order_id), str(at), str(at)),
         )
         if not rows:
-            raise DataError("Заказ отсутствует, истёк или уже недоступен")
+            raise DataError("Заказ недоступен. Обновите ленту.")
         order = rows[0]
         km, minutes = self.distance(origin, order["from_zone"], profile)
         if km is None:
@@ -556,7 +556,7 @@ class DriverAssistant:
                 "Расчётная возможность сравнивает предложенный переезд с ожиданием в текущем районе на момент рекомендации",
                 "Принятая рекомендация — ответ клиента, а не доказательство выполненного действия; для оценки эффекта нужен эксперимент",
             ],
-            "speech_text": f"Вы сделали {len(trips)} {russian_count(len(trips), ('заказ', 'заказа', 'заказов'))}, заработали {round(revenue)} рублей",
+            "speech_text": f"{len(trips)} {russian_count(len(trips), ('заказ', 'заказа', 'заказов'))}, {round(revenue)} рублей.",
         }
         return result
 
@@ -582,13 +582,7 @@ class DriverAssistant:
                     "Выберите функцию кнопкой",
                 )
             if routing["status"] != "matched":
-                prompt = (
-                    "Уточните, какая помощь нужна: "
-                    + " или ".join(c["label"] for c in routing["candidates"][:2])
-                    + "?"
-                    if routing["status"] == "ambiguous"
-                    else "Уточните запрос"
-                )
+                prompt = "Выберите нужную функцию." if routing["status"] == "ambiguous" else "Уточните запрос"
                 return self.clarification(driver, at, routing, prompt)
             action = routing["action"]
         travel_limit = query.max_travel_minutes
@@ -650,7 +644,7 @@ class DriverAssistant:
                             "action": action,
                             "required_fields": ["dropoff_zone", "dropoff_ts"],
                         },
-                        "Выберите заказ для совета после высадки",
+                        "Выберите заказ для высадки.",
                     )
             result = self.zone_ranking(
                 driver,

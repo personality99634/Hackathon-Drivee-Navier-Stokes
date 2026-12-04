@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from driver_demand.backend.city_replay import CityReplay
@@ -60,22 +61,110 @@ def test_inclusive_one_to_three_minutes_and_dropoff_economics(replay, remaining,
         assert offer["pickup_minutes"] == 0
         assert offer["total_pickup_minutes"] == remaining / 60
         assert offer["pickup_estimate_count"] == 0
-        assert offer["speech_text"] == "От района 2 до 1-го, 500 рублей, 3 километра"
+        assert offer["speech_text"].startswith("Выгодный заказ: 2 в 1,")
+        assert "подача 0 метров" in offer["speech_text"]
+        assert len(offer["speech_text"].split()) <= 10
     assert rt.engine.order("102") is None  # archived cancellation never offered
 
 
-def test_other_district_and_unprofitable_candidates_are_not_notified(replay):
+def test_nearby_candidates_are_not_filtered_by_income_threshold(replay):
     rt = begin(replay)
     profile = rt.store.profile("23357")
     rt.store.update_profile(
         "23357", profile.model_copy(update={"minimum_net_per_hour": 100000})
     )
-    assert poll(replay)["offer"] is None
+    offer = poll(replay)["offer"]
+    assert offer["order"]["profitable"] is False
+    assert not offer["speech_text"].startswith("Выгодный заказ")
+    assert len(offer["speech_text"].split()) <= 12
     rt.store.update_profile("23357", profile)
-    # At 12:41 the only open order is 104 from zone 1; this trip ends in 2.
+    # Zone 1 is linked to destination 2, so an adjacent pickup is eligible too.
     begin(replay, remaining=180, pickup_seconds=2250)
     assert [r["order_id"] for r in rt.engine.orders()] == ["104"]
+    offer = poll(replay)["offer"]
+    assert offer["order"]["order_id"] == "104"
+    assert offer["order"]["from_zone"] == "1"
+    assert offer["pickup_estimate_source"] == "zone_distances.csv"
+
+
+@pytest.mark.parametrize("action", ["accept", "bid"])
+def test_feed_nearby_offer_accepts_directly_without_a_current_trip(replay, action):
+    seek(replay, "12:01:30")
+    rt = replay["app"].state.demo
+    rt.store.update_profile("23357", rt.store.profile("23357").model_copy(
+        update={"minimum_net_per_hour": 100000}))
+    offer = poll(replay)["offer"]
+    assert offer["context_kind"] == "feed" and offer["current_order_id"] is None
+    assert offer["origin_zone"] == "1" and offer["order"]["order_id"] == "100"
+    assert offer["order"]["profitable"] is False
+    assert rt.validate_smart_offer("23357", offer["id"])["remaining_seconds"] > 0
+    body = {"action": action}
+    if action == "bid":
+        body["price"] = 222
+    result = respond(replay, offer, body)
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "accepted" and result.json()["queued_order"] is None
+    snapshot = result.json()["trip_snapshot"]
+    assert snapshot["order"]["order_id"] == "100"
+    assert snapshot["session"]["active_order_id"] == "100"
+    assert snapshot["session"]["queued_order_id"] is None and snapshot["run_id"] == rt.run_id
+    assert rt.active_order("23357")["order_id"] == "100"
+    assert rt.smart_offers.queued("23357") is None
+    assert result.json()["accepted_price"] == (222 if action == "bid" else offer["order"]["offered_price"])
+
+
+def test_fifth_neighbor_is_not_near_and_missing_links_are_not_invented(replay):
+    seek(replay, "12:05:01")
+    rt = replay["app"].state.demo
+    rt.assistant.distances = {("1", str(zone)): float(zone) for zone in (3, 4, 5, 6)}
+    rt.assistant.distances[("1", "2")] = 10
+    assert poll(replay)["offer"] is None  # The only open pickup is the fifth neighbor, 2.
+    rt.assistant.distances[("1", "2")] = 1
+    offer = poll(replay)["offer"]
+    assert offer["order"]["from_zone"] == "2"
+    del rt.assistant.distances[("1", "2")]
+    with pytest.raises(HTTPException):
+        rt.validate_smart_offer("23357", offer["id"])
+    assert respond(replay, offer, {"action": "accept"}).status_code == 409
     assert poll(replay)["offer"] is None
+
+
+def test_feed_voice_context_expires_when_driver_moves_or_starts_a_trip(replay):
+    seek(replay, "12:01:30")
+    rt = replay["app"].state.demo
+    offer = poll(replay)["offer"]
+    rt._put_state("23357", "available", "2")
+    with pytest.raises(HTTPException):
+        rt.validate_smart_offer("23357", offer["id"])
+    assert respond(replay, offer, {"action": "accept"}).status_code == 409
+    assert rt.active_order("23357") is None
+    seek(replay, "12:01:30")
+    offer = poll(replay)["offer"]
+    post(replay, "/demo/orders/100/accept", {})
+    with pytest.raises(HTTPException):
+        rt.validate_smart_offer("23357", offer["id"])
+    assert respond(replay, offer, {"action": "accept"}).status_code == 409
+
+
+@pytest.mark.parametrize("entry_point", ["poll", "respond", "voice"])
+def test_open_nearby_offer_survives_profitability_threshold_changes(replay, entry_point):
+    rt = begin(replay)
+    offer = poll(replay)["offer"]
+    assert offer["order"]["profitable"] is True
+    profile = rt.store.profile("23357")
+    rt.store.update_profile(
+        "23357", profile.model_copy(update={"minimum_net_per_hour": 100000})
+    )
+
+    # Profitability controls the badge and phrasing, never proximity eligibility.
+    if entry_point == "poll":
+        assert poll(replay)["offer"]["id"] == offer["id"]
+    elif entry_point == "respond":
+        assert respond(replay, offer, {"action": "accept"}).json()["status"] == "queued"
+    else:
+        assert rt.validate_smart_offer("23357", offer["id"])["remaining_seconds"] > 0
+    assert rt.active_order("23357")["order_id"] == "100"
+    assert rt.engine.order("101")["status"] == ("queued" if entry_point == "respond" else "open")
 
 
 def test_generated_narration_is_never_an_order_reply(replay):
@@ -90,20 +179,19 @@ def test_generated_narration_is_never_an_order_reply(replay):
     assert respond(replay, offer, {"text": "бери"}).json()["status"] == "queued"
 
 
-@pytest.mark.parametrize("km,spoken", [(3.962, "4 километра"), (1.234, "1,2 километра"), (0.012, "12 метров")])
-def test_smart_narration_rounds_distance_without_changing_card(replay, monkeypatch, km, spoken):
+@pytest.mark.parametrize("km,metres", [(3.962, 3962), (1.234, 1234), (0.012, 12)])
+def test_smart_narration_uses_pickup_distance_with_short_phrase(replay, monkeypatch, km, metres):
     rt = begin(replay)
-    select = rt.smart_offers._select_card
+    estimate = rt.smart_offers._pickup
 
     def candidate(*args, **kwargs):
-        card = select(*args, **kwargs)
-        card["trip_distance_km"] = km
-        return card
+        return {**estimate(*args, **kwargs), "km": km}
 
-    monkeypatch.setattr(rt.smart_offers, "_select_card", candidate)
+    monkeypatch.setattr(rt.smart_offers, "_pickup", candidate)
     offer = poll(replay)["offer"]
-    assert offer["speech_text"].endswith(spoken)
-    assert offer["order"]["trip_distance_km"] == km
+    assert f"подача {metres} метров" in offer["speech_text"]
+    assert len(offer["speech_text"].split()) <= 10
+    assert offer["order"]["pickup_km"] == round(km, 2)
 
 
 def test_thirty_wall_seconds_expiry_does_not_restart_on_poll(replay, monkeypatch):

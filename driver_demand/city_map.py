@@ -15,10 +15,7 @@ import sqlite3
 
 import numpy as np
 
-
-def zone_key(value):
-    value = str(value)
-    return (0, int(value)) if value.isdigit() else (1, value)
+from .nearby import zone_key
 
 
 def build_layout(rows):

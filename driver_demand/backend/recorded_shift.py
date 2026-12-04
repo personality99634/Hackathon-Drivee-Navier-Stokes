@@ -25,6 +25,8 @@ from typing import Callable
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ..nearby import nearby_zones
+
 
 class RecordedShiftError(ValueError):
     pass
@@ -378,6 +380,9 @@ class RecordedShiftRuntime:
     def distance(self, zone_a, zone_b):
         return self._recording._distances.get((_identifier(zone_a, "zone_a"), _identifier(zone_b, "zone_b")))
 
+    def nearby_zones(self, origin):
+        return nearby_zones(origin, self._recording._distances)
+
     def _snapshot(self, elapsed):
         source = self._recording
         idle = self._run_id is None
@@ -493,9 +498,10 @@ class RecordedShiftRuntime:
 class RecordedSpeechLog:
     """Seven-column CSV of actual speech acknowledgements, with persistent IDs.
 
-Call append only when playback starts or driver speech actually ends. Merely
-queuing TTS must not call this class. The sidecar is an append-only recovery and
-idempotency journal; the public CSV keeps exactly the requested seven columns.
+Call append only for actual speech, never for queued TTS or internal reasoning.
+One utterance may refer to several orders: its rows form a single durable,
+idempotent batch. The sidecar also reads legacy single-row journal entries;
+the public CSV keeps exactly the requested seven columns.
 """
 
     COLUMNS = ("ts", "speaker", "order_id", "action", "bid", "text", "real_ts")
@@ -511,16 +517,29 @@ idempotency journal; the public CSV keeps exactly the requested seven columns.
         self._journal = self.path.with_name(self.path.name + ".utterances.jsonl")
         self._csv_now, self._real_now = csv_now, real_now
         self._lock, self._records = threading.RLock(), {}
+        self._csv_pending = False
         if self._journal.exists():
             with self._journal.open(encoding="utf-8") as stream:
                 for line in stream:
                     try:
                         event = json.loads(line)
                         key = _identifier(event["utterance_id"], "utterance_id")
-                        row = event["row"]
-                        if set(row) != set(self.COLUMNS) or key in self._records:
+                        if "rows" in event and "row" in event:
                             raise ValueError("Invalid journal record")
-                        self._records[key] = row
+                        rows = event["rows"] if "rows" in event else [event["row"]]
+                        if (not isinstance(rows, list) or not rows or key in self._records
+                                or any(not isinstance(row, dict) or set(row) != set(self.COLUMNS)
+                                       for row in rows)):
+                            raise ValueError("Invalid journal record")
+                        identities = [row["order_id"] for row in rows]
+                        shared = {field: rows[0][field] for field in self.COLUMNS if field != "order_id"}
+                        if (any(not isinstance(identity, str) for identity in identities)
+                                or len(set(identities)) != len(identities)
+                                or (len(rows) > 1 and "" in identities)
+                                or any(any(row[field] != value for field, value in shared.items())
+                                       for row in rows)):
+                            raise ValueError("Invalid utterance batch")
+                        self._records[key] = rows
                     except (ValueError, KeyError, TypeError) as exc:
                         raise RecordedShiftError("Повреждён журнал речевых событий") from exc
         elif self.path.exists() and self.path.stat().st_size:
@@ -529,7 +548,7 @@ idempotency journal; the public CSV keeps exactly the requested seven columns.
             if rows != [list(self.COLUMNS)]:
                 raise RecordedShiftError("Существующий речевой CSV не имеет журнала идемпотентности")
         # Recover an acknowledged event if the process stopped after its journal
-        # commit and before the CSV flush. Do not lose or duplicate its row.
+        # commit and before the CSV flush. Recover every row of the utterance.
         self._write_csv()
 
     def _write_csv(self):
@@ -537,12 +556,14 @@ idempotency journal; the public CSV keeps exactly the requested seven columns.
         with temporary.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=self.COLUMNS)
             writer.writeheader()
-            writer.writerows(self._records.values())
+            for rows in self._records.values():
+                writer.writerows(rows)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, self.path)
+        self._csv_pending = False
 
-    def append(self, *, csv_ts, speaker, order_id=None, action, bid=None, text, real_ts, utterance_id):
+    def append(self, *, csv_ts, speaker, order_id=None, order_ids=None, action, bid=None, text, real_ts, utterance_id):
         key = _identifier(utterance_id, "utterance_id")
         if speaker not in {"assistant", "driver"}:
             raise RecordedShiftError("speaker должен быть assistant или driver")
@@ -550,33 +571,61 @@ idempotency journal; the public CSV keeps exactly the requested seven columns.
             raise RecordedShiftError("Нужен непустой текст фактически произнесённой реплики")
         csv_at, real_at = _csv_time(csv_ts), _real_time(real_ts)
         action = _identifier(action, "action")
-        order_id = _identifier(order_id, "order_id") if order_id is not None else ""
+        allowed = {"announce", "recommend", "info"} if speaker == "assistant" else {"command"}
+        if action not in allowed:
+            raise RecordedShiftError("action не соответствует роли speaker")
+        if order_ids is None:
+            identities = [_identifier(order_id, "order_id")] if order_id is not None else [""]
+        else:
+            if order_id is not None or isinstance(order_ids, (str, bytes, dict)):
+                raise RecordedShiftError("Укажите order_id либо список order_ids")
+            try:
+                identities = list(dict.fromkeys(_identifier(item, "order_id") for item in order_ids))
+            except TypeError as exc:
+                raise RecordedShiftError("order_ids должен быть последовательностью идентификаторов") from exc
+            if not identities:
+                identities = [""]
         if bid is not None:
             bid = _number(bid, "bid", positive=True)
             if bid > 100000 or abs(bid * 100-round(bid * 100)) > 1e-7:
                 raise RecordedShiftError("Недопустимая ставка")
-        row = dict(zip(self.COLUMNS, (csv_at.isoformat(sep=" ", timespec="seconds"), speaker, order_id, action,
+        row = dict(zip(self.COLUMNS, (csv_at.isoformat(sep=" ", timespec="seconds"), speaker, "", action,
                    format(bid, ".2f").rstrip("0").rstrip(".") if bid is not None else "", text,
                    real_at.astimezone(self._timezone).replace(tzinfo=None).isoformat(sep=" ", timespec="milliseconds"))))
+        rows = [dict(row, order_id=identity) for identity in identities]
         with self._lock:
+            if self._csv_pending:
+                # A committed journal batch may outlive a failed CSV replace.
+                # Repair before either acknowledging a retry or appending more.
+                self._write_csv()
             if key in self._records:
-                if self._records[key] != row:
+                # The same set of references is the same utterance, even if an
+                # unordered caller supplies the IDs in a different order on retry.
+                if ({item["order_id"]: item for item in self._records[key]}
+                        != {item["order_id"]: item for item in rows}):
                     raise RecordedShiftError("utterance_id уже использован для другой реплики")
                 return False
             now = self._csv_now()
             if now is None or csv_at > _csv_time(now) or real_at > _real_time(self._real_now()):
                 raise RecordedShiftError("Нельзя записать ещё не наступившее речевое событие")
-            event = json.dumps({"utterance_id": key, "row": row}, ensure_ascii=False)
+            event = json.dumps({"utterance_id": key, "rows": rows}, ensure_ascii=False)
             with self._journal.open("a", encoding="utf-8", newline="\n") as stream:
                 stream.write(event + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
-            self._records[key] = row
+            self._records[key] = rows
+            self._csv_pending = True
+            if len(rows) > 1:
+                # Publish a multi-order utterance in one replace: readers see
+                # either the old CSV or the complete batch, never half a phrase.
+                self._write_csv()
+                return True
             try:
                 with self.path.open("a", encoding="utf-8", newline="") as stream:
-                    csv.DictWriter(stream, fieldnames=self.COLUMNS).writerow(row)
+                    csv.DictWriter(stream, fieldnames=self.COLUMNS).writerows(rows)
                     stream.flush()
                     os.fsync(stream.fileno())
+                self._csv_pending = False
             except OSError:
                 self._write_csv()
             return True

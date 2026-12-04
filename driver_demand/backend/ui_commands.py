@@ -124,7 +124,7 @@ def _navigation(text: str) -> dict | None:
             return None
         numbered_tab = _TAB_ORDER[index - 1]
         if tail and tab != numbered_tab:
-            return _clarify(text, "conflicting_tab", "Номер и название вкладки не совпадают. Назовите вкладку.")
+            return _clarify(text, "conflicting_tab", "Вкладки не совпадают. Назовите одну.")
         tab = numbered_tab
     return _matched(text, "navigate", tab=tab) if tab else None
 
@@ -143,7 +143,7 @@ def _semantic_text(text: str) -> str:
     return " ".join(text.split())
 
 
-def _clarify(text: str, reason: str, message: str = "Повторите одну команду: например, «прими первый заказ».") -> dict:
+def _clarify(text: str, reason: str, message: str = "Повторите одну команду.") -> dict:
     return {"status": "clarify", "text": text, "reason": reason, "message": message}
 
 
@@ -344,7 +344,7 @@ class UiCommandRouter:
             semantic = self._semantic(clean)
         except (EmbeddingUnavailable, RuntimeError, ValueError):
             # The existing assistant exposes its own model availability message.
-            return _clarify(clean, "semantic_unavailable", "Не удалось понять команду. Скажите, например, «прими первый заказ».")
+            return _clarify(clean, "semantic_unavailable", "Не понял. Повторите команду.")
         if guarded is not None:
             # Read-only detail/location requests have closely related advice
             # neighbours. Their explicit full grammar allows a smaller margin.
@@ -385,11 +385,11 @@ class UiCommandRouter:
                 parts = _bid_parts(target)
                 return _matched(text, "bid_order", **parts) if parts else _clarify(text, "invalid_price_or_target")
             selector = _selector(target)
-            return _matched(text, "accept_order", selector=selector) if selector else _clarify(text, "missing_or_ambiguous_target", "Уточните номер заказа в ленте: например, «прими второй заказ».")
+            return _matched(text, "accept_order", selector=selector) if selector else _clarify(text, "missing_or_ambiguous_target", "Назовите номер заказа.")
         bid = re.fullmatch(rf"{_BID}(?: (?:мне )?(.*))?", text)
         if bid and not text.startswith("поставь отметку "):
             parts = _bid_parts(bid[1] or "")
-            return _matched(text, "bid_order", **parts) if parts else _clarify(text, "invalid_price_or_target", "Назовите заказ и одну сумму: например, «предложи первому заказу 200 рублей».")
+            return _matched(text, "bid_order", **parts) if parts else _clarify(text, "invalid_price_or_target", "Назовите заказ и одну сумму.")
         reversed_bid = re.fullmatch(rf"(.+?) ({_BID}) (.+)", text)
         if reversed_bid and _selector(reversed_bid[1]) is not None:
             parts = _bid_parts(reversed_bid[1] + " " + reversed_bid[3])

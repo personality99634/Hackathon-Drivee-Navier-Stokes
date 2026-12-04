@@ -104,6 +104,8 @@ class RecordedController:
 
     def _loading_state(self):
         return {"process_state": "starting", "ready": False,
+                "server": {"folder": self.config.get("folder")},
+                "recording": {"shift_id": self.config.get("shift_id")},
                 "message": f"Подготовка архива и моделей · {int(time.monotonic() - self.launched_at)} с"}
 
     def _own_loading_error(self, error):
@@ -255,6 +257,9 @@ class RecordedPanel(ttk.Frame):
         self.stop_button = ttk.Button(controls, text="Выключить сервер", command=self.stop, state="disabled")
         self.stop_button.pack(side="left")
         ttk.Button(controls, text="Журнал запуска", command=self._logs).pack(side="right")
+        self.run_label = ttk.Label(self, text=self.run_title(),
+                                   font=("Segoe UI Semibold", 12), wraplength=1100)
+        self.run_label.pack(anchor="w", pady=(0, 4))
         self.status_label = ttk.Label(self, text="Проверяем отдельный сервер…", wraplength=1100)
         self.status_label.pack(anchor="w")
         self.clock_label = ttk.Label(self, text="—", font=("Segoe UI Semibold", 26))
@@ -315,7 +320,10 @@ class RecordedPanel(ttk.Frame):
             self.folder.set(folder)
 
     def prepare(self):
+        if self.closed or self.busy:
+            return
         folder, shift = self.folder.get().strip(), self.shift.get().strip()
+        self.run_label.configure(text=self.run_title({}))
         self._submit(lambda: self.controller.prepare(folder, shift))
 
     def start(self):
@@ -364,6 +372,7 @@ class RecordedPanel(ttk.Frame):
             self.busy = False
             if error:
                 self.current = {"process_state": "stopped" if self.current.get("process_state") == "stopped" else "unavailable", "ready": False}
+                self.run_label.configure(text=self.run_title(self.current))
                 self.status_label.configure(text=error)
                 self._render_trips(self.current)
                 self._buttons()
@@ -385,6 +394,21 @@ class RecordedPanel(ttk.Frame):
             return str(value.get("status") or value.get("state") or "—")
         return str(value or "—")
 
+    def run_title(self, state=None):
+        """Use the loaded recording when available; the run ID exists only after start."""
+        state = self.current if state is None else state
+        simulation, recording = state.get("simulation") or {}, state.get("recording") or {}
+        source_folder = (state.get("server") or {}).get("folder")
+        folder = str(source_folder or self.folder.get().strip())
+        name = (Path(folder).name or folder) if folder else "папка не выбрана"
+        shift = recording.get("shift_id") or simulation.get("shift_id")
+        if not shift and not source_folder:
+            shift = self.shift.get().strip()
+        title = f"Прогон: {name} · " + (f"смена №{shift}" if shift else "смена определяется по CSV")
+        if simulation.get("run_id"):
+            title += " · ID: " + str(simulation["run_id"])
+        return title
+
     def _render(self, state):
         simulation = state.get("simulation") or {}
         recording = state.get("recording") or {}
@@ -392,6 +416,7 @@ class RecordedPanel(ttk.Frame):
         if source_folder:
             self.folder.set(str(source_folder))
             self.shift.set(str(recording.get("shift_id") or ""))
+        self.run_label.configure(text=self.run_title(state))
         status = simulation.get("status", "idle")
         labels = {"idle": "Готово к запуску", "running": "Воспроизведение идёт", "finished": "Запись завершена. Для нового запуска выключите и снова подготовьте сервер записи."}
         message = state.get("error") or state.get("message") or (labels.get(status, status) if state.get("ready") else "Подготовка моделей и архива…")

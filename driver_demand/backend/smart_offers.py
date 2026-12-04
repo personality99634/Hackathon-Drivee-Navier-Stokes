@@ -1,4 +1,4 @@
-"""Near-dropoff offers: archive candidates, wall-clock TTL, run-scoped dedup.
+"""Nearby offers in the feed and near dropoff; wall-clock TTL and run dedup.
 
 The runtime lock covers all methods. Merely displaying an offer never reserves
 an order: a competing driver may still take it until the recipient responds.
@@ -16,6 +16,8 @@ import time
 from fastapi import HTTPException
 
 from ..data import DataError, timestamp
+from ..nearby import nearby_zones
+from .smart_speech import smart_offer_speech
 
 
 OFFER_SECONDS = 30.0
@@ -34,7 +36,7 @@ class SmartOffers:
                 current_order_id TEXT NOT NULL,order_id TEXT NOT NULL,status TEXT NOT NULL,
                 UNIQUE(run_id,driver_id,current_order_id,order_id))"""
             )
-            # A server restart cannot renew an already shown twenty-second
+            # A server restart cannot renew an already shown thirty-second
             # prompt. The audit row still prevents redisplaying the same offer.
             db.execute(
                 "UPDATE demo_smart_offers SET status='expired' WHERE status='shown'"
@@ -105,8 +107,27 @@ class SmartOffers:
             ),
         }
 
+    def _origin(self, driver, current):
+        if current:
+            return current["to_zone"]
+        state = self.runtime._state(driver)
+        return state["zone"] if state and state["status"] == "available" else None
+
+    def _nearby(self, zone):
+        return nearby_zones(zone, self.runtime.assistant.distances) if zone is not None else ()
+
+    def _pickup(self, driver, row, zone, *, at=None, current=None):
+        if current is not None and row["from_zone"] == zone:
+            return self._estimate(driver, zone, at=at)
+        km, minutes = self.runtime.assistant.distance(
+            zone, row["from_zone"], self.runtime.store.profile(driver)
+        )
+        return {"km": km, "minutes": minutes, "count": 0, "source": "zone_distances.csv",
+                "description": "Оценка подачи по расстоянию между районами; точный GPS отсутствует"}
+
     def _card(self, driver, row, zone, *, at=None, include_quote=True):
-        estimate = self._estimate(driver, zone, at=at)
+        current = self.runtime.active_order(driver)
+        estimate = self._pickup(driver, row, zone, at=at, current=current)
         card = self.runtime._card(
             driver,
             row,
@@ -120,8 +141,7 @@ class SmartOffers:
             pickup_estimate_description=estimate["description"],
             pickup_estimate_count=estimate["count"],
         )
-        current = self.runtime.active_order(driver)
-        if current:
+        if current and estimate["minutes"] is not None:
             card["estimated_dropoff_ts"] = str(
                 self.runtime._due(current)
                 + timedelta(seconds=estimate["minutes"] * 60 + row["trip_duration_s"])
@@ -137,10 +157,14 @@ class SmartOffers:
         """
         rt = self.runtime
         at = str(timestamp(at))
+        zones = self._nearby(self._origin(driver, current))
+        if not zones:
+            return []
+        placeholders = ",".join("?" for _ in zones)
         with rt.engine.connect() as db:
             ids = db.execute(
-                """SELECT l.order_id FROM demo_replay_lifecycles l
-                WHERE l.from_zone=? AND l.created_ts<=? AND l.close_ts>?
+                f"""SELECT l.order_id FROM demo_replay_lifecycles l
+                WHERE l.from_zone IN ({placeholders}) AND l.created_ts<=? AND l.close_ts>?
                   AND (l.accept_ts IS NULL OR l.accept_ts>?)
                   AND NOT EXISTS(SELECT 1 FROM demo_replay_claims c
                     WHERE c.run_id=? AND c.order_id=l.order_id AND c.claimed_ts<=?)
@@ -148,7 +172,7 @@ class SmartOffers:
                     WHERE s.run_id=? AND s.driver_id=? AND s.current_order_id=? AND s.order_id=l.order_id)
                 ORDER BY l.created_ts DESC,l.order_id LIMIT 10000""",
                 (
-                    current["to_zone"],
+                    *zones,
                     at,
                     at,
                     at,
@@ -156,7 +180,7 @@ class SmartOffers:
                     at,
                     rt.run_id,
                     driver,
-                    current["order_id"],
+                    current["order_id"] if current else "",
                 ),
             ).fetchall()
             return [
@@ -168,11 +192,12 @@ class SmartOffers:
 
     def _select_card(self, driver, current, at, *, preview=False):
         candidates = []
+        origin = self._origin(driver, current)
         for row in self._candidate_rows(driver, current, at):
             card = self._card(
-                driver, row, current["to_zone"], at=at, include_quote=False
+                driver, row, origin, at=at, include_quote=False
             )
-            if card["profitable"]:
+            if card["pickup_km"] is not None:
                 if preview:
                     return card
                 candidates.append((row, card))
@@ -181,17 +206,17 @@ class SmartOffers:
         row, _ = min(
             candidates,
             key=lambda item: (
+                item[1]["pickup_km"],
                 -item[1]["estimated_net_per_busy_hour"],
                 item[1]["order_id"],
             ),
         )
-        return self._card(driver, row, current["to_zone"], at=at)
+        return self._card(driver, row, origin, at=at)
 
     def next_offer_at(self, driver, current):
         """Earliest eligible instant in the remaining [180s, 60s] window.
 
-        Profitability changes when the completed-pickup sample changes. New
-        orders appear on creation; closures can uncover older cards under the
+        New orders appear on creation; closures can uncover older cards under the
         bounded candidate query. Scan those exact CSV events and fractional
         boundaries rather than stepping through every second.
         """
@@ -213,18 +238,18 @@ class SmartOffers:
                 and previous["current_order_id"] == current["order_id"]
                 and row is not None
                 and row["status"] == "open"
-                and row["from_zone"] == current["to_zone"]
-                and self._card(driver, row, current["to_zone"], include_quote=False)[
-                    "profitable"
-                ]
+                and row["from_zone"] in self._nearby(current["to_zone"])
             ):
                 return now
         if start > end:
             return None
+        zones = self._nearby(current["to_zone"])
+        zone_values = {f"zone_{i}": zone for i, zone in enumerate(zones)}
+        placeholders = ",".join(":" + name for name in zone_values)
         with rt.engine.connect() as db:
             moments = db.execute(
-                """SELECT l.created_ts at FROM demo_replay_lifecycles l
-                WHERE l.from_zone=:zone AND l.created_ts>:start AND l.created_ts<=:end
+                f"""SELECT l.created_ts at FROM demo_replay_lifecycles l
+                WHERE l.from_zone IN ({placeholders}) AND l.created_ts>:start AND l.created_ts<=:end
                   AND NOT EXISTS(SELECT 1 FROM demo_replay_claims c
                     WHERE c.run_id=:run AND c.order_id=l.order_id)
                   AND NOT EXISTS(SELECT 1 FROM demo_smart_offers s WHERE s.run_id=:run
@@ -232,18 +257,18 @@ class SmartOffers:
                 UNION
                 SELECT a.done_ts FROM demo_replay_accepts a
                 JOIN archive.orders o ON o.order_id=a.order_id
-                WHERE o.from_zone=:zone AND a.pickup_m>=0 AND a.done_ts>:start AND a.done_ts<=:end
+                WHERE o.from_zone IN ({placeholders}) AND a.pickup_m>=0 AND a.done_ts>:start AND a.done_ts<=:end
                   AND NOT EXISTS(SELECT 1 FROM demo_replay_claims c WHERE c.run_id=:run
                     AND c.order_id=a.order_id AND c.claimed_ts<=a.done_ts)
                 UNION
                 SELECT l.accept_ts FROM demo_replay_lifecycles l
-                WHERE l.from_zone=:zone AND l.accept_ts>:start AND l.accept_ts<=:end
+                WHERE l.from_zone IN ({placeholders}) AND l.accept_ts>:start AND l.accept_ts<=:end
                 UNION
                 SELECT l.close_ts FROM demo_replay_lifecycles l
-                WHERE l.from_zone=:zone AND l.close_ts>:start AND l.close_ts<=:end
+                WHERE l.from_zone IN ({placeholders}) AND l.close_ts>:start AND l.close_ts<=:end
                 ORDER BY at""",
                 {
-                    "zone": current["to_zone"],
+                    **zone_values,
                     "start": str(start),
                     "end": str(end),
                     "run": rt.run_id,
@@ -282,25 +307,19 @@ class SmartOffers:
         if not offer or offer["id"] != offer_id:
             raise HTTPException(409, "Смарт-уведомление уже закрыто")
         active = rt.active_order(driver)
+        origin = self._origin(driver, active)
         row = rt.engine.order(offer["order_id"])
         valid = (
             offer["run_id"] == rt.run_id
             and self.ttl(offer) > 0
             and rt.store.profile(driver).notifications_enabled
-            and active is not None
-            and active["order_id"] == offer["current_order_id"]
+            and (active["order_id"] if active else "") == offer["current_order_id"]
+            and origin is not None and origin == offer["origin_zone"]
             and row is not None
             and row["status"] == "open"
-            and row["from_zone"] == active["to_zone"]
+            and row["from_zone"] in self._nearby(origin)
             and self.queued(driver) is None
         )
-        if valid:
-            # Validation runs for every voice fragment. Profitability uses the
-            # passenger revenue and duration; the displayed AI bid is already in
-            # the offer and is not needed to recheck eligibility.
-            valid = self._card(
-                driver, row, active["to_zone"], include_quote=False
-            )["profitable"]
         if not valid:
             self.dismiss(driver)
             raise HTTPException(
@@ -311,11 +330,13 @@ class SmartOffers:
     def _payload(self, driver, offer):
         rt = self.runtime
         current = rt.active_order(driver)
-        remaining = max(0.0, (rt._due(current) - rt._at()).total_seconds())
+        remaining = max(0.0, (rt._due(current) - rt._at()).total_seconds()) if current else 0.0
         return {
             "id": offer["id"],
             "run_id": offer["run_id"],
-            "current_order_id": offer["current_order_id"],
+            "current_order_id": offer["current_order_id"] or None,
+            "context_kind": "trip" if current else "feed",
+            "origin_zone": offer["origin_zone"],
             "order": offer["order"],
             "remaining_seconds": remaining,
             "ttl_seconds": self.ttl(offer),
@@ -348,53 +369,37 @@ class SmartOffers:
                 pass
         current = rt.active_order(driver)
         if (
-            not current
-            or result["queued_order"] is not None
+            result["queued_order"] is not None
             or not rt.store.profile(driver).notifications_enabled
         ):
             return result
         at = rt._at()
-        remaining = (rt._due(current) - at).total_seconds()
-        if not 60 <= remaining <= 180:
+        origin = self._origin(driver, current)
+        remaining = (rt._due(current) - at).total_seconds() if current else None
+        if origin is None or (current and not 60 <= remaining <= 180):
             return result
         card = self._select_card(driver, current, at)
         if card is None:
             return result
         # Preserve exact eligibility numbers privately; rounded UI values can
         # cross a driver's hourly or pickup threshold during voice validation.
-        estimate = self._estimate(driver, current["to_zone"], at=at)
+        row = rt.engine.order(card["order_id"])
+        estimate = self._pickup(driver, row, origin, at=at, current=current)
         voice_economics = {
             "hourly": card["offered_price"] / max(
                 (estimate["minutes"] + card["trip_minutes"]) / 60, 1 / 60
             ),
             "pickup_km": estimate["km"],
         }
-        price_text = f'{card["offered_price"]:g}'.replace(".", ",")
-        # Keep the exact CSV value in the card; speech needs only 100 m precision.
-        distance = round(card["trip_distance_km"], 1)
-        short_distance = 0 < card["trip_distance_km"] < 0.1
-        if short_distance:
-            distance = max(1, round(card["trip_distance_km"] * 1000))
-        distance_text = f"{distance:g}".replace(".", ",")
-        whole = int(distance)
-        unit = (
-            "километра" if distance != whole
-            else "километров" if 11 <= whole % 100 <= 14
-            else "километр" if whole % 10 == 1
-            else "километра" if 2 <= whole % 10 <= 4
-            else "километров"
-        )
-        if short_distance:
-            unit = unit.replace("километр", "метр")
-        destination = f'{card["to_zone"]}-го' if str(card["to_zone"]).isdigit() else f'района {card["to_zone"]}'
-        speech = (
-            f'От района {card["from_zone"]} до {destination}, {price_text} рублей, '
-            f"{distance_text} {unit}"
+        speech = smart_offer_speech(
+            card["from_zone"], card["to_zone"], card["offered_price"], estimate["km"] * 1000,
+            profitable=card["profitable"], recommended_bid=card.get("ai_recommended_price"),
         )
         offer = {
             "id": secrets.token_urlsafe(18),
             "run_id": rt.run_id,
-            "current_order_id": current["order_id"],
+            "current_order_id": current["order_id"] if current else "",
+            "origin_zone": origin,
             "order_id": card["order_id"],
             "order": card,
             "voice_economics": voice_economics,
@@ -404,7 +409,7 @@ class SmartOffers:
         with rt.store.connect() as db:
             inserted = db.execute(
                 "INSERT OR IGNORE INTO demo_smart_offers VALUES(?,?,?,?,?,'shown')",
-                (offer["id"], rt.run_id, driver, current["order_id"], card["order_id"]),
+                (offer["id"], rt.run_id, driver, offer["current_order_id"], card["order_id"]),
             ).rowcount
         if inserted:
             self.pending[driver] = offer
@@ -435,7 +440,12 @@ class SmartOffers:
             )
         row = rt.engine.order(offer["order_id"])
         current = rt.active_order(driver)
-        estimate = self._estimate(driver, current["to_zone"])
+        if current is None:
+            accepted = rt.accept(driver, row["order_id"], price if action == "bid" else None)
+            self.dismiss(driver, "accepted")
+            return {**accepted, "offer_id": offer_id, "run_id": rt.run_id,
+                    "queued_order": None, "trip_snapshot": rt.trip_snapshot(driver, synchronize=False)}
+        estimate = self._pickup(driver, row, current["to_zone"], current=current)
         km, minutes = estimate["km"], estimate["minutes"]
         try:
             reserved = rt.engine.claim(
