@@ -868,6 +868,27 @@ class RecordedAssistant:
                     ui = 'help'
                     reply = 'Скажите: «Бери», «Ставь 300» или «Пропускай».'
                 elif plan.get('status') == 'assistant' or requested:
+                    target = None
+                    if 'selector' in plan:
+                        target_context = dict(context)
+                        kind = plan['selector']['kind']
+                        trips = self.trips.snapshot()
+                        if kind == 'next':
+                            queued = trips['queued_order']
+                            if not queued or context.get('queued_order_id') != queued['order_id']:
+                                raise RecordedShiftError('Следующий заказ изменился. Обновите экран.')
+                        elif kind == 'current' and not any(context.get(key) for key in (
+                                'notification_id', 'reply_context_id', 'reply_utterance_id')):
+                            selected = context.get('selected_order_id')
+                            if not selected and context.get('screen') == 'trip':
+                                active = trips['active_order']
+                                selected = context.get('current_order_id')
+                                if not active or selected != active['order_id']:
+                                    raise RecordedShiftError('Поездка изменилась. Обновите экран.')
+                            if not selected:
+                                raise RecordedShiftError('Выберите заказ.')
+                            target_context['selected_order_id'] = selected
+                        target = self._target(plan, target_context, state, allow_trip=True, reply_event=event)
                     visible = {order['order_id']: order for order in self.feed_orders(state)}
                     feed_ids = set(visible)
                     notice_cards = {}
@@ -876,16 +897,24 @@ class RecordedAssistant:
                         notice_cards.setdefault(notice['order_id'], notice)
                         if notice['id'] == context.get('notification_id'):
                             notice_cards[notice['order_id']] = notice
-                    for order_id, notice in notice_cards.items():
-                        if order_id not in feed_ids or notice['id'] == context.get('notification_id'):
-                            visible[order_id] = self._notice_order(notice)
+                    for notice_order_id, notice in notice_cards.items():
+                        if notice_order_id not in feed_ids or notice['id'] == context.get('notification_id'):
+                            visible[notice_order_id] = self._notice_order(notice)
+                    if target and not self.trips.contains(target['order_id']):
+                        # Keep the exact quote from the frozen source (feed or
+                        # notification), even when another card is selected.
+                        visible[target['order_id']] = target
                     self.prime(list(visible.values()), state)
                     trips = self.trips.snapshot()
                     answer_context = dict(context, **trips)
                     answer_context['orders'] = [self.card(order, state) for order in visible.values()
                                                if not self.trips.contains(order['order_id'])]
                     spoken = self.utterances.get(context.get('reply_utterance_id'))
-                    if spoken or context.get('notification_id'):
+                    if target is not None:
+                        answer_context['selected_order_id'] = target['order_id']
+                        if self.trips.contains(target['order_id']):
+                            answer_context['orders'].append(target)
+                    elif spoken or context.get('notification_id'):
                         target = self._target({}, context, state, reply_event=event)
                         answer_context['selected_order_id'] = target['order_id']
                     answer_context['requested_action'] = requested
@@ -898,10 +927,12 @@ class RecordedAssistant:
                         if assistant_result.get('action') == 'clarify':
                             result_status = 'clarify'
                         if (assistant_result.get('action') == 'bid' and assistant_result.get('available', True)
-                                and assistant_result.get('order_id') in visible):
+                                and (assistant_result.get('order_id') in visible
+                                     or (target and assistant_result.get('order_id') == target['order_id']))):
                             order_id = assistant_result['order_id']
-                            if state['status'] == 'running':
-                                self.runtime.validate_visible(order_id, run_id=state['run_id'])
+                            if state['status'] == 'running' and not self.trips.contains(order_id):
+                                self.runtime.validate_visible(order_id, run_id=state['run_id'],
+                                    notification_id=target.get('recorded_notification_id') if target else None)
                             bid = price_value(assistant_result['recommended_price'])
                     else:
                         result_status = 'clarify'

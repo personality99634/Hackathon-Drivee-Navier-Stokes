@@ -2604,7 +2604,12 @@ public final class MainActivity extends Activity {
             }
             voiceBusy = false;
             if ("assistant".equals(result.optString("status"))) {
-                JSONObject order = captured.frozenOrders.optJSONObject(captured.guard.selected.isEmpty() ? captured.guard.current : captured.guard.selected);
+                boolean explicit = result.optBoolean("target_explicit");
+                String targetId = captured.guard.adviceTarget(explicit, result.optString("order_id", ""));
+                JSONObject order = captured.frozenOrders.optJSONObject(targetId);
+                if (explicit && order == null) {
+                    showVoiceInformation("Заказ изменился. Повторите запрос."); return;
+                }
                 ask("auto", command, order); return;
             }
             if (!"matched".equals(result.optString("status"))) {

@@ -143,6 +143,27 @@ def test_read_only_goal_is_not_overridden_by_an_incidental_word(folder, tmp_path
     assert svc.answer(text, rt.snapshot())['action'] == expected
 
 
+def test_recorded_advice_honors_shared_semantic_ambiguity_before_keyword_fallback(folder, tmp_path):
+    class AmbiguousRouter:
+        def route(self, text):
+            return {'status': 'ambiguous', 'action': None, 'candidates': []}
+    svc, rt, _ = service(folder, tmp_path)
+    svc.router = AmbiguousRouter()
+    # A substring such as "устал" is not authority to replace uncertainty.
+    result = svc.answer('Я устал, но хочу понять, куда переехать', rt.snapshot())
+    assert result['action'] == 'clarify'
+
+
+def test_recorded_advice_retains_simple_fallback_when_model_unavailable(folder, tmp_path):
+    from driver_demand.backend.embedding import EmbeddingUnavailable
+    class OfflineRouter:
+        def route(self, text):
+            raise EmbeddingUnavailable('offline')
+    svc, rt, _ = service(folder, tmp_path)
+    svc.router = OfflineRouter()
+    assert svc.answer('Я устал', rt.snapshot())['action'] == 'break'
+
+
 @pytest.mark.parametrize(('text', 'expected'), [
     ('Выгодный район', 'waiting_zone'),
     ('Выгодные районы', 'waiting_zone'),

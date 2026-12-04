@@ -58,8 +58,17 @@ class RecordedRecommendations:
         named = explicit_advice_action(text)
         if named:
             return named, None
+        try:
+            routing = (self.router or default_router()).route(text)
+        except (EmbeddingUnavailable, RuntimeError, ValueError):
+            routing = None
+        if routing is not None:
+            # Use the same intent boundary as the city assistant. Incidental
+            # words (a break inside a shift plan, earnings in a zone question)
+            # must not override a semantic result or an ambiguity refusal.
+            return routing.get('action') if routing.get('status') == 'matched' else None, routing
         clean = text.lower().replace('ё', 'е')
-        # Clear read-only phrases should also work when the encoder is warming.
+        # Clear read-only phrases still work if the encoder is unavailable.
         # A requested plan can contain a break; looking for more earnings does
         # not mean a retrospective report. Specific goals precede broad nouns.
         if re.search(r'план.*смен|начать.*работ|начать.*смен|выйти на линию|заканчивать работ', clean):
@@ -76,11 +85,7 @@ class RecordedRecommendations:
             return 'orders', None
         if re.search(r'итог|сколько.*заработал|сколько.*(?:сделал|выполнил|завершил)|отчет.*д[ен]|сегодняшний заработок', clean):
             return 'daily_report', None
-        try:
-            routing = (self.router or default_router()).route(text)
-        except (EmbeddingUnavailable, RuntimeError, ValueError):
-            return None, None
-        return routing.get('action') if routing.get('status') == 'matched' else None, routing
+        return None, None
 
     def _travel(self, origin, destination):
         if origin is None or destination is None:

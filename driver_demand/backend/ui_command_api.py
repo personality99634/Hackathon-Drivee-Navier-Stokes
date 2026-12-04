@@ -163,12 +163,21 @@ class UiCommandPlanner:
         if command.get("status") == "clarify":
             result = _clarify(command.get("message") or "Повторите одну команду.",
                               reason=command.get("reason", "ambiguous"))
-        elif command.get("status") == "assistant":
+        elif command.get("status") == "assistant" and "selector" not in command:
             result = {"status": "assistant", "action": None, "speech_text": ""}
         else:
             try:
                 with stage("voice_context"):
-                    result = self._validate(driver, request.context, command)
+                    advisory = command.get("status") == "assistant"
+                    validation = ({**command, "status": "matched", "action": "open_order"}
+                                  if advisory else command)
+                    result = self._validate(driver, request.context, validation)
+                    if advisory:
+                        # Resolve against the captured screen and recheck availability,
+                        # without opening or accepting anything. The client must use
+                        # this exact ID for the subsequent advice request.
+                        result.update(status="assistant", action=None, speech_text="",
+                                      target_explicit=True)
             except Unavailable as exc:
                 result = _clarify(str(exc))
             except sqlite3.Error:

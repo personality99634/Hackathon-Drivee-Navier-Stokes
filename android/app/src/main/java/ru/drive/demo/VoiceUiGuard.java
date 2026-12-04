@@ -28,4 +28,9 @@ final class VoiceUiGuard {
         consumed = true;
         return true;
     }
+
+    String adviceTarget(boolean explicit, String resolved) {
+        // An explicit selector must never fall back to another selected trip.
+        return explicit ? (resolved == null ? "" : resolved) : selected.isEmpty() ? current : selected;
+    }
 }
